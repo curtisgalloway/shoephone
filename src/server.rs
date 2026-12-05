@@ -323,7 +323,11 @@ impl Daemon {
         let mut grants = Grants::new(config.policy(), config.principals.clone(), next_id);
         let mut activities = HashMap::new();
         match store.load_state::<SavedState>()? {
-            Some(state) if state.version == STATE_VERSION => {
+            // A saved state is honored only by a daemon that can still write
+            // one. If the file cannot be rewritten now, a kill may not have
+            // been recorded either (see `persist_state`), so nothing in it
+            // is trusted and the daemon starts with nothing open.
+            Some(state) if state.version == STATE_VERSION && Self::rewritable(&store, &state) => {
                 for dropped in grants.restore(state.grants, &store.ledger_facts()?) {
                     eprintln!("shoephoned: not restoring {dropped}");
                 }
@@ -333,10 +337,11 @@ impl Daemon {
                     eprintln!("shoephoned: restored {open} open window(s) from saved state");
                 }
             }
-            Some(state) => eprintln!(
+            Some(state) if state.version != STATE_VERSION => eprintln!(
                 "shoephoned: ignoring saved state of version {}; starting with nothing open",
                 state.version
             ),
+            Some(_) => {}
             None => {}
         }
         let jobs = Jobs::new(
@@ -407,6 +412,20 @@ impl Daemon {
         })
     }
 
+    /// Whether `state`, just read from the state directory, can be written
+    /// back to it.
+    fn rewritable(store: &Store, state: &SavedState) -> bool {
+        match store.save_state(state) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!(
+                    "shoephoned: the saved state cannot be rewritten ({e}); starting with nothing open"
+                );
+                false
+            }
+        }
+    }
+
     pub fn config(&self) -> &Config {
         &self.config
     }
@@ -447,11 +466,26 @@ impl Daemon {
     /// same change, so the file is never ahead of the ledger;
     /// [`Grants::restore`] makes a file that is behind it fail closed.
     ///
-    /// A failed write is not an error to the caller. The stale file is
-    /// removed instead, so the next start has nothing open, which is what a
-    /// restart meant before state was saved at all. If even that fails, an
-    /// older file stays behind; the ledger check at startup still refuses to
-    /// reopen a window the ledger shows as killed.
+    /// A failed write is not an error to the caller: a kill must take
+    /// effect in memory whatever the disk does. The stale file is removed
+    /// instead, so the next start has nothing open, which is what a restart
+    /// meant before state was saved at all, and every later call and the
+    /// reaper's timer try the write again.
+    ///
+    /// If the removal fails too, an older file stays behind, and three
+    /// things stand between it and a window that was killed since:
+    ///
+    /// - the ledger check at startup, when the kill's ledger line was
+    ///   written;
+    /// - the startup check that the file can be rewritten (`rewritable`),
+    ///   when the disk is still refusing writes;
+    /// - the retry on the timer, when the disk recovers while this process
+    ///   is still running.
+    ///
+    /// What is left: the ledger line, this write and the removal all fail,
+    /// the disk then recovers, and the daemon restarts before the next retry
+    /// lands. In that case alone a killed window is open again after the
+    /// restart, until its approved end.
     fn persist_state(&self, inner: &mut Inner) {
         let current = SavedState::of(inner);
         if inner
@@ -480,9 +514,9 @@ impl Daemon {
         let reaped = {
             let mut inner = self.inner.lock().expect("daemon lock");
             let reaped = reap_activities(&mut inner, SystemTime::now());
-            if !reaped.is_empty() {
-                self.persist_state(&mut inner);
-            }
+            // Also the retry for a write that failed earlier; it is a no-op
+            // when nothing changed since the last successful one.
+            self.persist_state(&mut inner);
             reaped
         };
         self.dispatch_activity_ends(reaped);

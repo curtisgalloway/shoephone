@@ -550,3 +550,48 @@ async fn a_stale_state_file_does_not_reopen_a_killed_window() {
     assert_eq!(err.status(), Status::AuthNeedsHuman, "stale file: {err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A saved state is honored only if the daemon can write it back. A state
+/// directory that refuses the write may have refused to record a kill too,
+/// so the daemon starts with nothing open, as it did before state was saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_state_file_that_cannot_be_rewritten_is_not_restored() {
+    let dir = scratch("restart-unwritable");
+    let (client, daemon) = start(&dir).await;
+    let client = Arc::new(client);
+    let key = Session::new(dir.join("session")).public_key().unwrap();
+
+    let c = client.clone();
+    let k = key.clone();
+    let reply = blocking(move || {
+        c.request(&RequestBody {
+            host: "web01".into(),
+            public_key: k,
+            requester: "test".into(),
+            reason: "loop test: unwritable state".into(),
+            context: None,
+            window_minutes: None,
+        })
+    })
+    .await
+    .unwrap();
+    let http = ureq::post(format!("{}/api/test/approve", client.base()))
+        .send_json(serde_json::json!({ "id": reply.id }))
+        .unwrap();
+    assert_eq!(http.status(), 200);
+    drop(client);
+    drop(daemon);
+    assert!(dir.join("state.json").exists());
+
+    // The state file is written through a temp name carrying the pid. A
+    // directory planted there makes every write of it fail.
+    std::fs::create_dir(dir.join(format!("state.tmp.{}", std::process::id()))).unwrap();
+
+    let (client, _daemon) = start_reusing(&dir).await;
+    let k = key.clone();
+    let err = blocking(move || client.issue("web01", &k))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), Status::AuthNeedsHuman, "unwritable: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
