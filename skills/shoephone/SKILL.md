@@ -152,7 +152,9 @@ What must hold:
   WebAuthn requires.
 - `rp_origin` and `rp_id` are **exactly** the https origin the phone loads
   and its hostname, or every enrollment and approval fails.
-- A restart keeps enrolled devices and drops windows and pending requests.
+- A restart keeps enrolled devices, open windows, a pending request and any
+  cooldown (saved in `state.json` in the state dir). It drops Terraform jobs
+  in progress. Restarting is not a way to close a window; `disavow` is.
 - Clocks are synced everywhere. A host running slow honors a certificate past
   the approved window.
 
@@ -192,7 +194,7 @@ principal.
 | the credential is refused at enrollment | it is a synced passkey | use the app or a hardware key; `allow_synced_credentials` only as a stopgap |
 | no push arrives | the device enrolled before its push secret existed, or neither `[apns]` nor `[notify]` is set | `shoephoned devices` says "push token but no secret: re-enroll"; do that at the console |
 | sshd refuses the certificate | wrong principals file, missing `Match User` block, or clock skew | compare `ssh-keygen -L -f <cert>` with `/etc/ssh/principals/<account>` |
-| exit 11 right after a daemon restart | windows live in memory and fail closed | request again |
+| exit 11 right after a daemon restart | the saved window was not restored: the daemon logs "not restoring" with the reason (no matching ledger line, or the host's principal changed) | request again |
 | exit 22 | the daemon may have acted; outcome unknown | `shoephone status` before retrying |
 
 ## Working on this repo

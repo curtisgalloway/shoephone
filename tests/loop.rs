@@ -397,6 +397,21 @@ async fn request_ids_survive_a_restart() {
 
     let (client2, _daemon2) = start_reusing(&dir).await;
     let client2 = Arc::new(client2);
+
+    // The first request is still waiting after the restart, and still holds
+    // the one slot. Approve it so the second request is let in.
+    let c = client2.clone();
+    let id = first.id;
+    assert_eq!(
+        blocking(move || c.poll(id)).await.unwrap(),
+        RequestState::Pending,
+        "a pending request survives a restart"
+    );
+    let http = ureq::post(format!("{}/api/test/approve", client2.base()))
+        .send_json(serde_json::json!({ "id": first.id }))
+        .unwrap();
+    assert_eq!(http.status(), 200);
+
     let c = client2.clone();
     let second = blocking(move || {
         c.request(&RequestBody {
@@ -417,5 +432,121 @@ async fn request_ids_survive_a_restart() {
         first.id,
         second.id
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A window is saved to the state directory, so a daemon restarted inside it
+/// still renews for the approved key, until the window is killed. A kill is
+/// saved the same way: the next restart does not bring the window back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_window_survives_a_restart_and_a_kill_does_too() {
+    let dir = scratch("restart-window");
+    let (client, daemon) = start(&dir).await;
+    let client = Arc::new(client);
+    let key = Session::new(dir.join("session")).public_key().unwrap();
+    let other = Session::new(dir.join("other")).public_key().unwrap();
+
+    let c = client.clone();
+    let k = key.clone();
+    let reply = blocking(move || {
+        c.request(&RequestBody {
+            host: "web01".into(),
+            public_key: k,
+            requester: "test".into(),
+            reason: "loop test: window survives a restart".into(),
+            context: None,
+            window_minutes: None,
+        })
+    })
+    .await
+    .unwrap();
+    let http = ureq::post(format!("{}/api/test/approve", client.base()))
+        .send_json(serde_json::json!({ "id": reply.id }))
+        .unwrap();
+    assert_eq!(http.status(), 200);
+    let c = client.clone();
+    let k = key.clone();
+    let first = blocking(move || c.issue("web01", &k)).await.unwrap();
+    drop(client);
+    drop(daemon);
+
+    let (client, daemon) = start_reusing(&dir).await;
+    let client = Arc::new(client);
+    let c = client.clone();
+    let o = other.clone();
+    let err = blocking(move || c.issue("web01", &o)).await.unwrap_err();
+    assert_eq!(err.status(), Status::AuthDenied, "other key: {err}");
+    let c = client.clone();
+    let k = key.clone();
+    let renewed = blocking(move || c.issue("web01", &k)).await.unwrap();
+    assert_eq!(renewed.ends_at, reply.ends_at, "the window did not move");
+    assert!(renewed.valid_before <= renewed.ends_at);
+    assert!(
+        renewed.serial > first.serial,
+        "a restart must not reuse a serial: {} then {}",
+        first.serial,
+        renewed.serial
+    );
+    let cert = Certificate::from_openssh(&renewed.certificate).unwrap();
+    assert_eq!(cert.valid_principals(), ["agent-admin:web01"]);
+
+    let c = client.clone();
+    blocking(move || c.kill("web01")).await.unwrap();
+    drop(client);
+    drop(daemon);
+
+    let (client, _daemon) = start_reusing(&dir).await;
+    let client = Arc::new(client);
+    let k = key.clone();
+    let err = blocking(move || client.issue("web01", &k))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), Status::AuthNeedsHuman, "killed: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The saved state is checked against the ledger at startup. A state file
+/// that still lists a window whose `killed` line is in the ledger (a crash
+/// between the two writes, or an older file put back) does not reopen it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stale_state_file_does_not_reopen_a_killed_window() {
+    let dir = scratch("restart-stale");
+    let (client, daemon) = start(&dir).await;
+    let client = Arc::new(client);
+    let key = Session::new(dir.join("session")).public_key().unwrap();
+
+    let c = client.clone();
+    let k = key.clone();
+    let reply = blocking(move || {
+        c.request(&RequestBody {
+            host: "web01".into(),
+            public_key: k,
+            requester: "test".into(),
+            reason: "loop test: stale state file".into(),
+            context: None,
+            window_minutes: None,
+        })
+    })
+    .await
+    .unwrap();
+    let http = ureq::post(format!("{}/api/test/approve", client.base()))
+        .send_json(serde_json::json!({ "id": reply.id }))
+        .unwrap();
+    assert_eq!(http.status(), 200);
+
+    let state = dir.join("state.json");
+    let with_window = std::fs::read(&state).unwrap();
+    let c = client.clone();
+    blocking(move || c.kill("web01")).await.unwrap();
+    drop(client);
+    drop(daemon);
+    std::fs::write(&state, with_window).unwrap();
+
+    let (client, _daemon) = start_reusing(&dir).await;
+    let k = key.clone();
+    let err = blocking(move || client.issue("web01", &k))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status(), Status::AuthNeedsHuman, "stale file: {err}");
     let _ = std::fs::remove_dir_all(&dir);
 }

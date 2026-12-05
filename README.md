@@ -193,8 +193,9 @@ journalctl -u shoephoned -f
 `init-ca` writes the key at mode 0600 and never overwrites one. The
 [systemd unit](contrib/systemd/shoephoned.service) runs as root but drops all
 capabilities, keeps the filesystem read-only outside the state directory,
-and filters system calls. A restart keeps enrolled devices and drops open
-windows and pending requests.
+and filters system calls. A restart keeps enrolled devices, open windows, a
+pending request and any cooldown; it drops Terraform jobs in progress. To
+close a window, use `shoephone disavow <host>`: stopping the daemon does not.
 
 ### 4. Put TLS in front
 

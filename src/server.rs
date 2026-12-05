@@ -86,7 +86,7 @@ struct Inner {
     /// back the identical certificate string. See the `issue` handler.
     issued: HashMap<u64, CachedCertificate>,
     /// The push token of each open window's Live Activity, by window id.
-    /// In memory only: windows are, and a restart drops both together.
+    /// Saved with the windows, so a restart keeps both together.
     activities: HashMap<u64, ActivityToken>,
     /// Terraform trust and apply jobs.
     jobs: Jobs,
@@ -111,6 +111,10 @@ struct Inner {
     verifier: Verifier,
     /// What the requester said about itself, sanitized, by job id.
     job_meta: HashMap<u64, JobMeta>,
+    /// The state as last written to `state.json`, so it is written again
+    /// only when it has changed. `None` until the first write, and after a
+    /// failed one.
+    saved: Option<SavedState>,
 }
 
 #[cfg(test)]
@@ -134,7 +138,37 @@ impl Inner {
             trusted: BTreeMap::new(),
             verifier: Verifier::new(BTreeMap::new()),
             job_meta: HashMap::new(),
+            saved: None,
         }
+    }
+}
+
+/// The format of `state.json`. A file with any other number is ignored.
+const STATE_VERSION: u32 = 1;
+
+/// What the daemon saves so a restart keeps the open windows: the grant
+/// state, and the Live Activity token of each window so its `end` push can
+/// still be sent. Terraform jobs, WebAuthn ceremonies in progress and the
+/// signed-certificate cache are not saved; a restart drops those, as before.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct SavedState {
+    version: u32,
+    grants: grant::Snapshot,
+    #[serde(default)]
+    activities: HashMap<u64, ActivityToken>,
+}
+
+impl SavedState {
+    fn of(inner: &Inner) -> Self {
+        Self {
+            version: STATE_VERSION,
+            grants: inner.grants.snapshot(),
+            activities: inner.activities.clone(),
+        }
+    }
+
+    fn same_state(&self, other: &SavedState) -> bool {
+        self.grants.same_state(&other.grants) && self.activities == other.activities
     }
 }
 
@@ -161,7 +195,7 @@ struct CachedCertificate {
 
 /// One window's Live Activity push token, with the window's end kept from
 /// registration: the window is gone by the time the token is used.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct ActivityToken {
     token: String,
     ends_at: SystemTime,
@@ -286,7 +320,25 @@ impl Daemon {
             }
         }
         let next_id = store.load_next_id()?;
-        let grants = Grants::new(config.policy(), config.principals.clone(), next_id);
+        let mut grants = Grants::new(config.policy(), config.principals.clone(), next_id);
+        let mut activities = HashMap::new();
+        match store.load_state::<SavedState>()? {
+            Some(state) if state.version == STATE_VERSION => {
+                for dropped in grants.restore(state.grants, &store.ledger_facts()?) {
+                    eprintln!("shoephoned: not restoring {dropped}");
+                }
+                activities = state.activities;
+                let open = grants.windows(SystemTime::now()).len();
+                if open > 0 {
+                    eprintln!("shoephoned: restored {open} open window(s) from saved state");
+                }
+            }
+            Some(state) => eprintln!(
+                "shoephoned: ignoring saved state of version {}; starting with nothing open",
+                state.version
+            ),
+            None => {}
+        }
         let jobs = Jobs::new(
             config
                 .projects
@@ -341,7 +393,7 @@ impl Daemon {
                 ledger_failed: None,
                 persisted_next_id: next_id,
                 issued: HashMap::new(),
-                activities: HashMap::new(),
+                activities,
                 jobs,
                 archives: HashMap::new(),
                 displays: HashMap::new(),
@@ -350,6 +402,7 @@ impl Daemon {
                 trusted,
                 verifier,
                 job_meta: HashMap::new(),
+                saved: None,
             }),
         })
     }
@@ -382,10 +435,42 @@ impl Daemon {
         let targets = push_targets(&inner);
         let badge = badge_count(&mut inner, SystemTime::now());
         let reaped = reap_activities(&mut inner, SystemTime::now());
+        self.persist_state(&mut inner);
         drop(inner);
         self.dispatch_pushes(pushes, targets, badge);
         self.dispatch_activity_ends(reaped);
         out
+    }
+
+    /// Write the grant state to disk if it has changed since the last write,
+    /// while still holding the lock. Called after the ledger append for the
+    /// same change, so the file is never ahead of the ledger;
+    /// [`Grants::restore`] makes a file that is behind it fail closed.
+    ///
+    /// A failed write is not an error to the caller. The stale file is
+    /// removed instead, so the next start has nothing open, which is what a
+    /// restart meant before state was saved at all. If even that fails, an
+    /// older file stays behind; the ledger check at startup still refuses to
+    /// reopen a window the ledger shows as killed.
+    fn persist_state(&self, inner: &mut Inner) {
+        let current = SavedState::of(inner);
+        if inner
+            .saved
+            .as_ref()
+            .is_some_and(|saved| saved.same_state(&current))
+        {
+            return;
+        }
+        match self.store.save_state(&current) {
+            Ok(()) => inner.saved = Some(current),
+            Err(e) => {
+                eprintln!("shoephoned: saving state: {e}; a restart will close every open window");
+                inner.saved = None;
+                if let Err(e) = self.store.clear_state() {
+                    eprintln!("shoephoned: {e}; a restart may load an older saved state");
+                }
+            }
+        }
     }
 
     /// End the Live Activities of windows that have expired. A kill is
@@ -394,7 +479,11 @@ impl Daemon {
     pub fn reap_expired(&self) {
         let reaped = {
             let mut inner = self.inner.lock().expect("daemon lock");
-            reap_activities(&mut inner, SystemTime::now())
+            let reaped = reap_activities(&mut inner, SystemTime::now());
+            if !reaped.is_empty() {
+                self.persist_state(&mut inner);
+            }
+            reaped
         };
         self.dispatch_activity_ends(reaped);
     }
@@ -460,6 +549,7 @@ impl Daemon {
         let targets = push_targets(&inner);
         let badge = badge_count(&mut inner, SystemTime::now());
         let reaped = reap_activities(&mut inner, SystemTime::now());
+        self.persist_state(&mut inner);
         drop(inner);
         self.dispatch_pushes(pushes, targets, badge);
         self.dispatch_activity_ends(reaped);

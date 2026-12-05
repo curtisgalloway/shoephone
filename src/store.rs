@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use webauthn_rs::prelude::SecurityKey;
 
-use crate::grant::Event;
+use crate::grant::{Event, LedgerFacts};
 use crate::job::JobEvent;
 
 /// One enrolled approver device.
@@ -285,6 +285,10 @@ impl Store {
         self.dir.join("next_id")
     }
 
+    fn state_path(&self) -> PathBuf {
+        self.dir.join("state.json")
+    }
+
     /// The persisted id/serial counter, so a restart does not reuse an id
     /// or serial already written to the ledger.
     ///
@@ -345,6 +349,80 @@ impl Store {
 
     pub fn save_next_id(&self, next_id: u64) -> Result<(), String> {
         write_atomic(&self.next_id_path(), next_id.to_string().as_bytes())
+    }
+
+    /// What the ledger says about each grant id, for checking a saved state
+    /// against (see [`crate::grant::Grants::restore`]). Streams the file, so
+    /// memory is bounded by the number of ids, not the ledger's size.
+    ///
+    /// Like [`Store::highest_ledger_id`], an unreadable ledger is an error:
+    /// answering "no facts" would not open anything, but it would hide why
+    /// every saved window was dropped. A line that does not parse is
+    /// skipped.
+    pub fn ledger_facts(&self) -> Result<LedgerFacts, String> {
+        let path = self.ledger_path();
+        let mut facts = LedgerFacts::default();
+        let file = match fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(facts),
+            Err(e) => return Err(format!("opening {}: {e}", path.display())),
+        };
+        for line in BufReader::new(file).lines() {
+            let line = line.map_err(|e| format!("reading {}: {e}", path.display()))?;
+            let Ok(entry) = serde_json::from_str::<LedgerEntry>(&line) else {
+                continue;
+            };
+            let Some(id) = entry.id else { continue };
+            match entry.kind.as_str() {
+                "requested" => facts.requested.insert(id),
+                "approved" => facts.approved.insert(id),
+                "declined" | "timed_out" => facts.ended.insert(id),
+                "killed" => facts.killed.insert(id),
+                _ => false,
+            };
+        }
+        Ok(facts)
+    }
+
+    /// The state saved by [`Store::save_state`], or `None` when there is
+    /// none. A file that does not parse also answers `None`, with a line on
+    /// stderr: a damaged or older-format file must leave the daemon starting
+    /// with nothing open, as it did before state was saved at all, and must
+    /// not keep it from starting.
+    pub fn load_state<T: serde::de::DeserializeOwned>(&self) -> Result<Option<T>, String> {
+        let path = self.state_path();
+        match fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(state) => Ok(Some(state)),
+                Err(e) => {
+                    eprintln!(
+                        "shoephoned: ignoring {}, starting with nothing open: {e}",
+                        path.display()
+                    );
+                    Ok(None)
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("reading {}: {e}", path.display())),
+        }
+    }
+
+    /// Written whole, atomically, mode 0600 and synced: the file says which
+    /// windows are open, so only the daemon's user may read or change it.
+    pub fn save_state<T: Serialize>(&self, state: &T) -> Result<(), String> {
+        let json = serde_json::to_vec(state).map_err(|e| e.to_string())?;
+        write_atomic_private(&self.state_path(), &json)
+    }
+
+    /// Remove the saved state, so the next start has nothing open. Absent
+    /// already is success.
+    pub fn clear_state(&self) -> Result<(), String> {
+        let path = self.state_path();
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("removing {}: {e}", path.display())),
+        }
     }
 
     pub fn load_devices(&self) -> Result<Vec<Device>, String> {
