@@ -248,7 +248,7 @@ on the failsafe host, requested per session and approved on the phone:
   The app badge counts only what waits on the person (a pending request, a
   waiting job), never open windows. The app shows each open window as a Live
   Activity and registers its activity token (`POST /api/push/activity`,
-  authenticated like `push/register`, held in memory with the window). When
+  authenticated like `push/register`, saved with the window). When
   the window ends, by kill or by expiry, the daemon sends one APNs `end`
   push to that token, so the card leaves the lock screen even though the app
   is closed. That push names no host and no principal.
@@ -319,6 +319,12 @@ impersonating another, and means new hosts need no known-hosts changes.
    2). Trust-anchor changes go through the dangerous tier or an out-of-band
    review.
 6. The audit ledger lives off the failsafe host, on the operator's device.
+7. The daemon's saved state (`state.json`, beside the CA key) lists the open
+   windows, so write access to it is escalation material like the CA key
+   itself. It is root-only, and the daemon restores a window from it only
+   when the ledger shows that window approved and not killed. On a hosted
+   platform, the storage that holds it must be as closed to agents as the
+   CA secret.
 
 ## The failsafe host
 

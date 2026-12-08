@@ -22,9 +22,11 @@
 //! - The rate cap and the cooldown are keyed on nothing the requester chooses.
 //! - Every outcome is appended to an event list for the approver's device.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
 
 use crate::gate::{Gate, Occupant};
 
@@ -100,7 +102,7 @@ impl Default for Policy {
 /// `ends_at` is fixed when the request is filed, not when it is approved, so
 /// the time shown on the phone is the time the certificate chain will honor.
 /// A slow approval shortens the window rather than moving it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Scope {
     pub host: String,
     /// The principal sshd on `host` will accept, from the daemon's table.
@@ -143,7 +145,7 @@ pub fn bound_challenge(scope: &Scope, nonce: &str) -> [u8; 32] {
 }
 
 /// A request awaiting a verdict. There is at most one.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pending {
     pub id: u64,
     pub scope: Scope,
@@ -173,7 +175,7 @@ pub struct Approval {
 }
 
 /// An approved scope, open until `scope.ends_at` or until killed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Window {
     pub id: u64,
     pub scope: Scope,
@@ -186,7 +188,7 @@ pub struct Window {
 
 /// The certificate `Grants::issue` most recently minted for a window, kept
 /// so a re-request can be told to reuse it instead of minting again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastIssued {
     pub serial: u64,
     pub valid_after: SystemTime,
@@ -352,6 +354,76 @@ pub enum Event {
     },
 }
 
+/// Everything about the grants that must outlive the process: the request
+/// awaiting a verdict, the open windows, and the gate's slot, rate cap and
+/// cooldown. The daemon writes one after every change and hands it back to
+/// [`Grants::restore`] at startup, so a restart (or a host that stops the
+/// process when idle) neither closes an approved window nor forgets a
+/// cooldown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot {
+    pub pending: Option<Pending>,
+    pub windows: Vec<Window>,
+    pub gate: Gate,
+    /// The latest time the instance had seen; see [`Grants::tick`].
+    pub high_water: SystemTime,
+}
+
+impl Snapshot {
+    /// Whether `other` holds the same requests, windows and gate. The
+    /// high-water mark is left out: it moves on every call, and a snapshot
+    /// that differs only there is not worth another write.
+    pub fn same_state(&self, other: &Snapshot) -> bool {
+        self.pending == other.pending && self.windows == other.windows && self.gate == other.gate
+    }
+}
+
+/// What the audit ledger says about SSH grant ids, for [`Grants::restore`]
+/// to check a snapshot against. The daemon builds it from the ledger file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LedgerFacts {
+    /// Ids with a `requested` line.
+    pub requested: BTreeSet<u64>,
+    /// Ids with an `approved` line.
+    pub approved: BTreeSet<u64>,
+    /// Ids with a `declined` or `timed_out` line.
+    pub ended: BTreeSet<u64>,
+    /// Ids with a `killed` line.
+    pub killed: BTreeSet<u64>,
+}
+
+/// Something [`Grants::restore`] found in a snapshot and refused to bring
+/// back, for the daemon to log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dropped {
+    /// A window the ledger does not show as approved and still open.
+    UnauditedWindow { id: u64 },
+    /// A window or request for a host whose principal is no longer the one
+    /// in the daemon's table.
+    PrincipalChanged { id: u64 },
+    /// A pending request the ledger does not show as filed and undecided.
+    SettledRequest { id: u64 },
+}
+
+impl fmt::Display for Dropped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Dropped::UnauditedWindow { id } => write!(
+                f,
+                "window {id}: the ledger does not show it approved and still open"
+            ),
+            Dropped::PrincipalChanged { id } => write!(
+                f,
+                "grant {id}: its host's principal is not the one configured now"
+            ),
+            Dropped::SettledRequest { id } => write!(
+                f,
+                "request {id}: the ledger does not show it filed and undecided"
+            ),
+        }
+    }
+}
+
 /// The state for one approver. The daemon holds one of these per CA.
 #[derive(Debug)]
 pub struct Grants {
@@ -400,6 +472,103 @@ impl Grants {
     /// reuse an id or serial already written to the ledger.
     pub fn next_id(&self) -> u64 {
         self.next_id
+    }
+
+    /// What [`Grants::restore`] needs to bring this state back.
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            pending: self.pending.clone(),
+            windows: self.windows.clone(),
+            gate: self.gate.clone(),
+            high_water: self.high_water,
+        }
+    }
+
+    /// Take up where a snapshot left off, keeping only what the audit ledger
+    /// and the current principal table both stand behind. Call it once, on a
+    /// fresh instance, before anything else. It returns what it left out.
+    ///
+    /// The snapshot file is written after the ledger line for the same
+    /// change, so a crash between the two leaves a snapshot one step behind
+    /// the ledger. The rules below make every such gap fail closed:
+    ///
+    /// - A window comes back only if the ledger has its `approved` line and
+    ///   no `killed` line, so a kill that reached the ledger is never undone
+    ///   by an older snapshot, and a window nobody was told about never
+    ///   opens.
+    /// - The pending request comes back only if the ledger has its
+    ///   `requested` line and no verdict for it.
+    /// - Either is dropped if its host's principal is not the one in the
+    ///   table now: the approver signed for a principal this daemon no
+    ///   longer hands out.
+    /// - The gate's slot is kept only for the pending request that came
+    ///   back. A Terraform job does not survive a restart, so a slot one
+    ///   held is freed; its acceptance still counts against the hourly cap.
+    ///
+    /// Expiry needs no rule here: the next call ticks, which closes windows
+    /// that ended and times out a request that waited too long, with the
+    /// usual ledger lines.
+    pub fn restore(&mut self, snapshot: Snapshot, ledger: &LedgerFacts) -> Vec<Dropped> {
+        let mut dropped = Vec::new();
+        let principal_current = |scope: &Scope, principals: &BTreeMap<String, String>| {
+            principals.get(&scope.host) == Some(&scope.principal)
+        };
+        self.windows = snapshot
+            .windows
+            .into_iter()
+            .filter(|w| {
+                let reason = if !ledger.approved.contains(&w.id) || ledger.killed.contains(&w.id) {
+                    Some(Dropped::UnauditedWindow { id: w.id })
+                } else if !principal_current(&w.scope, &self.principals) {
+                    Some(Dropped::PrincipalChanged { id: w.id })
+                } else {
+                    None
+                };
+                let keep = reason.is_none();
+                dropped.extend(reason);
+                keep
+            })
+            .collect();
+        self.pending = snapshot.pending.filter(|p| {
+            let undecided = ledger.requested.contains(&p.id)
+                && !ledger.approved.contains(&p.id)
+                && !ledger.ended.contains(&p.id);
+            let reason = if !undecided {
+                Some(Dropped::SettledRequest { id: p.id })
+            } else if !principal_current(&p.scope, &self.principals) {
+                Some(Dropped::PrincipalChanged { id: p.id })
+            } else {
+                None
+            };
+            let keep = reason.is_none();
+            dropped.extend(reason);
+            keep
+        });
+        self.gate = snapshot.gate;
+        let holder = self.pending.as_ref().map(|p| Occupant::Ssh(p.id));
+        if self.gate.busy() != holder {
+            self.gate.vacate();
+            // A request that came back without its slot would let a second
+            // one in beside it. The snapshot is written whole, so this is a
+            // file that was edited or damaged: drop the request too.
+            if let Some(p) = self.pending.take() {
+                dropped.push(Dropped::SettledRequest { id: p.id });
+            }
+        }
+        self.high_water = self.high_water.max(snapshot.high_water);
+        // Never hand out an id the snapshot already uses, whatever the
+        // counter file says.
+        let used = self
+            .windows
+            .iter()
+            .flat_map(|w| [Some(w.id), w.last_issued.map(|l| l.serial)])
+            .flatten()
+            .chain(self.pending.as_ref().map(|p| p.id))
+            .max();
+        if let Some(used) = used {
+            self.next_id = self.next_id.max(used + 1);
+        }
+        dropped
     }
 
     /// File a request. On success the returned [`Pending`] carries the
@@ -1662,5 +1831,269 @@ mod tests {
             g.decline(t(1), p.id).unwrap();
             g.gate.cooldown_until = None;
         }
+    }
+
+    /// Drain `g`'s events into `facts`, the way the daemon's ledger would
+    /// have recorded them.
+    fn record(facts: &mut LedgerFacts, g: &mut Grants) {
+        for e in g.take_events() {
+            match e {
+                Event::Requested { id, .. } => facts.requested.insert(id),
+                Event::Approved { id, .. } => facts.approved.insert(id),
+                Event::Declined { id, .. } | Event::TimedOut { id, .. } => facts.ended.insert(id),
+                Event::Killed { id, .. } => facts.killed.insert(id),
+                Event::Issued { .. } => false,
+            };
+        }
+    }
+
+    fn pending_request(g: &mut Grants, now: SystemTime) -> Pending {
+        g.request(
+            now,
+            &mut Counter(0),
+            "web01",
+            KEY,
+            "laptop",
+            "deploy",
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_snapshot_survives_json() {
+        let mut g = grants();
+        approved(&mut g, t(0));
+        g.issue(t(1), "web01", KEY, false).unwrap();
+        pending_request(&mut g, t(2));
+        let snapshot = g.snapshot();
+        let json = serde_json::to_string(&snapshot).unwrap();
+        assert_eq!(serde_json::from_str::<Snapshot>(&json).unwrap(), snapshot);
+    }
+
+    #[test]
+    fn restore_keeps_an_open_window_for_its_key_only() {
+        let mut facts = LedgerFacts::default();
+        let mut before = grants();
+        let window = approved(&mut before, t(0));
+        record(&mut facts, &mut before);
+
+        let mut after = grants();
+        assert_eq!(after.restore(before.snapshot(), &facts), []);
+        assert_eq!(
+            after.issue(t(60), "web01", OTHER_KEY, false),
+            Err(Refusal::KeyMismatch)
+        );
+        let Issuance::Fresh(cert) = after.issue(t(60), "web01", KEY, false).unwrap() else {
+            panic!("a restored window has no cached certificate to reuse");
+        };
+        assert_eq!(cert.window_ends_at, window.scope.ends_at);
+        assert!(
+            cert.serial > window.id,
+            "a restored instance must not reuse the window's id as a serial"
+        );
+        assert_eq!(
+            after.issue(t(3600), "web01", KEY, false),
+            Err(Refusal::NoWindow),
+            "a restored window still ends when the approver was told it would"
+        );
+    }
+
+    #[test]
+    fn restore_refuses_a_window_the_ledger_shows_killed() {
+        let mut facts = LedgerFacts::default();
+        let mut before = grants();
+        let window = approved(&mut before, t(0));
+        let stale = before.snapshot();
+        before.kill(t(1), "web01").unwrap();
+        record(&mut facts, &mut before);
+
+        let mut after = grants();
+        assert_eq!(
+            after.restore(stale, &facts),
+            [Dropped::UnauditedWindow { id: window.id }]
+        );
+        assert_eq!(
+            after.issue(t(2), "web01", KEY, false),
+            Err(Refusal::NoWindow)
+        );
+    }
+
+    #[test]
+    fn restore_refuses_a_window_the_ledger_never_saw_approved() {
+        let mut before = grants();
+        let window = approved(&mut before, t(0));
+        let mut after = grants();
+        assert_eq!(
+            after.restore(before.snapshot(), &LedgerFacts::default()),
+            [Dropped::UnauditedWindow { id: window.id }]
+        );
+        assert!(after.windows(t(1)).is_empty());
+    }
+
+    #[test]
+    fn restore_refuses_a_window_whose_principal_changed() {
+        let mut facts = LedgerFacts::default();
+        let mut before = grants();
+        let window = approved(&mut before, t(0));
+        record(&mut facts, &mut before);
+
+        let mut principals = BTreeMap::new();
+        principals.insert("web01".to_owned(), "other-admin:web01".to_owned());
+        let mut after = Grants::new(Policy::default(), principals, 1);
+        assert_eq!(
+            after.restore(before.snapshot(), &facts),
+            [Dropped::PrincipalChanged { id: window.id }]
+        );
+        assert!(after.windows(t(1)).is_empty());
+    }
+
+    #[test]
+    fn restore_keeps_the_pending_request_and_its_slot() {
+        let mut facts = LedgerFacts::default();
+        let mut before = grants();
+        let p = pending_request(&mut before, t(0));
+        record(&mut facts, &mut before);
+
+        let mut after = grants();
+        assert_eq!(after.restore(before.snapshot(), &facts), []);
+        assert_eq!(
+            after
+                .request(
+                    t(1),
+                    &mut Counter(9),
+                    "db01",
+                    KEY,
+                    "laptop",
+                    "deploy",
+                    None,
+                    None
+                )
+                .unwrap_err(),
+            Refusal::Busy
+        );
+        let window = after.approve(t(2), &approval_for(&p)).unwrap();
+        assert_eq!(window.scope, p.scope);
+    }
+
+    #[test]
+    fn restore_times_out_a_request_that_waited_through_the_restart() {
+        let mut facts = LedgerFacts::default();
+        let mut before = grants();
+        let p = pending_request(&mut before, t(0));
+        record(&mut facts, &mut before);
+
+        let mut after = grants();
+        after.restore(before.snapshot(), &facts);
+        assert_eq!(
+            after.approve(t(301), &approval_for(&p)),
+            Err(Refusal::NoSuchRequest)
+        );
+        assert!(matches!(
+            after.take_events().as_slice(),
+            [Event::TimedOut { id, .. }] if *id == p.id
+        ));
+    }
+
+    #[test]
+    fn restore_drops_a_request_the_ledger_shows_decided_and_frees_the_slot() {
+        let mut facts = LedgerFacts::default();
+        let mut before = grants();
+        let p = pending_request(&mut before, t(0));
+        let stale = before.snapshot();
+        before.approve(t(1), &approval_for(&p)).unwrap();
+        record(&mut facts, &mut before);
+        // The ledger has the approval; the snapshot predates it and holds
+        // neither the window nor the verdict.
+
+        let mut after = grants();
+        assert_eq!(
+            after.restore(stale, &facts),
+            [Dropped::SettledRequest { id: p.id }]
+        );
+        assert_eq!(after.gate_mut().busy(), None);
+        assert_eq!(
+            after.issue(t(2), "web01", KEY, false),
+            Err(Refusal::NoWindow),
+            "an approval whose window was never saved does not open one"
+        );
+        assert_eq!(
+            after.approve(t(2), &approval_for(&p)),
+            Err(Refusal::NoSuchRequest),
+            "and its nonce cannot be used again"
+        );
+    }
+
+    #[test]
+    fn restore_keeps_the_cooldown_and_the_hourly_count() {
+        let mut facts = LedgerFacts::default();
+        let mut before = grants();
+        let p = pending_request(&mut before, t(0));
+        before.decline(t(1), p.id).unwrap();
+        record(&mut facts, &mut before);
+
+        let mut after = grants();
+        assert_eq!(after.restore(before.snapshot(), &facts), []);
+        let refusal = after
+            .request(
+                t(2),
+                &mut Counter(0),
+                "web01",
+                KEY,
+                "laptop",
+                "deploy",
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(
+            refusal,
+            Refusal::Cooldown {
+                until: t(1) + Policy::default().base_cooldown
+            }
+        );
+        assert_eq!(after.snapshot().gate.accepted.len(), 1);
+    }
+
+    #[test]
+    fn restore_frees_a_slot_held_by_a_job() {
+        let mut before = grants();
+        let policy = Policy::default();
+        before
+            .gate_mut()
+            .admit(t(0), &policy, Occupant::Job(7))
+            .unwrap();
+
+        let mut after = grants();
+        assert_eq!(
+            after.restore(before.snapshot(), &LedgerFacts::default()),
+            []
+        );
+        assert_eq!(after.gate_mut().busy(), None);
+        assert_eq!(
+            after.snapshot().gate.accepted.len(),
+            1,
+            "the job's acceptance still counts against the hourly cap"
+        );
+    }
+
+    #[test]
+    fn restore_carries_the_high_water_mark() {
+        let mut facts = LedgerFacts::default();
+        let mut before = grants();
+        approved(&mut before, t(100));
+        record(&mut facts, &mut before);
+
+        let mut after = grants();
+        after.restore(before.snapshot(), &facts);
+        let Issuance::Fresh(cert) = after.issue(t(50), "web01", KEY, false).unwrap() else {
+            panic!("expected a fresh certificate");
+        };
+        assert_eq!(
+            cert.valid_after,
+            t(100),
+            "a clock that stepped back across the restart is clamped"
+        );
     }
 }

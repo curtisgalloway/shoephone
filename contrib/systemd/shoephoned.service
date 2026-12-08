@@ -11,8 +11,9 @@
 # root-only and `init-ca` and `enroll` assume that. Everything root could
 # otherwise do is taken away below: no capabilities, no new privileges, a
 # read-only view of the system, and the state directory as the only
-# writable path. A restart fails closed by design (open windows are gone),
-# so Restart= only covers a crash, never a clean stop.
+# writable path. Open windows are saved in the state directory and survive
+# a restart, so stopping this unit does not close one; `shoephone disavow`
+# does. Restart= only covers a crash, never a clean stop.
 
 [Unit]
 Description=shoephone grant daemon

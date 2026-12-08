@@ -12,12 +12,14 @@
 use std::collections::VecDeque;
 use std::time::{Duration, SystemTime};
 
+use serde::{Deserialize, Serialize};
+
 use crate::grant::{Policy, Refusal};
 
 pub(crate) const HOUR: Duration = Duration::from_secs(60 * 60);
 
 /// What holds the gate's single slot: a request awaiting a verdict.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Occupant {
     /// An SSH grant request, by its id.
     Ssh(u64),
@@ -26,7 +28,7 @@ pub enum Occupant {
 }
 
 /// The shared slot, rate cap and cooldown for one approver.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Gate {
     occupant: Option<Occupant>,
     /// Times of accepted requests in the last hour, oldest first.
@@ -93,6 +95,13 @@ impl Gate {
         if self.occupant == Some(occupant) {
             self.occupant = None;
         }
+    }
+
+    /// Free the slot whoever holds it. Only for restoring a saved gate whose
+    /// holder did not come back with it; a live request frees its own slot
+    /// with [`Gate::release`].
+    pub(crate) fn vacate(&mut self) {
+        self.occupant = None;
     }
 
     /// Who holds the slot, if anyone.
