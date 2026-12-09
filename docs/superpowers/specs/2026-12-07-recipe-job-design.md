@@ -5,11 +5,12 @@
 
 # Recipes: an agent runs one named command with secrets after one phone tap
 
-Status: draft for the operator's approval, 2026-12-07. Nothing here is built.
-Decisions marked **(operator)** were made by the operator on 2026-12-07;
-**(builder's call)** marks the author's defaults, open to change in review.
-The questions the operator still has to answer are collected under
-[Open questions](#open-questions).
+Status: approved by the operator for planning, 2026-12-09. Nothing here is
+built. Decisions marked **(operator)** were made by the operator, on
+2026-12-07 or 2026-12-09 as the table under [Decisions made](#decisions-made)
+says; **(builder's call)** marks the author's defaults, open to change in
+review. The build plan is
+[`../plans/2026-12-09-recipe-jobs.md`](../plans/2026-12-09-recipe-jobs.md).
 
 ## Terms
 
@@ -99,14 +100,19 @@ and an agent cannot loosen its own.
 
 ## Decisions made
 
-All **(operator)**, 2026-12-07, from a structured interview.
+All **(operator)**, from two structured interviews.
 
-| Question | Decision |
-|---|---|
-| What may an agent ask the runner to run? | Named recipes only. No free-form commands. |
-| How does the runner get its secrets? | A new vault that holds only what recipes use, read by the runner's own service account. |
-| What do the first recipes cover? | One-off API calls; Worker and site deploys; backup operations; Terraform and Ansible. |
-| Phone-approved writes into the secrets manager? | Not now. Recorded under [Later](#later). |
+| Question | Decision | Date |
+|---|---|---|
+| What may an agent ask the runner to run? | Named recipes only. No free-form commands. | 2026-12-07 |
+| How does the runner get its secrets? | A new vault that holds only what recipes use, read by the runner's own service account. | 2026-12-07 |
+| What do the first recipes cover? | One-off API calls; Worker and site deploys; backup operations; Terraform and Ansible. | 2026-12-07 |
+| Phone-approved writes into the secrets manager? | Not now. Recorded under [Later](#later). | 2026-12-07 |
+| Does the runner verify the approver's signature itself? | Yes, for recipe jobs. | 2026-12-09 |
+| May a recipe return values? | Declared result fields only, each with a pattern. | 2026-12-09 |
+| What does a deploy recipe build from? | The head of a named branch, pinned by commit in the scope. One approval per deploy. | 2026-12-09 |
+| Does the runner hold an SSH credential for Ansible? | No. Ansible stays on shoephone SSH windows. | 2026-12-09 |
+| One recipe at a time? | No. Several may run at once. | 2026-12-09 |
 
 ## Design
 
@@ -187,7 +193,7 @@ control could still get new code trusted. For recipes the bound would be "any
 configured recipe, with any allowed parameters, at any time", with no person
 involved.
 
-So for recipe jobs **(builder's call, see Open question 1)**:
+So for recipe jobs **(operator)**:
 
 - The runner's configuration lists the approver devices' public keys. The
   operator copies each one there at enrollment, at the runner's console.
@@ -223,6 +229,49 @@ An approval is good for one run. Every step is a ledger line and a
 content-free push, as for the other job kinds. A claimed job that never
 reports lapses to `outcome_unknown` after the existing claim lifetime.
 
+### Several recipes may run at once
+
+**(operator)** Today one job exists at a time: a new request is refused
+while any job is unfinished. For recipes that rule is relaxed after the
+approval, and only there.
+
+- **Asking stays one at a time.** The gate's slot is held from filing until
+  the verdict, exactly as now, so the phone never shows two questions.
+- **Running does not block asking.** Once a recipe is approved, its slot is
+  free. The next request may be filed while the first is still running.
+
+Limits **(builder's call)**:
+
+- At most `max_running` recipes run at once on a runner (default 4). A
+  request that would exceed it is refused `busy` before anyone is asked.
+- A recipe never runs beside another run of itself, unless its definition
+  says `parallel = true`. Two backups of one repository at once is a
+  mistake; two DNS changes are not.
+- `trust` and `apply` keep today's rule among themselves: one at a time. A
+  recipe may run beside one of them.
+
+The runner therefore runs each claimed job in its own worker and keeps
+polling. Its journal already records every claim and unreported result, so
+recovery after a restart covers several jobs the same way it covers one.
+
+### How the daemon knows the recipes
+
+The daemon's configuration names each recipe and the runner that serves it,
+as it does for projects **(builder's call)**:
+
+```toml
+[recipes.dns-record-delete]
+runner = "runner-a"
+```
+
+A request for a recipe the daemon does not list is refused before it is
+queued. The definition itself stays on the runner. So that an agent can see
+what it may ask for, the runner sends the daemon a catalog when it starts:
+each recipe's name, description and parameter declarations, with the
+definition digest. The catalog is display data. The runner alone decides
+what a recipe does, and it validates every request against its own
+definition, never the daemon's copy.
+
 ### What comes back to the agent
 
 Nothing a command prints is returned by default. The agent gets the outcome
@@ -232,7 +281,7 @@ runner, as Terraform's does.
 
 Some recipes are only useful if they return something: a created record's
 id, a backup snapshot's name. A recipe may declare result fields
-**(builder's call, see Open question 2)**:
+**(operator)**:
 
 ```toml
 [recipes.backup-snapshot.result]
@@ -259,8 +308,7 @@ An API call or a backup command needs no source code. A deploy does: it
 builds and publishes whatever is in a repository, and it runs that
 repository's build scripts beside a publishing credential.
 
-For these, a recipe names a `source` **(builder's call, see Open question
-3)**: a git remote and a branch the runner can read. At submit, the runner
+For these, a recipe names a `source` **(operator)**: a git remote and a branch the runner can read. At submit, the runner
 fetches the branch head, and the scope's `tree` is the digest of that tree.
 The phone shows the commit id and its subject line. The command runs in a
 copy of exactly that tree. The approver is not reviewing code on the phone;
@@ -294,9 +342,9 @@ exited nonzero. Every other outcome fits the existing codes.
   them, and no instruction file tells an agent when to use `shoephone apply`.
   The one recorded attempt, on 2026-12-04, failed at `init` before any
   prompt. These are fixes in the operator's infrastructure repository.
-- **Ansible.** A playbook run is a recipe with a source tree, plus an SSH
-  credential on the runner. Whether the runner should hold one is Open
-  question 4.
+- **Ansible.** **(operator)** The runner does not hold an SSH credential, so
+  a playbook is not a recipe. Agents keep running playbooks themselves over
+  a shoephone SSH window.
 - **SSH host coverage.** More hosts on the read-only tier and in the
   daemon's principal table. Configuration in the infrastructure repository.
 
@@ -313,36 +361,74 @@ exited nonzero. Every other outcome fits the existing codes.
 - **A hosted daemon.** Depends on the item above and on the saved grant
   state.
 
-## Open questions
+## Requirements
 
-1. **Should the runner verify the approver's signature itself for recipe
-   jobs?** Recommended yes. It costs one more enrollment step (copying each
-   device's public key to the runner) and WebAuthn verification code in the
-   runner. Without it, recipes are only as trustworthy as the daemon's host.
-2. **May a recipe return declared result fields?** Recommended yes, with a
-   pattern per field. The alternative is exit status only, which is safer
-   and makes several recipes (create a mirror, take a snapshot) awkward.
-3. **What does a deploy recipe build from?** Recommended: the head of a
-   named branch on a remote the runner reads, pinned by commit in the scope.
-   The alternative is the Terraform flow, where each new revision is first
-   trusted on the phone with a diff. That is two approvals per deploy.
-4. **Should the runner hold an SSH credential so it can run Ansible?** That
-   makes the runner able to administer hosts, which it cannot do today. The
-   alternative keeps Ansible on the existing path: the agent runs it over a
-   shoephone SSH window.
-5. **One recipe at a time?** Today one job runs at a time across all
-   projects. Recommended: keep that for recipes.
+Labels are stable; the build plan refers to them.
 
-## Build outline
+- **R1 Named recipes.** An agent can run only a recipe in the runner's
+  configuration. It supplies parameter values and nothing else. No shell
+  interprets any part of the command.
+- **R2 Parameters.** Every value is checked against its declared type and
+  constraint. A request that fails is refused before anyone is asked and
+  costs no cooldown.
+- **R3 Signed scope.** The approver signs the recipe name, the definition
+  digest, the rendered arguments digest, the tree digest, the runner's nonce
+  and the daemon's nonce. If the definition, the arguments or the tree differ
+  at claim from what was signed, nothing runs.
+- **R4 Runner-side verification.** The runner runs a recipe only after it
+  has itself verified the approver's assertion against a device key in its
+  own configuration, over a challenge it computed. An assertion for another
+  scope, another relying party, an unlisted device, or one already used is
+  refused.
+- **R5 One approval, one run.** A claim succeeds once.
+- **R6 Shared gate.** Recipe requests share the gate with SSH grants and
+  Terraform jobs: one request awaiting a verdict, the hourly cap, the
+  cooldown.
+- **R7 Concurrency.** Approved recipes may run at once, within
+  `max_running`, never two runs of one recipe unless it allows that, and
+  beside at most one Terraform job.
+- **R8 Output.** The agent receives the outcome, the exit status, the
+  duration, and declared result fields that match their patterns and contain
+  no resolved secret. Standard output and standard error are never returned.
+- **R9 Sandbox and secrets.** A recipe runs as its configured unprivileged
+  user, in the existing sandbox, with a cleared environment. Secrets arrive
+  only as environment variables resolved by the runner.
+- **R10 Source trees.** A recipe with a source runs exactly the commit the
+  approver was shown. A branch that moves after the approval does not change
+  what runs.
+- **R11 Audit.** Every step of a recipe job is a ledger line and a push. A
+  claimed job that never reports becomes `outcome_unknown`.
+- **R12 CLI.** `shoephone run` and `shoephone recipes` follow the CLI
+  contract: `--json`, the exit-code bands, exit `103` for a command that ran
+  and failed, and `SKILL.md`.
+- **R13 No regression.** `trust`, `apply` and SSH grants behave as before.
+  The existing scope vectors are unchanged and new ones are added for the
+  approver app.
 
-For sizing only; a plan follows approval of this design.
+## Verification strategy
 
-1. Scope format, test vectors, and the job state machine's third kind.
-2. Runner: recipe configuration, parameter validation, rendering, sandboxed
-   execution, logs, result fields.
-3. Runner-side approval verification and device keys in the runner's
-   configuration.
-4. Daemon: routes, ledger kinds, pushes, the approve page.
-5. CLI: `run` and `recipes`, the exit code, `SKILL.md`.
-6. Source-tree recipes.
-7. The approver app, which vendors the scope vectors, in its own repository.
+- Unit tests for each pure piece: the scope bytes against fixed vectors,
+  parameter validation, rendering, the definition digest, assertion
+  verification with generated keys, the job state machine and its
+  concurrency rules.
+- Integration tests with the daemon and runner in one process, driven over
+  real HTTP, using the `test-hooks` sandbox bypass and a software
+  authenticator for the approval.
+- The project checks on every milestone: `cargo fmt --check`,
+  `cargo clippy --all-targets -- -D warnings`, `cargo test`,
+  `cargo build --release`.
+- On a Linux host before deployment: the full test suite and the real
+  `bwrap` sandbox test, which cannot run on the macOS build machine.
+
+## Risks
+
+- **WebAuthn verification in the runner** is new security code. The runner
+  reuses the library the daemon already depends on where it can.
+- **Concurrency in the runner** changes a loop that is single-job today.
+  The journal and recovery paths get the most review attention.
+- **A deploy recipe runs a repository's build scripts beside a publishing
+  credential.** The protection is the forge's rules for that branch, which
+  this design does not control. The runner's packet filter limits where
+  such a build can send anything.
+- **The approver app** vendors the scope vectors and needs its own change
+  to show a recipe. Until then the web approve page is the approver.
