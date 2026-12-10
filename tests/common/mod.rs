@@ -218,6 +218,7 @@ pub async fn start_everything(
                 )
             })
             .collect(),
+        attest: Default::default(),
     };
     let daemon = Arc::new(Daemon::new(config).unwrap());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

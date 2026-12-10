@@ -93,6 +93,21 @@ of credentials; the daemon holds none. See
 [design](docs/superpowers/specs/2026-10-26-plan-approval-design.md) and the
 [deployment checklist](contrib/runner/README.md).
 
+## Attest: approvals for other services
+
+A service that gates its own admin actions (a message board, say) can ask
+the person to approve on the same phone. The service builds a short
+statement; `shoephone attest <service> --statement FILE --reason "..."`
+shows it on the phone, and returns the signed assertion. The service checks
+that assertion itself against the approver key listed by `GET /api/status`,
+so the daemon is only a relay. Each service must be listed in the daemon's
+config:
+
+```toml
+[attest.board]
+description = "Message board admin action"
+```
+
 ## Deploying the daemon
 
 Run `shoephoned` on a small machine outside the failure domain of the hosts

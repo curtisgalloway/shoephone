@@ -252,6 +252,10 @@ pub enum Refusal {
     KeyMismatch,
     /// No Terraform project of that name is configured.
     UnknownProject,
+    /// No attest service of that name is configured.
+    UnknownService,
+    /// An attest statement that is not safe to show and sign.
+    MalformedStatement,
     /// The job's scope was already submitted and cannot change.
     ScopeFrozen,
     /// The approved job was already claimed.
@@ -292,6 +296,11 @@ impl fmt::Display for Refusal {
             Refusal::NoWindow => write!(f, "no approved window for that host"),
             Refusal::KeyMismatch => write!(f, "window was approved for a different key"),
             Refusal::UnknownProject => write!(f, "no Terraform project with that name"),
+            Refusal::UnknownService => write!(f, "no attest service with that name"),
+            Refusal::MalformedStatement => write!(
+                f,
+                "the statement is malformed: 1 to 24 fields, lowercase keys, one-line values"
+            ),
             Refusal::ScopeFrozen => write!(f, "the scope was already submitted"),
             Refusal::AlreadyClaimed => write!(f, "the approval was already claimed"),
             Refusal::WrongRunner => write!(f, "not the runner assigned to that project"),

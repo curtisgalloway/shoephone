@@ -25,6 +25,8 @@ pub enum Occupant {
     Ssh(u64),
     /// A Terraform job, by its id.
     Job(u64),
+    /// An attest request, by its id.
+    Attest(u64),
 }
 
 /// The shared slot, rate cap and cooldown for one approver.

@@ -22,10 +22,13 @@ use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use serde_json::json;
 use ssh_key::sha2::{Digest, Sha256};
 
-use shoephone::api::{ApproverState, ErrorReply, RequestBody, RequestState};
+use shoephone::api::{
+    ApproverState, AttestBody, AttestField, AttestStatus, ErrorReply, RequestBody, RequestState,
+    StatusReply,
+};
 use shoephone::ca::UserCa;
 use shoephone::client::Client;
-use shoephone::config::{Config, PolicyConfig};
+use shoephone::config::{AttestServiceConfig, Config, PolicyConfig};
 use shoephone::server::Daemon;
 use shoephone::session::Session;
 use shoephone::store::{EnrollCode, Store, sha256_hex};
@@ -334,6 +337,13 @@ async fn start(dir: &Path) -> (Client, Arc<Daemon>) {
         access: None,
         runners: Default::default(),
         projects: Default::default(),
+        attest: [(
+            "board".to_owned(),
+            AttestServiceConfig {
+                description: "Board admin action".into(),
+            },
+        )]
+        .into(),
     };
     let daemon = Arc::new(Daemon::new(config).unwrap());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1325,6 +1335,172 @@ async fn assertion_over_ssh_challenge_cannot_approve_job() {
     let c = client.clone();
     let status = blocking(move || c.job(id)).await.unwrap();
     assert_eq!(status.state, "waiting", "the job must still be waiting");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The attest flow end to end, checked the way an outside service checks
+/// it: rebuild the statement from its own copy, then verify the assertion
+/// against the public key `status` lists, never trusting the daemon's word.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attest_returns_an_assertion_a_service_can_verify_itself() {
+    let dir = scratch("attest");
+    let (client, _daemon) = start(&dir).await;
+    let client = Arc::new(client);
+    let base = client.base().to_owned();
+    let agent = test_agent();
+    let (mut key, user_handle_b64, _) = enroll(&dir, &base, &agent, "test-phone");
+
+    // What the service pinned: the approver key from `status`.
+    let status: StatusReply = expect_ok(agent.get(format!("{base}/api/status")).call().unwrap());
+    assert_eq!(status.approvers.len(), 1);
+    let pinned = status.approvers[0].clone();
+    assert_eq!(pinned.credential_id, b64url(&key.cred_id));
+    assert_eq!(pinned.alg, -7);
+
+    let fields = vec![
+        AttestField {
+            key: "action".into(),
+            value: "admin_user_add".into(),
+        },
+        AttestField {
+            key: "user".into(),
+            value: "helper".into(),
+        },
+    ];
+    let service_nonce = "c2VydmljZS1ub25jZS0xMjM0NTY3OA".to_owned();
+    let body = AttestBody {
+        service: "board".into(),
+        fields: fields.clone(),
+        service_nonce: service_nonce.clone(),
+        requester: "agent".into(),
+        reason: "add a helper account".into(),
+        context: None,
+    };
+
+    // An unknown service is refused before anyone is asked.
+    let mut other = body.clone();
+    other.service = "bank".into();
+    let resp = agent
+        .post(format!("{base}/api/attest"))
+        .send_json(&other)
+        .unwrap();
+    expect_error(resp, 400, "unknown_service");
+
+    let c = client.clone();
+    let b = body.clone();
+    let reply = blocking(move || c.attest(&b)).await.unwrap();
+
+    // While it waits, nothing else may be asked.
+    let resp = agent
+        .post(format!("{base}/api/attest"))
+        .send_json(&body)
+        .unwrap();
+    expect_error(resp, 409, "busy");
+
+    let state: ApproverState = expect_ok(agent.get(format!("{base}/api/pending")).call().unwrap());
+    assert!(state.pending.is_none() && state.job.is_none());
+    let view = state.attest.expect("the attest request is waiting");
+    assert_eq!(view.id, reply.id);
+    assert_eq!(view.description, "Board admin action");
+    assert_eq!(view.fields, fields);
+    assert_eq!(view.match_code, reply.match_code);
+
+    let c = client.clone();
+    let id = reply.id;
+    assert_eq!(
+        blocking(move || c.attest_poll(id)).await.unwrap(),
+        AttestStatus::Pending
+    );
+
+    let rcr: RequestChallengeResponse = expect_ok(
+        agent
+            .post(format!("{base}/api/approve/start"))
+            .send_json(json!({ "id": reply.id }))
+            .unwrap(),
+    );
+    let statement = format!(
+        "shoephone-attest-v1\nservice=board\naction=admin_user_add\nuser=helper\nservice_nonce={service_nonce}\nnonce={}\n",
+        view.nonce
+    );
+    let challenge_b64 = b64url(rcr.public_key.challenge.as_slice());
+    assert_eq!(challenge_b64, b64url(&sha256(statement.as_bytes())));
+
+    let assertion = key.assert(&challenge_b64, 0x05, &user_handle_b64);
+    let done: serde_json::Value = expect_ok(
+        agent
+            .post(format!("{base}/api/approve/finish"))
+            .send_json(json!({ "id": reply.id, "credential": assertion }))
+            .unwrap(),
+    );
+    assert_eq!(done["approved"], reply.id);
+
+    let c = client.clone();
+    let (nonce, got) = match blocking(move || c.attest_poll(id)).await.unwrap() {
+        AttestStatus::Approved {
+            nonce,
+            assertion,
+            device,
+        } => {
+            assert_eq!(device, "test-phone");
+            (nonce, assertion)
+        }
+        other => panic!("expected approved, got {other:?}"),
+    };
+    assert_eq!(nonce, view.nonce);
+
+    // The service's own check.
+    let bytes = |field: &str| {
+        URL_SAFE_NO_PAD
+            .decode(got["response"][field].as_str().unwrap())
+            .unwrap()
+    };
+    let client_data = bytes("clientDataJSON");
+    let auth_data = bytes("authenticatorData");
+    let signature = bytes("signature");
+    let cd: serde_json::Value = serde_json::from_slice(&client_data).unwrap();
+    let rebuilt = format!(
+        "shoephone-attest-v1\nservice=board\naction=admin_user_add\nuser=helper\nservice_nonce={service_nonce}\nnonce={nonce}\n"
+    );
+    assert_eq!(cd["challenge"], b64url(&sha256(rebuilt.as_bytes())));
+    assert_eq!(cd["type"], "webauthn.get");
+    assert_eq!(cd["origin"], "http://localhost");
+    assert_eq!(&auth_data[..32], &sha256(b"localhost"));
+    assert_eq!(auth_data[32] & 0x05, 0x05, "user present and verified");
+    let mut point = vec![0x04];
+    for c in ["x", "y"] {
+        point.extend(
+            URL_SAFE_NO_PAD
+                .decode(pinned.jwk[c].as_str().unwrap())
+                .unwrap(),
+        );
+    }
+    let mut signed = auth_data.clone();
+    signed.extend_from_slice(&sha256(&client_data));
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_ASN1, &point)
+        .verify(&signed, &signature)
+        .expect("the assertion verifies against the pinned key");
+
+    // The slot is free again, and the request can't be approved twice.
+    let resp = agent
+        .post(format!("{base}/api/approve/start"))
+        .send_json(json!({ "id": reply.id }))
+        .unwrap();
+    expect_error(resp, 404, "no_such_request");
+    let c = client.clone();
+    let b = body.clone();
+    let second = blocking(move || c.attest(&b)).await.unwrap();
+    let resp = agent
+        .post(format!("{base}/api/decline"))
+        .send_json(json!({ "id": second.id }))
+        .unwrap();
+    let _: serde_json::Value = expect_ok(resp);
+    let c = client.clone();
+    let id = second.id;
+    assert_eq!(
+        blocking(move || c.attest_poll(id)).await.unwrap(),
+        AttestStatus::Declined
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

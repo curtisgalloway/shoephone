@@ -29,6 +29,7 @@ shoephone disavow <host>             # end the window early; unload the key
 shoephone status                     # list open windows and the active Terraform job
 shoephone trust <project> --reason "..."
 shoephone apply <project> --manifest FILE --reason "..." [--allow-destroy]
+shoephone attest <service> --statement FILE --reason "..."   # FILE may be -
 shoephone --skill                    # print this document
 shoephone --version
 ```
@@ -112,6 +113,30 @@ runner has planned.
 `trust` sends what `git archive` produces. It honors `export-ignore` and
 `export-subst` and archives submodules empty, so what is reviewed and run is
 the archived form, and modules that live in submodules are absent.
+
+## Attest: a service asks the person to sign a statement
+
+Some services gate their own admin actions on the person's approval and
+check the signature themselves. Such a service gives you a statement:
+
+```json
+{"fields": [{"key": "action", "value": "admin_user_add"}, {"key": "user", "value": "helper"}],
+ "service_nonce": "<the service's nonce>"}
+```
+
+`shoephone attest <service> --statement FILE --reason "..."` sends it to the
+daemon (the service must be listed in the daemon's `[attest]` table), prints
+the match code, and waits. The phone shows every field and signs them. On
+approval, `--json` prints:
+
+```
+{"state": "approved", "nonce": "<daemon nonce>", "assertion": {...}, "device": "<name>"}
+```
+
+Pass `nonce` and `assertion` to the service; it verifies them against the
+approver key it pinned. Nothing else happens on approval. Declined or timed
+out exits 12, as for `request`. The request shares the one-at-a-time slot,
+the hourly cap and the cooldown with SSH requests and jobs.
 
 ## Exit status
 

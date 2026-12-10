@@ -55,6 +55,8 @@ impl Error {
             Error::Daemon { http, reply } => match reply.code.as_str() {
                 "unknown_host"
                 | "unknown_project"
+                | "unknown_service"
+                | "malformed_statement"
                 | "bad_key"
                 | "bad_archive"
                 | "bad_request"
@@ -199,6 +201,14 @@ impl Client {
 
     pub fn apply(&self, body: &ApplyBody) -> Result<JobReply, Error> {
         self.post("/api/apply", body)
+    }
+
+    pub fn attest(&self, body: &AttestBody) -> Result<AttestReply, Error> {
+        self.post("/api/attest", body)
+    }
+
+    pub fn attest_poll(&self, id: u64) -> Result<AttestStatus, Error> {
+        self.get(&format!("/api/attest/{id}"))
     }
 
     pub fn job(&self, id: u64) -> Result<JobStatus, Error> {

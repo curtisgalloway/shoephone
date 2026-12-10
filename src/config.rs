@@ -72,6 +72,20 @@ pub struct Config {
     /// Terraform projects, each served by exactly one configured runner.
     #[serde(default)]
     pub projects: BTreeMap<String, ProjectConfig>,
+    /// Outside services that may ask the approver to sign a statement (see
+    /// `crate::attest`), by name. A request for a service not listed here is
+    /// refused before anyone is asked.
+    #[serde(default)]
+    pub attest: BTreeMap<String, AttestServiceConfig>,
+}
+
+/// One service that may file attest requests.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttestServiceConfig {
+    /// One line the approver reads above the statement, such as
+    /// "Message board admin action".
+    pub description: String,
 }
 
 /// One runner's identity.
@@ -204,6 +218,18 @@ impl Config {
                 ));
             }
         }
+        for (name, service) in &self.attest {
+            if !crate::scope::slug(name) {
+                return Err(format!(
+                    "attest service {name:?} must be 1 to 64 of A-Z a-z 0-9 . _ -"
+                ));
+            }
+            if !crate::scope::clean(&service.description) || service.description.len() > 200 {
+                return Err(format!(
+                    "attest service {name:?}: description must be one line of at most 200 bytes"
+                ));
+            }
+        }
         self.runner_keys()?;
         let policy = self.policy();
         if policy.cert_ttl > policy.max_window || policy.default_window > policy.max_window {
@@ -230,6 +256,11 @@ impl Config {
             keys.insert(name.clone(), key);
         }
         Ok(keys)
+    }
+
+    /// The names of the configured attest services.
+    pub fn attest_services(&self) -> std::collections::BTreeSet<String> {
+        self.attest.keys().cloned().collect()
     }
 
     pub fn policy(&self) -> Policy {
@@ -344,6 +375,25 @@ web01 = "agent-admin:web01"
         let extra = format!("{ok}\nsurprise = 1\n");
         assert!(toml::from_str::<Config>(&extra).is_err());
         let extra = ok.replace("runner = \"r1\"", "runner = \"r1\"\nsurprise = 1");
+        assert!(toml::from_str::<Config>(&extra).is_err());
+    }
+
+    #[test]
+    fn attest_services_are_checked() {
+        let ok = format!("{MINIMAL}\n[attest.board]\ndescription = \"Board admin action\"\n");
+        let c: Config = toml::from_str(&ok).unwrap();
+        c.validate().unwrap();
+        assert!(c.attest_services().contains("board"));
+
+        let bad = format!("{MINIMAL}\n[attest.\"a b\"]\ndescription = \"x\"\n");
+        let c: Config = toml::from_str(&bad).unwrap();
+        assert!(c.validate().unwrap_err().contains("attest service"));
+
+        let bad = format!("{MINIMAL}\n[attest.board]\ndescription = \"\"\n");
+        let c: Config = toml::from_str(&bad).unwrap();
+        assert!(c.validate().unwrap_err().contains("description"));
+
+        let extra = format!("{ok}surprise = 1\n");
         assert!(toml::from_str::<Config>(&extra).is_err());
     }
 }
