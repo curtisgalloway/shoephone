@@ -241,6 +241,41 @@ impl From<&JobEvent> for LedgerEntry {
     }
 }
 
+impl From<&crate::attest::AttestEvent> for LedgerEntry {
+    /// `host` carries the service name. The statement's fields are not
+    /// copied: the ledger records that a service asked and how it ended, and
+    /// the service keeps its own record of what was approved.
+    fn from(e: &crate::attest::AttestEvent) -> Self {
+        use crate::attest::AttestEvent as E;
+        let (kind, service, at, id) = match e {
+            E::Requested {
+                id, service, at, ..
+            } => ("attest_requested", service, at, id),
+            E::Approved { id, service, at } => ("attest_approved", service, at, id),
+            E::Declined { id, service, at } => ("attest_declined", service, at, id),
+            E::TimedOut { id, service, at } => ("attest_timed_out", service, at, id),
+        };
+        LedgerEntry {
+            seq: None,
+            at: unix(*at),
+            kind: kind.to_owned(),
+            host: service.clone(),
+            id: Some(*id),
+            serial: None,
+            until: None,
+            reason: match e {
+                E::Requested { reason, .. } => Some(reason.clone()),
+                _ => None,
+            },
+            context: match e {
+                E::Requested { context, .. } => context.clone(),
+                _ => None,
+            },
+            category: None,
+        }
+    }
+}
+
 /// A trusted candidate, durable across restarts: the digest the project's
 /// runner may apply from, and the schema it was trusted under.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

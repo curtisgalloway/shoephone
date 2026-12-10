@@ -28,7 +28,7 @@ pub fn challenge_of(bytes: &[u8]) -> [u8; 32] {
 /// True for free text safe to put on a line the approver reads: non-empty,
 /// with no control character, Unicode line or paragraph separator, NEL, or
 /// bidirectional mark, embedding, override or isolate.
-fn clean(s: &str) -> bool {
+pub(crate) fn clean(s: &str) -> bool {
     !s.is_empty()
         && !s.chars().any(|c| {
             c.is_control()
@@ -46,7 +46,7 @@ fn clean(s: &str) -> bool {
 }
 
 /// `^[A-Za-z0-9._-]{1,64}$`, ASCII only.
-fn slug(s: &str) -> bool {
+pub(crate) fn slug(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))

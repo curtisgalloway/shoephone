@@ -12,8 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use serde_json::json;
 use shoephone::api::{
-    ApplyBody, JobReply, JobStatus, MAX_ARCHIVE_BYTES, MAX_MANIFEST_BYTES, RequestBody,
-    RequestState, TrustBody,
+    ApplyBody, AttestBody, AttestField, AttestStatus, JobReply, JobStatus, MAX_ARCHIVE_BYTES,
+    MAX_MANIFEST_BYTES, RequestBody, RequestState, TrustBody,
 };
 use shoephone::client::{Client, Error};
 use shoephone::exit::{SKILL, Status, VERSION};
@@ -43,6 +43,7 @@ struct Opts {
     reason: Option<String>,
     context: Option<String>,
     manifest: Option<String>,
+    statement: Option<String>,
     allow_destroy: bool,
     positional: Vec<String>,
 }
@@ -55,6 +56,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         reason: None,
         context: None,
         manifest: None,
+        statement: None,
         allow_destroy: false,
         positional: Vec::new(),
     };
@@ -71,6 +73,12 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--manifest" => {
                 let v = it.next().ok_or("--manifest needs a file")?;
                 opts.manifest = Some(v.clone());
+            }
+            "--statement" => {
+                let v = it
+                    .next()
+                    .ok_or("--statement needs a file, or - for stdin")?;
+                opts.statement = Some(v.clone());
             }
             "--reason" => {
                 let v = it.next().ok_or("--reason needs text")?;
@@ -144,6 +152,11 @@ fn run(args: &[String]) -> Status {
         (Some("disavow"), Some(h)) => disavow(&opts, h),
         (Some("trust"), Some(p)) => trust(&opts, p),
         (Some("apply"), Some(p)) => apply(&opts, p),
+        (Some("attest"), Some(svc)) => attest(&opts, svc),
+        (Some("attest"), None) => {
+            eprintln!("shoephone: attest needs a service; try --skill");
+            Status::Usage
+        }
         (Some("request" | "renew" | "disavow"), None) => {
             eprintln!(
                 "shoephone: {} needs a host; try --skill",
@@ -491,6 +504,120 @@ fn request(opts: &Opts, host: &str) -> Status {
     };
     let _ = ends_at;
     load(opts, &client, &session, host, &public_key, "approved")
+}
+
+/// The statement file `attest` reads: what the service wants signed.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Statement {
+    fields: Vec<AttestField>,
+    service_nonce: String,
+}
+
+/// `shoephone attest <service> --statement FILE --reason "..."`: ask the
+/// approver to sign a service's statement, wait, and print the signed
+/// assertion for the service to check. Nothing is loaded or run here.
+fn attest(opts: &Opts, service: &str) -> Status {
+    let Some(reason) = opts
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    else {
+        eprintln!("shoephone: --reason is required: say what is being approved and why");
+        return Status::Usage;
+    };
+    let Some(path) = opts.statement.as_deref() else {
+        eprintln!("shoephone: --statement FILE is required (- reads stdin)");
+        return Status::Usage;
+    };
+    let text = if path == "-" {
+        let mut t = String::new();
+        match std::io::Read::read_to_string(
+            &mut std::io::Read::take(std::io::stdin(), 64 * 1024),
+            &mut t,
+        ) {
+            Ok(_) => t,
+            Err(e) => {
+                eprintln!("shoephone: reading the statement from stdin: {e}");
+                return Status::Usage;
+            }
+        }
+    } else {
+        match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("shoephone: {path}: {e}");
+                return Status::Usage;
+            }
+        }
+    };
+    let statement: Statement = match serde_json::from_str(&text) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!(
+                "shoephone: the statement is not {{\"fields\": [...], \"service_nonce\": \"...\"}}: {e}"
+            );
+            return Status::Usage;
+        }
+    };
+    let client = match need_client(opts) {
+        Ok(c) => c,
+        Err(s) => return s,
+    };
+    let reply = match client.attest(&AttestBody {
+        service: service.to_owned(),
+        fields: statement.fields,
+        service_nonce: statement.service_nonce,
+        requester: requester(),
+        reason: reason.to_owned(),
+        context: opts.context.clone().or_else(session_link),
+    }) {
+        Ok(r) => r,
+        Err(e) => return fail(&e),
+    };
+    eprintln!(
+        "shoephone: match code {}  <- the person compares this with their phone",
+        reply.match_code
+    );
+    if !opts.json {
+        println!("match code: {}", reply.match_code);
+    }
+    eprintln!(
+        "shoephone: waiting for a verdict (up to {} min)",
+        reply.pending_ttl.div_ceil(60)
+    );
+    let deadline = Instant::now() + Duration::from_secs(reply.pending_ttl + 30);
+    loop {
+        std::thread::sleep(Duration::from_secs(2));
+        let ended = match client.attest_poll(reply.id) {
+            Ok(AttestStatus::Pending) => None,
+            Ok(approved @ AttestStatus::Approved { .. }) => {
+                eprintln!("shoephone: approved");
+                if opts.json {
+                    println!("{}", json!(approved));
+                } else {
+                    println!("approved");
+                }
+                return Status::Ok;
+            }
+            Ok(AttestStatus::Declined) => Some("declined"),
+            Ok(AttestStatus::TimedOut) => Some("timed out"),
+            Ok(AttestStatus::Gone) => Some("gone"),
+            Err(e) => return fail(&e),
+        };
+        let ended = ended.or_else(|| (Instant::now() > deadline).then_some("timed out"));
+        if let Some(why) = ended {
+            eprintln!("shoephone: not approved ({why}); do not retry");
+            if opts.json {
+                println!(
+                    "{}",
+                    json!({ "result": null, "empty": true, "reason": format!("not approved: {why}") })
+                );
+            }
+            return Status::AuthDenied;
+        }
+    }
 }
 
 fn renew(opts: &Opts, host: &str) -> Status {

@@ -11,6 +11,7 @@
 //! and treats every byte the CLI sends as untrusted.
 
 pub mod api;
+pub mod attest;
 pub mod ca;
 pub mod client;
 pub mod config;

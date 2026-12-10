@@ -40,6 +40,7 @@ use base64::Engine as _;
 use webauthn_rs::prelude::*;
 
 use crate::api::*;
+use crate::attest::{AttestEvent, AttestScope, AttestState, Attests};
 use crate::ca::{self, UserCa};
 use crate::config::Config;
 use crate::exit::VERSION;
@@ -111,6 +112,9 @@ struct Inner {
     verifier: Verifier,
     /// What the requester said about itself, sanitized, by job id.
     job_meta: HashMap<u64, JobMeta>,
+    /// Attest requests: the one waiting, and finished ones for a while so
+    /// their requester can collect the result. In memory only, like jobs.
+    attests: Attests,
     /// The state as last written to `state.json`, so it is written again
     /// only when it has changed. `None` until the first write, and after a
     /// failed one.
@@ -138,6 +142,7 @@ impl Inner {
             trusted: BTreeMap::new(),
             verifier: Verifier::new(BTreeMap::new()),
             job_meta: HashMap::new(),
+            attests: Attests::new(),
             saved: None,
         }
     }
@@ -206,6 +211,7 @@ struct ActivityToken {
 enum CeremonyScope {
     Ssh(Scope),
     Job(JobScope),
+    Attest(AttestScope),
 }
 
 struct ApproveCeremony {
@@ -265,6 +271,8 @@ impl From<Refusal> for Fail {
             Refusal::NoWindow => (S::NOT_FOUND, "no_window", None),
             Refusal::KeyMismatch => (S::FORBIDDEN, "key_mismatch", None),
             Refusal::UnknownProject => (S::BAD_REQUEST, "unknown_project", None),
+            Refusal::UnknownService => (S::BAD_REQUEST, "unknown_service", None),
+            Refusal::MalformedStatement => (S::BAD_REQUEST, "malformed_statement", None),
             Refusal::ScopeFrozen => (S::CONFLICT, "scope_frozen", None),
             Refusal::AlreadyClaimed => (S::CONFLICT, "already_claimed", None),
             Refusal::WrongRunner => (S::FORBIDDEN, "wrong_runner", None),
@@ -407,6 +415,7 @@ impl Daemon {
                 trusted,
                 verifier,
                 job_meta: HashMap::new(),
+                attests: Attests::new(),
                 saved: None,
             }),
         })
@@ -613,11 +622,13 @@ impl Daemon {
     fn drain_and_append(&self, inner: &mut Inner) -> Vec<Push> {
         let events = inner.grants.take_events();
         let job_events = inner.jobs.take_events();
-        if !events.is_empty() || !job_events.is_empty() {
+        let attest_events = inner.attests.take_events();
+        if !events.is_empty() || !job_events.is_empty() || !attest_events.is_empty() {
             let entries: Vec<LedgerEntry> = events
                 .iter()
                 .map(LedgerEntry::from)
                 .chain(job_events.iter().map(LedgerEntry::from))
+                .chain(attest_events.iter().map(LedgerEntry::from))
                 .collect();
             if let Err(e) = self.store.append_ledger(&entries) {
                 eprintln!("shoephoned: ledger: {e}");
@@ -638,6 +649,7 @@ impl Daemon {
             .iter()
             .map(push_for)
             .chain(job_events.iter().map(push_for_job))
+            .chain(attest_events.iter().map(push_for_attest))
             .collect()
     }
 
@@ -742,6 +754,8 @@ impl Daemon {
                 post(apply).layer(DefaultBodyLimit::max(APPLY_BODY_LIMIT)),
             )
             .route("/api/job/{id}", get(job))
+            .route("/api/attest", post(attest))
+            .route("/api/attest/{id}", get(attest_poll))
             .route("/api/runner/poll", post(runner_poll))
             .route("/api/runner/archive/{id}", get(runner_archive))
             .route(
@@ -794,7 +808,9 @@ const REAP_INTERVAL: Duration = Duration::from_secs(15);
 /// The daemon holds at most one pending request or waiting job, so this is
 /// 0, 1 or 2.
 fn badge_count(inner: &mut Inner, now: SystemTime) -> u64 {
-    inner.grants.pending_count(now) + u64::from(inner.jobs.waiting(now).is_some())
+    inner.grants.pending_count(now)
+        + u64::from(inner.jobs.waiting(now).is_some())
+        + u64::from(inner.attests.has_waiting())
 }
 
 /// Remove and return the Live Activity tokens whose window is no longer
@@ -858,6 +874,19 @@ fn push_for_job(event: &JobEvent) -> Push {
         JobEvent::Declined { .. } => Push::RequestDeclined,
         JobEvent::TimedOut { .. } => Push::RequestTimedOut,
         JobEvent::Killed { .. } => Push::JobKilled,
+    }
+}
+
+/// Every attest event becomes a push, for the same audit rule. Exhaustive,
+/// with no `_` arm. An attest request reuses the SSH request's kinds, so the
+/// app's notification settings cover it without a new choice: a waiting
+/// statement interrupts like a waiting request.
+fn push_for_attest(event: &AttestEvent) -> Push {
+    match event {
+        AttestEvent::Requested { .. } => Push::RequestWaiting,
+        AttestEvent::Approved { .. } => Push::JobApproved,
+        AttestEvent::Declined { .. } => Push::RequestDeclined,
+        AttestEvent::TimedOut { .. } => Push::RequestTimedOut,
     }
 }
 
@@ -952,7 +981,7 @@ async fn page() -> Html<&'static str> {
 async fn status(State(d): App) -> Reply<StatusReply> {
     let now = now();
     let policy = d.config.policy();
-    let (devices, windows, job) = d.with(|inner| {
+    let (devices, windows, job, approvers) = d.with(|inner| {
         inner.jobs.tick(now, inner.grants.gate_mut(), &policy);
         (
             inner.devices.iter().map(|x| x.name.clone()).collect(),
@@ -961,6 +990,7 @@ async fn status(State(d): App) -> Reply<StatusReply> {
                 .jobs
                 .active(now)
                 .map(|j| job_status(j, inner.summaries.get(&j.id))),
+            inner.devices.iter().filter_map(approver_key).collect(),
         )
     });
     Ok(Json(StatusReply {
@@ -970,6 +1000,7 @@ async fn status(State(d): App) -> Reply<StatusReply> {
         windows,
         ca_fingerprint: d.ca.fingerprint().to_string(),
         job,
+        approvers,
     }))
 }
 
@@ -1445,6 +1476,130 @@ async fn job(State(d): App, Path(id): Path<u64>) -> Reply<JobStatus> {
         .ok_or_else(|| Fail::new(StatusCode::NOT_FOUND, "no_such_job", "no job with that id"))
 }
 
+/// One enrolled device's public credential, for `status`. Only EC P-256
+/// keys (ES256) are listed: that is what the app and hardware keys use, and
+/// what a service verifying attestations expects.
+fn approver_key(device: &Device) -> Option<ApproverKey> {
+    let cred = webauthn_rs::prelude::Credential::from(device.key.clone());
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    match (&cred.cred.type_, &cred.cred.key) {
+        (COSEAlgorithm::ES256, COSEKeyType::EC_EC2(ec)) if ec.curve == ECDSACurve::SECP256R1 => {
+            Some(ApproverKey {
+                name: device.name.clone(),
+                credential_id: b64(cred.cred_id.as_ref()),
+                alg: -7,
+                jwk: serde_json::json!({
+                    "kty": "EC",
+                    "crv": "P-256",
+                    "x": b64(ec.x.as_ref()),
+                    "y": b64(ec.y.as_ref()),
+                }),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// `POST /api/attest`: an outside service's statement for the approver to
+/// sign. Unauthenticated like `request`: it is rate-capped by the shared
+/// gate, the service must be configured, and nothing comes of it without
+/// the approver's signature, which the service checks itself.
+async fn attest(State(d): App, Json(body): Json<AttestBody>) -> Reply<AttestReply> {
+    let (now, policy) = (now(), d.config.policy());
+    let services = d.config.attest_services();
+    let scope = AttestScope {
+        service: body.service,
+        fields: body.fields.into_iter().map(|f| (f.key, f.value)).collect(),
+        service_nonce: body.service_nonce,
+    };
+    let context = clean_context(body.context.as_deref());
+    let a = d.audited(|inner| {
+        inner.jobs.tick(now, inner.grants.gate_mut(), &policy);
+        let id = inner.grants.next_id();
+        let mut entropy = ca::OsEntropy;
+        let a = inner.attests.request(
+            now,
+            inner.grants.gate_mut(),
+            &policy,
+            &mut entropy,
+            &services,
+            id,
+            scope,
+            &body.requester,
+            &body.reason,
+            context,
+        )?;
+        let taken = inner.grants.allocate_id();
+        debug_assert_eq!(taken, id, "the id peeked is the id taken");
+        Ok(a)
+    })?;
+    Ok(Json(AttestReply {
+        id: a.id,
+        match_code: a.match_code,
+        pending_ttl: policy.pending_ttl.as_secs(),
+    }))
+}
+
+/// `GET /api/attest/{id}`: where an attest request stands, and once it is
+/// approved, the assertion for the service.
+async fn attest_poll(State(d): App, Path(id): Path<u64>) -> Reply<AttestStatus> {
+    let (now, policy) = (now(), d.config.policy());
+    let status =
+        d.with(
+            |inner| match inner.attests.get(now, inner.grants.gate_mut(), &policy, id) {
+                None => AttestStatus::Gone,
+                Some(a) => match &a.state {
+                    AttestState::Waiting => AttestStatus::Pending,
+                    AttestState::Approved { assertion, device } => AttestStatus::Approved {
+                        nonce: a.nonce.clone(),
+                        assertion: assertion.clone(),
+                        device: device.clone(),
+                    },
+                    AttestState::Declined => AttestStatus::Declined,
+                    AttestState::TimedOut => AttestStatus::TimedOut,
+                },
+            },
+        );
+    Ok(Json(status))
+}
+
+/// The approver's view of the attest request waiting on them.
+fn attest_pending_view(
+    d: &Daemon,
+    inner: &mut Inner,
+    now: SystemTime,
+    policy: &Policy,
+) -> Option<AttestPendingView> {
+    let a = inner
+        .attests
+        .waiting(now, inner.grants.gate_mut(), policy)?
+        .clone();
+    Some(AttestPendingView {
+        id: a.id,
+        description: d
+            .config
+            .attest
+            .get(&a.scope.service)
+            .map(|s| s.description.clone())
+            .unwrap_or_default(),
+        service: a.scope.service,
+        fields: a
+            .scope
+            .fields
+            .into_iter()
+            .map(|(key, value)| AttestField { key, value })
+            .collect(),
+        service_nonce: a.scope.service_nonce,
+        nonce: a.nonce,
+        match_code: a.match_code,
+        requester: a.requester,
+        reason: a.reason,
+        context: a.context,
+        created: store::unix(a.created),
+        expires: store::unix(a.created + policy.pending_ttl),
+    })
+}
+
 async fn pending(State(d): App) -> Reply<ApproverState> {
     let (now, policy) = (now(), d.config.policy());
     let ttl = policy.pending_ttl;
@@ -1454,6 +1609,7 @@ async fn pending(State(d): App) -> Reply<ApproverState> {
         ApproverState {
             pending: inner.grants.pending(now).map(|p| pending_view(p, ttl)),
             job: job_pending_view(inner, now, &policy),
+            attest: attest_pending_view(&d, inner, now, &policy),
             enrolled: inner.devices.len(),
             windows: window_views(inner, now),
         }
@@ -1516,12 +1672,20 @@ async fn approve_start(State(d): App, Json(body): Json<ById>) -> Reply<RequestCh
                     state: JobState::Waiting { scope, nonce, .. },
                     ..
                 }) if *id == body.id => (nonce.clone(), CeremonyScope::Job(scope.clone())),
-                _ => return Err(Refusal::NoSuchRequest.into()),
+                _ => match inner
+                    .attests
+                    .waiting(now, inner.grants.gate_mut(), &policy)
+                    .filter(|a| a.id == body.id)
+                {
+                    Some(a) => (a.nonce.clone(), CeremonyScope::Attest(a.scope.clone())),
+                    None => return Err(Refusal::NoSuchRequest.into()),
+                },
             },
         };
         let bound = match &scope {
             CeremonyScope::Ssh(s) => Some(grant::bound_challenge(s, &nonce)),
             CeremonyScope::Job(s) => s.bytes_to_sign(&nonce).map(|b| scope::challenge_of(&b)),
+            CeremonyScope::Attest(s) => s.challenge(&nonce),
         }
         .ok_or_else(|| {
             Fail::new(
@@ -1626,6 +1790,26 @@ async fn approve_finish(
                     "device": device_name,
                 })))
             }
+            CeremonyScope::Attest(scope) => {
+                // The service checks this assertion itself, so it gets the
+                // credential response exactly as the device sent it.
+                let assertion = serde_json::to_value(&body.credential)
+                    .map_err(|e| Fail::internal(format!("encoding assertion: {e}")))?;
+                inner.attests.approve(
+                    now,
+                    inner.grants.gate_mut(),
+                    &policy,
+                    ceremony.id,
+                    &ceremony.nonce,
+                    &scope,
+                    assertion,
+                    &device_name,
+                )?;
+                Ok(Json(serde_json::json!({
+                    "approved": ceremony.id,
+                    "device": device_name,
+                })))
+            }
         }
     })
 }
@@ -1635,9 +1819,14 @@ async fn decline(State(d): App, Json(body): Json<ById>) -> Reply<serde_json::Val
     d.with(|inner| {
         inner.approve = None;
         inner.jobs.tick(now, inner.grants.gate_mut(), &policy);
+        inner.attests.tick(now, inner.grants.gate_mut(), &policy);
         if inner.jobs.waiting(now).is_some_and(|j| j.id == body.id) {
             inner
                 .jobs
+                .decline(now, inner.grants.gate_mut(), &policy, body.id)
+        } else if inner.attests.is_waiting(body.id) {
+            inner
+                .attests
                 .decline(now, inner.grants.gate_mut(), &policy, body.id)
         } else {
             inner.grants.decline(now, body.id)

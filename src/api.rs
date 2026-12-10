@@ -94,6 +94,94 @@ pub struct StatusReply {
     /// The Terraform job that has not finished, if any. At most one exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job: Option<JobStatus>,
+    /// The enrolled approvers' public keys, for a service that checks
+    /// attestations itself and pins them. Public data.
+    #[serde(default)]
+    pub approvers: Vec<ApproverKey>,
+}
+
+/// One enrolled approver's public credential.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApproverKey {
+    pub name: String,
+    /// The WebAuthn credential id, unpadded base64url.
+    pub credential_id: String,
+    /// The COSE algorithm number (-7 for ES256).
+    pub alg: i64,
+    /// The public key as a JWK (`kty`, `crv`, `x`, `y` for an EC key).
+    pub jwk: serde_json::Value,
+}
+
+/// One line of an attest statement.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttestField {
+    pub key: String,
+    pub value: String,
+}
+
+/// `POST /api/attest`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttestBody {
+    /// A service named in the daemon's `[attest]` table.
+    pub service: String,
+    /// What the approver reads and signs, in order.
+    pub fields: Vec<AttestField>,
+    /// The service's own nonce for this statement.
+    pub service_nonce: String,
+    #[serde(default)]
+    pub requester: String,
+    /// Why, in a sentence the person can judge. Required.
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub context: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttestReply {
+    pub id: u64,
+    pub match_code: String,
+    /// How long the daemon will wait for a verdict, in seconds.
+    pub pending_ttl: u64,
+}
+
+/// `GET /api/attest/{id}`
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case", tag = "state")]
+pub enum AttestStatus {
+    Pending,
+    /// Signed. `nonce` is the daemon's nonce, the statement's last line;
+    /// `assertion` is the approver's WebAuthn credential response
+    /// (`id`, `rawId`, `type`, `response` with `clientDataJSON`,
+    /// `authenticatorData` and `signature`), for the service to verify.
+    Approved {
+        nonce: String,
+        assertion: serde_json::Value,
+        device: String,
+    },
+    Declined,
+    TimedOut,
+    /// Unknown, or finished too long ago.
+    Gone,
+}
+
+/// The approver's view of a waiting attest request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttestPendingView {
+    pub id: u64,
+    pub service: String,
+    /// The service's description from the daemon's configuration.
+    pub description: String,
+    pub fields: Vec<AttestField>,
+    pub service_nonce: String,
+    pub nonce: String,
+    pub match_code: String,
+    pub requester: String,
+    pub reason: String,
+    #[serde(default)]
+    pub context: Option<String>,
+    pub created: u64,
+    pub expires: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,9 +271,13 @@ pub struct JobPendingView {
 pub struct ApproverState {
     pub pending: Option<PendingView>,
     /// The Terraform job waiting on the approver, if any. At most one of
-    /// `pending` and `job` is set: the two share the approver's one slot.
+    /// `pending`, `job` and `attest` is set: they share the approver's one
+    /// slot.
     #[serde(default)]
     pub job: Option<JobPendingView>,
+    /// The attest request waiting on the approver, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attest: Option<AttestPendingView>,
     pub enrolled: usize,
     pub windows: Vec<WindowView>,
 }

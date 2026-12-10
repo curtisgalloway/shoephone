@@ -1,0 +1,56 @@
+{
+  "note": "Shared between shoephone (Rust daemon), shoephone-app (Swift approver) and any service that checks attestations itself. Each derives the attest statement's challenge independently; each repo has a test asserting its own implementation reproduces every vector here. Edit in the daemon repo and copy to the others.",
+  "derivation": "challenge = base64url(sha256(bytes_to_sign)), no padding. bytes_to_sign is 'shoephone-attest-v1', 'service=<service>', one '<key>=<value>' line per field in order, 'service_nonce=<service nonce>', 'nonce=<daemon nonce>', each ending in a newline, UTF-8.",
+  "vectors": [
+    {
+      "name": "two fields",
+      "service": "board",
+      "fields": [
+        {
+          "key": "action",
+          "value": "admin_user_add"
+        },
+        {
+          "key": "user",
+          "value": "helper"
+        }
+      ],
+      "service_nonce": "c2VydmljZS1ub25jZS0xMjM0NTY3OA",
+      "nonce": "0000000000000000000000000000000000000000000000000000000000000000",
+      "bytes_to_sign": "shoephone-attest-v1\nservice=board\naction=admin_user_add\nuser=helper\nservice_nonce=c2VydmljZS1ub25jZS0xMjM0NTY3OA\nnonce=0000000000000000000000000000000000000000000000000000000000000000\n",
+      "challenge_sha256_hex": "b851d0c73f9e26d99ad00a789f70e06ff215114127469fa0f4136b201228f1c4",
+      "challenge_base64url": "uFHQxz-eJtma0Ap4n3Dgb_IVEUEnRp-g9BNrIBIo8cQ"
+    },
+    {
+      "name": "unicode value, json value",
+      "service": "bbs-5000",
+      "fields": [
+        {
+          "key": "action",
+          "value": "admin_topic_moderator"
+        },
+        {
+          "key": "handle",
+          "value": "curtis"
+        },
+        {
+          "key": "topic",
+          "value": "bbs-5000-dev"
+        },
+        {
+          "key": "user",
+          "value": "modérateur"
+        },
+        {
+          "key": "flags",
+          "value": "{\"coordinator\":true}"
+        }
+      ],
+      "service_nonce": "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_",
+      "nonce": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "bytes_to_sign": "shoephone-attest-v1\nservice=bbs-5000\naction=admin_topic_moderator\nhandle=curtis\ntopic=bbs-5000-dev\nuser=modérateur\nflags={\"coordinator\":true}\nservice_nonce=AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_\nnonce=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+      "challenge_sha256_hex": "4ac7d641d9b367ade32504a262cfd7366617fa96441e3f7be7625b2cb4361c7b",
+      "challenge_base64url": "SsfWQdmzZ63jJQSiYs_XNmYX-pZEHj9752JbLLQ2HHs"
+    }
+  ]
+}
