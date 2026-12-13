@@ -156,6 +156,33 @@ impl Push {
         if self.is_record() { "default" } else { "high" }
     }
 
+    /// The APNs interruption level. A waiting request is time-sensitive so
+    /// it breaks through a Focus. A window opening or closing is ordinary,
+    /// and so are a failed apply and an unknown outcome: those are records,
+    /// but they mean the real state needs checking, so they make a sound and
+    /// reach a paired watch. The rest are passive: they go into the
+    /// notification list without lighting the screen, and a passive
+    /// notification never alerts on a watch.
+    fn interruption_level(self) -> &'static str {
+        match self {
+            Push::RequestWaiting | Push::TrustWaiting | Push::ApplyWaiting => "time-sensitive",
+            Push::WindowOpened
+            | Push::WindowKilled
+            | Push::JobApproved
+            | Push::JobKilled
+            | Push::ApplyFailed
+            | Push::OutcomeUnknown => "active",
+            Push::CertificateIssued
+            | Push::RequestDeclined
+            | Push::RequestTimedOut
+            | Push::Trusted
+            | Push::PlanStarted
+            | Push::PlanRefused
+            | Push::Applied
+            | Push::JobRequested => "passive",
+        }
+    }
+
     fn tags(self) -> &'static str {
         match self {
             Push::RequestWaiting => "phone",
@@ -274,6 +301,13 @@ struct Claims {
 
 const BEARER_LIFETIME: Duration = Duration::from_secs(50 * 60);
 
+/// How long APNs keeps retrying a push that asks for an answer. A little
+/// over the default pending timeout of five minutes.
+const WAITING_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// How long APNs keeps retrying a record.
+const RECORD_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// Seconds from the Unix epoch to 2001-01-01, Apple's reference date.
 const APPLE_REFERENCE_DATE: i64 = 978_307_200;
 
@@ -341,33 +375,17 @@ impl Apns {
     /// how many things are waiting on the person (a pending request, a
     /// waiting job), and the body already announces that there is one. Open
     /// windows do not count: the Live Activity shows those, and the badge is
-    /// for what waits on the person. A waiting request is time-sensitive so it breaks
-    /// through a Focus. A window opening or closing is ordinary. The rest --
-    /// issued, declined, timed out -- are passive: they go into the
-    /// notification list, where the record is kept, without lighting the
-    /// screen, because a renewal every quarter hour must not become the
-    /// noise that trains the person to stop looking.
+    /// for what waits on the person. The interruption level is
+    /// `Push::interruption_level`: passive records go into the notification
+    /// list, where the record is kept, without lighting the screen, because
+    /// a renewal every quarter hour must not become the noise that trains
+    /// the person to stop looking.
     ///
     /// The badge is here rather than left to the app because the app only
     /// polls while it is in front: a push arriving at a closed app would set
     /// no badge at all, which is most of the time and most of the point.
     pub fn payload(push: Push, badge: u64) -> serde_json::Value {
-        let level = match push {
-            Push::RequestWaiting | Push::TrustWaiting | Push::ApplyWaiting => "time-sensitive",
-            Push::WindowOpened | Push::WindowKilled | Push::JobApproved | Push::JobKilled => {
-                "active"
-            }
-            Push::CertificateIssued
-            | Push::RequestDeclined
-            | Push::RequestTimedOut
-            | Push::Trusted
-            | Push::PlanStarted
-            | Push::PlanRefused
-            | Push::Applied
-            | Push::ApplyFailed
-            | Push::OutcomeUnknown
-            | Push::JobRequested => "passive",
-        };
+        let level = push.interruption_level();
         serde_json::json!({
             "aps": {
                 "alert": { "title": "shoephone", "body": push.body() },
@@ -377,6 +395,37 @@ impl Apns {
             },
             "shoephone": { "kind": push.kind() }
         })
+    }
+
+    /// `apns-priority`. Anything that should make a sound goes at 10, sent
+    /// at once. Apple may hold a priority-5 push for power reasons and
+    /// deliver it in a burst later; by then the phone is often unlocked,
+    /// and an iPhone that is unlocked keeps the notification instead of
+    /// passing it to the watch. Only passive records, which never alert,
+    /// can wait.
+    pub fn priority(push: Push) -> &'static str {
+        if push.interruption_level() == "passive" {
+            "5"
+        } else {
+            "10"
+        }
+    }
+
+    /// `apns-expiration`, in Unix seconds. With a nonzero value APNs stores
+    /// a push it cannot deliver at once (the phone asleep off Wi-Fi, in a
+    /// dead spot) and retries until then; without the header, storage is
+    /// left to Apple's unstated policy. A waiting request is worth
+    /// delivering only while it can still be answered; a record is worth a
+    /// day.
+    pub fn expiration(push: Push, now: SystemTime) -> u64 {
+        let ttl = if push.is_record() {
+            RECORD_TTL
+        } else {
+            WAITING_TTL
+        };
+        now.duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+            + ttl.as_secs()
     }
 
     pub fn collapse_id(push: Push) -> Option<&'static str> {
@@ -457,19 +506,20 @@ impl Apns {
     }
 
     pub async fn send(&self, push: Push, token: &str, badge: u64) -> Delivery {
-        let bearer = match self.bearer(SystemTime::now()) {
+        let now = SystemTime::now();
+        let bearer = match self.bearer(now) {
             Ok(b) => b,
             Err(e) => return Delivery::Failed(e),
         };
         let url = format!("{}/3/device/{token}", self.gateway());
-        let priority = if push.is_record() { "5" } else { "10" };
         let mut req = self
             .client
             .post(&url)
             .bearer_auth(bearer)
             .header("apns-topic", &self.config.topic)
             .header("apns-push-type", "alert")
-            .header("apns-priority", priority);
+            .header("apns-priority", Self::priority(push))
+            .header("apns-expiration", Self::expiration(push, now).to_string());
         // A collapse id makes the phone replace the previous notification of
         // the same id. Right for "a request is waiting", where only the
         // latest matters; wrong for a record, where the second issuance
@@ -792,14 +842,24 @@ mod tests {
             Push::PlanStarted,
             Push::PlanRefused,
             Push::Applied,
-            Push::ApplyFailed,
-            Push::OutcomeUnknown,
             Push::JobRequested,
         ] {
             assert!(push.is_record(), "{push:?}");
             assert_eq!(
                 Apns::payload(push, 0)["aps"]["interruption-level"],
                 "passive",
+                "{push:?}"
+            );
+        }
+        // A failed apply or an unknown outcome is still a record (no
+        // collapse id), but it means the real state needs checking, so it
+        // makes a sound and reaches a watch.
+        for push in [Push::ApplyFailed, Push::OutcomeUnknown] {
+            assert!(push.is_record(), "{push:?}");
+            assert_eq!(Apns::collapse_id(push), None, "{push:?}");
+            assert_eq!(
+                Apns::payload(push, 0)["aps"]["interruption-level"],
+                "active",
                 "{push:?}"
             );
         }
@@ -833,6 +893,44 @@ mod tests {
         }
         for push in Push::ALL {
             assert!(!push.body().contains("deploy"), "{push:?}");
+        }
+    }
+
+    #[test]
+    fn every_push_that_makes_a_sound_goes_at_priority_ten_and_expires() {
+        // A priority-5 push may be held and delivered late, when the phone
+        // is often unlocked and keeps it from the watch. Only a passive
+        // record, which never alerts anyway, may wait.
+        for push in Push::ALL {
+            let level = Apns::payload(push, 0)["aps"]["interruption-level"].clone();
+            let expected = if level == "passive" { "5" } else { "10" };
+            assert_eq!(Apns::priority(push), expected, "{push:?} ({level})");
+            assert_eq!(
+                Apns::payload(push, 0)["aps"]["sound"],
+                "default",
+                "{push:?}"
+            );
+        }
+        assert_eq!(Apns::priority(Push::RequestWaiting), "10");
+        assert_eq!(Apns::priority(Push::WindowOpened), "10");
+        assert_eq!(Apns::priority(Push::CertificateIssued), "5");
+
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        assert_eq!(
+            Apns::expiration(Push::RequestWaiting, now),
+            1_800_000_000 + 600,
+            "a waiting request is retried only while it can be answered"
+        );
+        assert_eq!(
+            Apns::expiration(Push::ApplyWaiting, now),
+            1_800_000_000 + 600
+        );
+        assert_eq!(
+            Apns::expiration(Push::CertificateIssued, now),
+            1_800_000_000 + 86_400
+        );
+        for push in Push::ALL {
+            assert!(Apns::expiration(push, now) > 1_800_000_000, "{push:?}");
         }
     }
 }
