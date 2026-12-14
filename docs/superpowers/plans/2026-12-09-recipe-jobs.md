@@ -53,6 +53,39 @@ notebook chapter.
 - Public repository: no real host names, vault names, addresses or home paths
   in any file or commit message. Recipe examples use invented names.
 
+## Rollout rules
+
+**(operator, 2026-12-14)** The existing service keeps working throughout.
+Recipes are an addition inside the same daemon and runner; there is no
+single cutover. Merging a milestone deploys nothing: the operator upgrades
+the daemon and the runner separately, when they choose. These rules bind
+every milestone, and each milestone's evidence file says how it met them.
+
+1. **`main` is safe to deploy after every milestone.** A milestone does not
+   merge with a path that an existing request (SSH grant, attest, trust,
+   apply) can reach and that is half-built. Unfinished recipe paths stay
+   unreachable or refuse cleanly.
+2. **Recipes are inert until configured.** With no `[recipes]` table in the
+   daemon's configuration and none in the runner's, the daemon and the runner
+   behave as they did before this plan. Each milestone from M4 on has a test
+   that says so.
+3. **Mixed versions work.** The daemon and the runner are upgraded at
+   different times, in either order. From M4 on, a milestone that changes
+   what they say to each other tests both mixes: a new daemon with a runner
+   that does not know recipes, and a new runner with a daemon that does not.
+   Trust and apply must work in both. An old runner handed a recipe job
+   refuses it; a new runner whose catalog upload is not understood carries
+   on without it.
+4. **Rolling back is possible.** A milestone that changes anything saved on
+   disk (the daemon's state file, the ledger, the runner's journal or its
+   trusted record) keeps the previous version able to start on what the new
+   one wrote, or says in its evidence file exactly what a rollback loses.
+5. **The runner's loop changes last and is proven before it is deployed.**
+   M7 changes the loop every Terraform job goes through. A runner built from
+   M7 or later is not deployed until the Linux verification in M9 has passed,
+   or M7's own check on a test deployment has. M7's evidence file records
+   which.
+
 ## Status
 
 | ID | Outcome | Depends on | Status |
@@ -488,6 +521,9 @@ Status: pending. Evidence: `docs/evidence/M8.md`. Notebook:
 
 - [ ] Every requirement R1 to R13 has a passing check named in the evidence
       file.
+- [ ] Each rollout rule has a passing check named in the evidence file,
+      including an upgrade and a rollback of both programs on the test
+      deployment with a window open and a Terraform job trusted.
 - [ ] The Linux run is recorded, or the milestone stays `blocked` with the
       reason.
 - [ ] The docs describe what was built, and nothing in them names a real
