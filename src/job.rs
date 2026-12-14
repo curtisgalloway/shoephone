@@ -595,6 +595,10 @@ impl Jobs {
                 }
             }
             Class::Recipe => {
+                // The limits hold for the life of the request: while this
+                // one is queued, working or waiting, no other request is
+                // admitted, so the running count can only fall before it is
+                // approved.
                 let running = self
                     .entries
                     .iter()
@@ -708,26 +712,36 @@ impl Jobs {
         Ok(job)
     }
 
-    /// The runner asks for work, on any project it serves. A `Queued` job
-    /// moves to `Working`; an `Approved` one is returned as it is, until
-    /// claimed. A job past its limit is expired here instead of handed out.
+    /// The runner asks for work, on any project or recipe it serves. An
+    /// `Approved` job is returned as it is, until claimed, ahead of anything
+    /// queued; otherwise a `Queued` job moves to `Working`. A job past its
+    /// limit is expired here instead of handed out.
     pub fn poll(&mut self, now: SystemTime, gate: &mut Gate, runner: &str) -> Option<Job> {
         let now = self.clamp(now);
         let mine: Vec<usize> = (0..self.entries.len())
             .filter(|&i| self.runner_for(&self.entries[i].job) == Some(runner))
             .collect();
-        // With several recipes approved at once, lapse every one of this
-        // runner's jobs before choosing, so an expired approval is never
-        // handed out behind a live one.
+        // Lapse every one of this runner's jobs before choosing, so an
+        // expired approval is never handed out.
         for &i in &mine {
             let entry = &mut self.entries[i];
             if !lapse_planning(entry, &mut self.events, gate, now) {
                 lapse_approved(entry, &mut self.events, now);
             }
         }
-        // A queued job moves along first: it is handed out once, whereas an
-        // approved one is handed out until claimed and would otherwise hide
-        // everything behind it.
+        // An approved job is handed out first, and again on every poll until
+        // it is claimed. A runner that is waiting on an approval reads any
+        // other answer as "that job is over" and discards its saved plan, so
+        // a job queued behind an approval must not be shown ahead of it. The
+        // queued job is not held up for long: the runner claims on its next
+        // poll, and an approval nobody claims lapses.
+        if let Some(approved) = mine
+            .iter()
+            .map(|&i| &self.entries[i])
+            .find(|e| matches!(e.job.state, JobState::Approved { .. }))
+        {
+            return Some(approved.job.clone());
+        }
         for &i in &mine {
             let entry = &mut self.entries[i];
             if entry.job.state == JobState::Queued {
@@ -743,10 +757,7 @@ impl Jobs {
                 return Some(entry.job.clone());
             }
         }
-        mine.into_iter()
-            .map(|i| &self.entries[i])
-            .find(|e| matches!(e.job.state, JobState::Approved { .. }))
-            .map(|e| e.job.clone())
+        None
     }
 
     /// The runner hands in the scope it planned. Accepted once, from
@@ -1412,6 +1423,13 @@ mod tests {
                 .unwrap();
             let nonce = self.nonce(id);
             self.approve(t(from + 3), id, &nonce, &scope)
+        }
+
+        /// [`Rig::approved_recipe`], then the runner claims it at `from + 4`,
+        /// so the recipe is running and the next one can leave `Queued`.
+        fn running_recipe(&mut self, from: u64, id: u64, name: &str) {
+            self.approved_recipe(from, id, name).unwrap();
+            self.jobs.claim(t(from + 4), "runner-a", id).unwrap();
         }
 
         fn nonce(&mut self, id: u64) -> String {
@@ -2821,13 +2839,16 @@ mod tests {
     fn the_fifth_concurrent_recipe_is_refused() {
         let mut r = Rig::new();
         assert_eq!(r.policy.max_running_recipes, 4);
-        for i in 0..4u64 {
-            r.approved_recipe(i * 10, i + 1, "scan").unwrap();
-            if i % 2 == 0 {
-                r.jobs.claim(t(i * 10 + 5), "runner-a", i + 1).unwrap();
-            }
+        for i in 0..3u64 {
+            r.running_recipe(i * 10, i + 1, "scan");
         }
-        assert_eq!(r.request_recipe(t(50), 5, "scan"), Err(Refusal::Busy));
+        r.approved_recipe(30, 4, "scan").unwrap();
+        assert!(matches!(r.state(4), JobState::Approved { .. }));
+        assert_eq!(
+            r.request_recipe(t(50), 5, "scan"),
+            Err(Refusal::Busy),
+            "three claimed and one approved make four"
+        );
         assert_eq!(
             r.jobs.precheck_recipe(t(50), &r.gate, &r.policy, "scan"),
             Err(Refusal::Busy)
@@ -2863,15 +2884,16 @@ mod tests {
             r.request_recipe(t(13), 2, "scan").is_ok(),
             "another recipe is not blocked"
         );
-        r.jobs
-            .finish(t(14), "runner-a", "backup", 1, JobResult::Ran)
-            .unwrap();
 
         let mut r = Rig::new();
-        r.approved_recipe(0, 1, "scan").unwrap();
+        r.running_recipe(0, 1, "scan");
         r.approved_recipe(10, 2, "scan").unwrap();
-        r.jobs.claim(t(20), "runner-a", 1).unwrap();
-        assert!(r.request_recipe(t(21), 3, "scan").is_ok());
+        assert!(matches!(r.state(1), JobState::Claimed));
+        assert!(matches!(r.state(2), JobState::Approved { .. }));
+        assert!(
+            r.request_recipe(t(21), 3, "scan").is_ok(),
+            "a parallel recipe runs beside a claimed and an approved run"
+        );
     }
 
     #[test]
@@ -2940,9 +2962,8 @@ mod tests {
     #[test]
     fn kill_by_project_leaves_recipe_jobs_alone() {
         let mut r = Rig::new();
-        r.approved_recipe(0, 1, "scan").unwrap();
-        r.approved_recipe(10, 2, "backup").unwrap();
-        r.jobs.claim(t(20), "runner-a", 2).unwrap();
+        r.running_recipe(0, 2, "backup");
+        r.approved_recipe(10, 1, "scan").unwrap();
         r.request_recipe(t(21), 3, "scan").unwrap();
         r.jobs.take_events();
         let p = r.policy.clone();
@@ -2972,74 +2993,118 @@ mod tests {
     }
 
     #[test]
-    fn poll_hands_out_each_approved_recipe_in_turn_and_does_not_hide_a_queued_job() {
-        let mut r = Rig::new();
-        r.approved_recipe(0, 1, "scan").unwrap();
-        r.approved_recipe(10, 2, "scan").unwrap();
-        assert_eq!(
-            r.jobs.poll(t(20), &mut r.gate, "runner-a").map(|j| j.id),
-            Some(1)
-        );
-        r.jobs.claim(t(21), "runner-a", 1).unwrap();
-        assert_eq!(
-            r.jobs.poll(t(22), &mut r.gate, "runner-a").map(|j| j.id),
-            Some(2),
-            "the next approval, not the claimed one"
-        );
-        r.jobs.claim(t(23), "runner-a", 2).unwrap();
-        assert!(r.jobs.poll(t(24), &mut r.gate, "runner-a").is_none());
-
+    fn poll_hands_out_an_approval_before_a_queued_job_and_the_queued_job_after_the_claim() {
         let mut r = Rig::new();
         r.approved_recipe(0, 1, "scan").unwrap();
         r.request(t(10), 2, trust_kind()).unwrap();
-        let polled = r.jobs.poll(t(11), &mut r.gate, "runner-a").unwrap();
-        assert_eq!(polled.id, 2, "the queued job is not starved");
         assert_eq!(
-            r.jobs.poll(t(12), &mut r.gate, "runner-a").map(|j| j.id),
-            Some(1)
+            r.jobs.poll(t(11), &mut r.gate, "runner-a").map(|j| j.id),
+            Some(1),
+            "the approval is handed out first"
+        );
+        r.jobs.claim(t(12), "runner-a", 1).unwrap();
+        let polled = r.jobs.poll(t(13), &mut r.gate, "runner-a").unwrap();
+        assert_eq!(polled.id, 2, "the queued job is not starved");
+        assert!(matches!(polled.state, JobState::Working { .. }));
+        assert!(
+            r.jobs.poll(t(14), &mut r.gate, "runner-a").is_none(),
+            "nothing else to hand out"
         );
     }
 
     #[test]
-    fn each_approved_recipe_lapses_on_its_own_clock() {
+    fn a_recipe_filed_behind_an_approved_recipe_stays_queued_until_the_first_is_claimed() {
         let mut r = Rig::new();
         r.approved_recipe(0, 1, "scan").unwrap();
-        r.approved_recipe(600, 2, "scan").unwrap();
-        let p = r.policy.clone();
-        let first_lapse = 3 + p.max_plan_age.as_secs();
-        r.tick(t(first_lapse + 1));
-        assert_eq!(r.state(1), JobState::Done(JobResult::TimedOut));
-        assert!(matches!(r.state(2), JobState::Approved { .. }));
+        r.request_recipe(t(10), 2, "scan").unwrap();
+        for at in [11, 12, 13] {
+            assert_eq!(
+                r.jobs.poll(t(at), &mut r.gate, "runner-a").map(|j| j.id),
+                Some(1),
+                "the approval comes back on every poll"
+            );
+            assert_eq!(r.state(2), JobState::Queued);
+        }
+        r.jobs.claim(t(14), "runner-a", 1).unwrap();
+        let next = r.jobs.poll(t(15), &mut r.gate, "runner-a").unwrap();
+        assert_eq!(next.id, 2);
+        assert!(matches!(next.state, JobState::Working { .. }));
+    }
+
+    /// A runner waiting on an approval treats any other poll answer as the
+    /// end of that job and throws its saved plan away. A recipe may now be
+    /// queued while an apply is approved, so the apply must keep coming back
+    /// until it is claimed, and the recipe must stay queued meanwhile.
+    #[test]
+    fn a_recipe_queued_behind_an_approved_apply_is_not_shown_ahead_of_it() {
+        let mut r = Rig::new();
+        r.request(t(0), 1, apply_kind()).unwrap();
+        r.jobs.poll(t(1), &mut r.gate, "runner-a").unwrap();
+        let scope = apply_scope();
+        r.submit(t(2), 1, scope.clone()).unwrap();
+        let nonce = r.nonce(1);
+        r.approve(t(3), 1, &nonce, &scope).unwrap();
+        r.request_recipe(t(4), 2, "scan").unwrap();
+
+        for at in [5, 6] {
+            assert_eq!(
+                r.jobs.poll(t(at), &mut r.gate, "runner-a").map(|j| j.id),
+                Some(1),
+                "the approved apply, on every poll until claimed"
+            );
+        }
+        assert_eq!(r.state(2), JobState::Queued, "the recipe has not started");
+        r.jobs.claim(t(7), "runner-a", 1).unwrap();
         assert_eq!(
-            r.jobs.claim(t(first_lapse + 2), "runner-a", 1),
+            r.jobs.poll(t(8), &mut r.gate, "runner-a").map(|j| j.id),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn an_approved_recipe_lapses_on_its_own_clock_beside_a_claimed_one() {
+        let mut r = Rig::new();
+        r.running_recipe(0, 1, "scan");
+        r.approved_recipe(600, 2, "scan").unwrap();
+        let lapse = 602 + r.policy.max_plan_age.as_secs();
+        r.tick(t(lapse - 1));
+        assert!(matches!(r.state(2), JobState::Approved { .. }), "not yet");
+        r.tick(t(lapse + 1));
+        assert_eq!(r.state(2), JobState::Done(JobResult::TimedOut));
+        assert_eq!(
+            r.state(1),
+            JobState::Claimed,
+            "the running one is unaffected"
+        );
+        assert_eq!(
+            r.jobs.claim(t(lapse + 2), "runner-a", 2),
             Err(Refusal::NoSuchRequest)
         );
-        assert!(r.jobs.claim(t(first_lapse + 2), "runner-a", 2).is_ok());
     }
 
     #[test]
-    fn each_claimed_recipe_lapses_to_outcome_unknown_on_its_own_clock() {
+    fn a_claimed_recipe_lapses_to_outcome_unknown_on_its_own_clock_beside_a_later_one() {
         let mut r = Rig::new();
-        r.approved_recipe(0, 1, "scan").unwrap();
-        r.approved_recipe(10, 2, "scan").unwrap();
-        r.jobs.claim(t(20), "runner-a", 1).unwrap();
+        r.running_recipe(0, 1, "scan");
+        r.running_recipe(600, 2, "scan");
         let ttl = r.policy.claim_ttl.as_secs();
-        r.jobs.claim(t(30), "runner-a", 2).unwrap();
-        r.tick(t(20 + ttl + 1));
+        r.tick(t(4 + ttl + 1));
         assert_eq!(r.state(1), JobState::Done(JobResult::OutcomeUnknown));
         assert_eq!(r.state(2), JobState::Claimed);
         assert_eq!(
-            r.jobs.active(t(20 + ttl + 2)).map(|j| j.id),
+            r.jobs.active(t(4 + ttl + 2)).map(|j| j.id),
             Some(2),
             "the one still running is the active one"
         );
+        r.tick(t(604 + ttl + 1));
+        assert_eq!(r.state(2), JobState::Done(JobResult::OutcomeUnknown));
     }
 
     #[test]
     fn active_prefers_the_job_holding_the_slot_over_running_recipes() {
         let mut r = Rig::new();
         assert!(r.jobs.active(t(0)).is_none());
-        r.approved_recipe(0, 1, "scan").unwrap();
+        r.running_recipe(0, 1, "scan");
         r.approved_recipe(10, 2, "scan").unwrap();
         assert_eq!(r.jobs.active(t(20)).map(|j| j.id), Some(1));
         r.request(t(21), 3, trust_kind()).unwrap();
@@ -3050,20 +3115,20 @@ mod tests {
     #[test]
     fn finished_recipes_are_pruned_after_the_retention_and_running_ones_are_not() {
         let mut r = Rig::new();
-        r.approved_recipe(0, 1, "scan").unwrap();
+        r.policy.max_plan_age = Duration::from_secs(10 * 3600);
+        r.running_recipe(0, 1, "scan");
         r.approved_recipe(10, 2, "scan").unwrap();
-        r.jobs.claim(t(20), "runner-a", 1).unwrap();
         r.jobs
             .finish(t(21), "runner-a", "scan", 1, JobResult::Ran)
             .unwrap();
-        r.jobs.tick(t(22), &mut r.gate, &r.policy.clone());
+        r.tick(t(22));
         assert!(r.jobs.job(t(22), 1).is_some());
-        r.jobs.high_water = t(0);
-        r.policy.max_plan_age = Duration::from_secs(10 * 3600);
-        let p = r.policy.clone();
-        r.jobs.tick(t(21 + 3601), &mut r.gate, &p);
+        r.tick(t(21 + 3601));
         assert!(r.jobs.job(t(21 + 3602), 1).is_none(), "finished and old");
-        assert!(r.jobs.job(t(21 + 3602), 2).is_some(), "still approved");
+        assert!(
+            matches!(r.state(2), JobState::Approved { .. }),
+            "still approved"
+        );
     }
 
     #[test]

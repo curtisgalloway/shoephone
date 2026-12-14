@@ -2837,6 +2837,20 @@ async fn runner_claim(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<J
     let now = now();
     d.audited(|inner| {
         refresh_trusted(&d, inner)?;
+        // recipes: M4 wires this. Until a recipe scope has a wire form, a
+        // recipe job is refused here, before the claim, so the refusal
+        // leaves it approved: a claim is spent once and cannot be given back.
+        if inner
+            .jobs
+            .job(now, req.id)
+            .is_some_and(|j| matches!(j.kind, JobKind::Recipe { .. }))
+        {
+            return Err(Fail::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "recipe_unwired",
+                "recipe jobs have no wire form yet",
+            ));
+        }
         let scope = inner.jobs.claim(now, &runner, req.id)?;
         if let JobScope::Trust(t) = &scope {
             inner.claimed.insert(req.id, t.clone());
