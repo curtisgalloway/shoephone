@@ -121,6 +121,36 @@
       "bytes_to_sign": "shoephone-apply-v1\nproject=infra-web\nrevision=815aa351ae1e139bfc60fb6730f72989f82ad59671a83785e87f042d83817d77\nschema=f5957faf69c7a3a7c1eb328cb75af113a1401845a2ba851dd5ba69caef6d1ea8\nmanifest=d4f65f9553d726b6f63cf36b999aa8aeed00fc600f31cbcc2a6230b349ff78ac\nbaseline_manifest=898cf3c5ae4be331b75e97039b1f00229f3452a941bef60aa6b905fd9a81ead5\nbaseline_status=applied\nplan=086cd9081c8ca8d97cb1a2734bd40f6ca82ac49d29e41ac6bc604f09c9544750\ndestructive=0\ncreate=0\nupdate=1\nreplace=0\ndelete=0\naddresses=4c69040113aa99f8ba0963ac89feef2356af97f4d2f36f11bb100804ad9d6e31\nnonce=0a1b2c\n",
       "challenge_sha256_hex": "106668c833ad989b81662bb6329178434391bc248e09e24a3f36eca3e09365d1",
       "challenge_base64url": "EGZoyDOtmJuBZiu2MpF4Q0ORvCSOCeJKPzbso-CTZdE"
+    },
+    {
+      "name": "recipe without a source tree",
+      "kind": "recipe",
+      "scope": {
+        "recipe": "rotate-logs",
+        "definition": "1ca6f7e65f18675e56031aa449b804a76f55349990057debe27f9ad2856794a2",
+        "args": "e08e799fc53faed93565582ebc5860f3d499059343d003a16054e670ef563988",
+        "tree": null,
+        "runner_nonce": "2a43ad873b377315c03a185aaa0dfa3cc80d48119615b0aabe0fa5289e503ed0"
+      },
+      "nonce": "d00d01",
+      "bytes_to_sign": "shoephone-recipe-v1\nrecipe=rotate-logs\ndefinition=1ca6f7e65f18675e56031aa449b804a76f55349990057debe27f9ad2856794a2\nargs=e08e799fc53faed93565582ebc5860f3d499059343d003a16054e670ef563988\ntree=none\nrunner_nonce=2a43ad873b377315c03a185aaa0dfa3cc80d48119615b0aabe0fa5289e503ed0\nnonce=d00d01\n",
+      "challenge_sha256_hex": "d7be1b9c3017c0206ac8b555fdd53712a0f24e6b9c31f348041d81f02579ff98",
+      "challenge_base64url": "174bnDAXwCBqyLVV_dU3EqDyTmucMfNIBB2B8CV5_5g"
+    },
+    {
+      "name": "recipe pinned to a source tree",
+      "kind": "recipe",
+      "scope": {
+        "recipe": "build.docs_site",
+        "definition": "638fa08dbed7522bd759624b7cb140a6a7eff11dc64d5d78e93b47b803210691",
+        "args": "701f1d27cad5a15e2e98053e55d73617107b02f272da27ee1dc9ac18205d205c",
+        "tree": "c87525226c3378d9967a9dec83590326e90c71da562f7e4037e701ea7d419435",
+        "runner_nonce": "4582c553971a2e356f445178762cb29836b0f3c55e3ceca75e747d73167d68fa"
+      },
+      "nonce": "feed02",
+      "bytes_to_sign": "shoephone-recipe-v1\nrecipe=build.docs_site\ndefinition=638fa08dbed7522bd759624b7cb140a6a7eff11dc64d5d78e93b47b803210691\nargs=701f1d27cad5a15e2e98053e55d73617107b02f272da27ee1dc9ac18205d205c\ntree=c87525226c3378d9967a9dec83590326e90c71da562f7e4037e701ea7d419435\nrunner_nonce=4582c553971a2e356f445178762cb29836b0f3c55e3ceca75e747d73167d68fa\nnonce=feed02\n",
+      "challenge_sha256_hex": "79907d21fcddac695f4b69ba1e8e17959aeb636365e6b6dff84ccfafd5a113e5",
+      "challenge_base64url": "eZB9IfzdrGlfS2m6Ho4XlZrrY2Nl5rbf-EzPr9WhE-U"
     }
   ]
 }

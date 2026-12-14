@@ -145,6 +145,7 @@ pub struct PolicyConfig {
     pub approval_ttl_minutes: Option<u64>,
     pub max_plan_age_minutes: Option<u64>,
     pub claim_ttl_minutes: Option<u64>,
+    pub max_running_recipes: Option<usize>,
 }
 
 fn default_listen() -> String {
@@ -202,6 +203,9 @@ impl Config {
                 "rp_origin {:?} must be https (WebAuthn requires a secure context)",
                 self.rp_origin
             ));
+        }
+        if self.policy.max_running_recipes == Some(0) {
+            return Err("[policy] max_running_recipes must be at least 1".into());
         }
         if let Some(a) = &self.access
             && a.client_secret.is_some() == a.client_secret_file.is_some()
@@ -281,6 +285,7 @@ impl Config {
             approval_ttl: mins(p.approval_ttl_minutes, d.approval_ttl),
             max_plan_age: mins(p.max_plan_age_minutes, d.max_plan_age),
             claim_ttl: mins(p.claim_ttl_minutes, d.claim_ttl),
+            max_running_recipes: p.max_running_recipes.unwrap_or(d.max_running_recipes),
         }
     }
 }
@@ -319,6 +324,15 @@ web01 = "agent-admin:web01"
         let text = format!("{MINIMAL}\n[policy]\nclaim_ttl_minutes = 240\n");
         let c: Config = toml::from_str(&text).unwrap();
         assert_eq!(c.policy().claim_ttl, Duration::from_secs(4 * 3600));
+
+        assert_eq!(c.policy().max_running_recipes, 4, "the default");
+        let text = format!("{MINIMAL}\n[policy]\nmax_running_recipes = 2\n");
+        let c: Config = toml::from_str(&text).unwrap();
+        c.validate().unwrap();
+        assert_eq!(c.policy().max_running_recipes, 2);
+        let text = format!("{MINIMAL}\n[policy]\nmax_running_recipes = 0\n");
+        let c: Config = toml::from_str(&text).unwrap();
+        assert!(c.validate().unwrap_err().contains("max_running_recipes"));
 
         let bad = MINIMAL.replace("https://", "http://");
         let c: Config = toml::from_str(&bad).unwrap();

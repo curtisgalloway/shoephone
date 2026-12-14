@@ -118,6 +118,54 @@ impl TrustScope {
     }
 }
 
+/// What the approver permits when they approve a recipe run.
+///
+/// `args` is the digest of the rendered argument list and `tree` the digest of
+/// the pinned source tree, or `None` for a recipe that has none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecipeScope {
+    pub recipe: String,
+    pub definition: String,
+    pub args: String,
+    pub tree: Option<String>,
+    /// The runner's own nonce, so the runner can tell its scope from another.
+    pub runner_nonce: String,
+}
+
+impl RecipeScope {
+    /// True when every field is safe to put on a line of the signed bytes:
+    /// the recipe name is an ASCII slug like a project name and every digest,
+    /// the runner nonce included, is exactly 64 lowercase hex characters.
+    pub fn is_well_formed(&self) -> bool {
+        slug(&self.recipe)
+            && digest(&self.definition)
+            && digest(&self.args)
+            && opt_digest(&self.tree)
+            && digest(&self.runner_nonce)
+    }
+
+    /// The exact bytes the approver's device signs, ending in the daemon's
+    /// nonce, or `None` if the scope is not [well formed](Self::is_well_formed).
+    pub fn bytes_to_sign(&self, nonce: &str) -> Option<Vec<u8>> {
+        if !self.is_well_formed() {
+            return None;
+        }
+        Some(
+            format!(
+                "shoephone-recipe-v1\nrecipe={}\ndefinition={}\nargs={}\ntree={}\n\
+             runner_nonce={}\nnonce={}\n",
+                self.recipe,
+                self.definition,
+                self.args,
+                self.tree.as_deref().unwrap_or("none"),
+                self.runner_nonce,
+                nonce,
+            )
+            .into_bytes(),
+        )
+    }
+}
+
 /// Whether the previously applied state is known to match the baseline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BaselineStatus {
@@ -340,6 +388,80 @@ mod tests {
             t.project = good.into();
             assert!(t.is_well_formed(), "trust refused {good:?}");
         }
+    }
+
+    fn recipe() -> RecipeScope {
+        RecipeScope {
+            recipe: "rotate-logs".into(),
+            definition: "a".repeat(64),
+            args: "b".repeat(64),
+            tree: None,
+            runner_nonce: "c".repeat(64),
+        }
+    }
+
+    #[test]
+    fn recipe_bytes_have_the_fields_in_order_with_the_nonce_last() {
+        let mut scope = recipe();
+        let expected = |tree: &str| {
+            format!(
+                "shoephone-recipe-v1\nrecipe=rotate-logs\ndefinition={}\nargs={}\n\
+                 tree={tree}\nrunner_nonce={}\nnonce=n1\n",
+                "a".repeat(64),
+                "b".repeat(64),
+                "c".repeat(64),
+            )
+            .into_bytes()
+        };
+        assert_eq!(scope.bytes_to_sign("n1"), Some(expected("none")));
+        scope.tree = Some("d".repeat(64));
+        assert_eq!(scope.bytes_to_sign("n1"), Some(expected(&"d".repeat(64))));
+    }
+
+    #[test]
+    fn recipe_name_follows_the_project_slug_rule() {
+        for bad in [
+            "",
+            "a b",
+            "a=b",
+            "a/b",
+            "a\nargs=x",
+            "caf\u{e9}",
+            &"a".repeat(65),
+        ] {
+            let mut s = recipe();
+            s.recipe = bad.into();
+            assert!(!s.is_well_formed(), "accepted {bad:?}");
+            assert_eq!(s.bytes_to_sign("n"), None);
+        }
+        for good in ["r", "rotate-logs", "a.b_c-1", &"a".repeat(64)] {
+            let mut s = recipe();
+            s.recipe = good.into();
+            assert!(s.is_well_formed(), "refused {good:?}");
+        }
+    }
+
+    #[test]
+    fn recipe_digests_must_be_64_lowercase_hex() {
+        for field in 0..4 {
+            for bad in ["", "abc", &"A".repeat(64), &"g".repeat(64), &"a".repeat(65)] {
+                let mut s = recipe();
+                match field {
+                    0 => s.definition = bad.into(),
+                    1 => s.args = bad.into(),
+                    2 => s.tree = Some(bad.into()),
+                    _ => s.runner_nonce = bad.into(),
+                }
+                assert_eq!(s.bytes_to_sign("n"), None, "field {field} accepted {bad:?}");
+            }
+        }
+        let mut s = recipe();
+        s.tree = Some("none".into());
+        assert_eq!(
+            s.bytes_to_sign("n"),
+            None,
+            "the literal is written by None only"
+        );
     }
 
     #[test]

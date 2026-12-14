@@ -13,15 +13,23 @@
 //! A job holds the gate's slot from [`Jobs::request`] through `Queued`,
 //! `Working` and `Waiting`, and releases it on every way out of those
 //! states. `Approved` and `Claimed` jobs do not hold it, so an SSH request
-//! can be filed while an apply runs; [`Jobs::request`] still refuses `Busy`
-//! while any job is not `Done`, so there is never more than one job.
+//! can be filed while an apply runs.
+//!
+//! Admission has three rules, all in [`Jobs::request`]. Any request is
+//! refused `Busy` while a job is `Queued`, `Working` or `Waiting`, so only
+//! one job ever awaits a verdict. A `trust` or `apply` is also refused
+//! while another `trust` or `apply` is `Approved` or `Claimed`. A recipe is
+//! also refused while [`Policy::max_running_recipes`] recipes are `Approved`
+//! or `Claimed`, or while one of the same name is, unless that recipe is
+//! parallel. A running recipe does not block a `trust` or `apply`, and the
+//! reverse.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::gate::{Gate, Occupant};
 use crate::grant::{Entropy, Policy, Refusal, constant_time_eq, hex_nonce, match_code, printable};
-use crate::scope::{ApplyScope, TrustScope};
+use crate::scope::{ApplyScope, RecipeScope, TrustScope};
 
 /// What a job asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +42,10 @@ pub enum JobKind {
         manifest: String,
         allow_destroy: bool,
     },
+    /// Run a named recipe. The job's `project` field holds the recipe name.
+    /// `params` is the agent's opaque parameters text, kept like an apply's
+    /// manifest and dropped when the job is done.
+    Recipe { params: String },
 }
 
 impl JobKind {
@@ -41,7 +53,12 @@ impl JobKind {
         match self {
             JobKind::Trust { .. } => "trust",
             JobKind::Apply { .. } => "apply",
+            JobKind::Recipe { .. } => "recipe",
         }
+    }
+
+    fn is_recipe(&self) -> bool {
+        matches!(self, JobKind::Recipe { .. })
     }
 }
 
@@ -50,13 +67,16 @@ impl JobKind {
 pub enum JobScope {
     Trust(TrustScope),
     Apply(ApplyScope),
+    Recipe(RecipeScope),
 }
 
 impl JobScope {
+    /// The project, or for a recipe the recipe name.
     fn project(&self) -> &str {
         match self {
             JobScope::Trust(s) => &s.project,
             JobScope::Apply(s) => &s.project,
+            JobScope::Recipe(s) => &s.recipe,
         }
     }
 
@@ -66,6 +86,7 @@ impl JobScope {
         match self {
             JobScope::Trust(s) => s.bytes_to_sign(nonce),
             JobScope::Apply(s) => s.bytes_to_sign(nonce),
+            JobScope::Recipe(s) => s.bytes_to_sign(nonce),
         }
     }
 
@@ -73,6 +94,7 @@ impl JobScope {
         match self {
             JobScope::Trust(s) => s.is_well_formed(),
             JobScope::Apply(s) => s.is_well_formed(),
+            JobScope::Recipe(s) => s.is_well_formed(),
         }
     }
 
@@ -81,6 +103,7 @@ impl JobScope {
             (self, kind),
             (JobScope::Trust(_), JobKind::Trust { .. })
                 | (JobScope::Apply(_), JobKind::Apply { .. })
+                | (JobScope::Recipe(_), JobKind::Recipe { .. })
         )
     }
 }
@@ -104,6 +127,10 @@ pub enum JobResult {
     /// Planning failed, or ran out of time.
     PlanFailed(Failure),
     ApplyFailed(Failure),
+    /// A recipe ran to a successful end.
+    Ran,
+    /// A recipe ran and failed, or ran out of time.
+    RecipeFailed(Failure),
     /// The runner lost track of whether the apply finished.
     OutcomeUnknown,
     Declined,
@@ -149,7 +176,7 @@ pub struct Job {
 }
 
 /// One entry for the approver's ledger, drained with [`Jobs::take_events`].
-/// `kind` is `"trust"` or `"apply"`.
+/// `kind` is `"trust"`, `"apply"` or `"recipe"`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobEvent {
     Requested {
@@ -199,6 +226,18 @@ pub enum JobEvent {
         project: String,
         at: SystemTime,
     },
+    /// A recipe ran to a successful end. `project` is the recipe name.
+    Ran {
+        id: u64,
+        project: String,
+        at: SystemTime,
+    },
+    /// A recipe ran and failed. `project` is the recipe name.
+    RecipeFailed {
+        id: u64,
+        project: String,
+        at: SystemTime,
+    },
     OutcomeUnknown {
         id: u64,
         project: String,
@@ -239,14 +278,35 @@ struct Entry {
 }
 
 impl Entry {
-    /// End the job as of `at`. An apply job's manifest text is dropped here:
-    /// it can hold values nobody needs once the job is over.
+    /// End the job as of `at`. An apply job's manifest text and a recipe
+    /// job's parameters text are dropped here: they can hold values nobody
+    /// needs once the job is over.
     fn settle(&mut self, result: JobResult, at: SystemTime) {
         self.job.state = JobState::Done(result);
         self.done_at = Some(at);
-        if let JobKind::Apply { manifest, .. } = &mut self.job.kind {
-            *manifest = String::new();
+        match &mut self.job.kind {
+            JobKind::Apply { manifest, .. } => *manifest = String::new(),
+            JobKind::Recipe { params } => *params = String::new(),
+            JobKind::Trust { .. } => {}
         }
+    }
+
+    /// True while the job is `Approved` or `Claimed`: approved, off the
+    /// gate's slot, and not yet over.
+    fn running(&self) -> bool {
+        matches!(
+            self.job.state,
+            JobState::Approved { .. } | JobState::Claimed
+        )
+    }
+
+    /// True while the job is `Queued`, `Working` or `Waiting`, the states
+    /// that hold the gate's slot.
+    fn awaiting(&self) -> bool {
+        matches!(
+            self.job.state,
+            JobState::Queued | JobState::Working { .. } | JobState::Waiting { .. }
+        )
     }
 }
 
@@ -407,11 +467,30 @@ fn trusted_digest(
     trusted.get(project).cloned().flatten().map(|t| t.digest)
 }
 
+/// Who serves a recipe, and whether runs of it may overlap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecipeInfo {
+    /// The name of the runner that serves the recipe.
+    pub runner: String,
+    /// Whether a second run may start while one is `Approved` or `Claimed`.
+    pub parallel: bool,
+}
+
+/// Which family of admission rules a request falls under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Class {
+    /// `trust` and `apply`, which exclude each other while running.
+    Terraform,
+    Recipe,
+}
+
 /// Every job this instance has seen, and the rules for moving them along.
 #[derive(Debug)]
 pub struct Jobs {
     /// Project to the name of the runner that serves it.
     projects: BTreeMap<String, String>,
+    /// Recipe name to its runner and whether it is parallel.
+    recipes: BTreeMap<String, RecipeInfo>,
     /// The currently trusted revision, per project.
     trusted: BTreeMap<String, Option<TrustedRevision>>,
     entries: Vec<Entry>,
@@ -426,11 +505,19 @@ impl Jobs {
     pub fn new(projects: BTreeMap<String, String>) -> Jobs {
         Jobs {
             projects,
+            recipes: BTreeMap::new(),
             trusted: BTreeMap::new(),
             entries: Vec::new(),
             events: Vec::new(),
             high_water: UNIX_EPOCH,
         }
+    }
+
+    /// Set the recipes this instance knows, replacing any set before. A
+    /// recipe name is separate from a project name: the two never share a
+    /// lookup.
+    pub fn set_recipes(&mut self, recipes: BTreeMap<String, RecipeInfo>) {
+        self.recipes = recipes;
     }
 
     /// Record what `project` is trusted at now. A trust scope whose
@@ -460,9 +547,74 @@ impl Jobs {
         self.projects.get(project).map(String::as_str)
     }
 
-    /// What [`Jobs::request`] would refuse for `project` at `now`, in the same
-    /// order, without changing anything. A cheap check to run before the
-    /// agent's payload is decoded or hashed; `request` still decides.
+    /// The name of the runner that serves the recipe `name`, if it is known.
+    pub fn recipe_runner_of(&self, name: &str) -> Option<&str> {
+        self.recipes.get(name).map(|r| r.runner.as_str())
+    }
+
+    /// The runner assigned to `job`: its recipe's for a recipe, its
+    /// project's otherwise.
+    fn runner_for(&self, job: &Job) -> Option<&str> {
+        if job.kind.is_recipe() {
+            self.recipe_runner_of(&job.project)
+        } else {
+            self.runner_of(&job.project)
+        }
+    }
+
+    /// Whether `runner` serves `name` as a project or as a recipe. Only for a
+    /// result about a job this instance does not know, where the name alone
+    /// is all there is to go on.
+    fn serves(&self, runner: &str, name: &str) -> bool {
+        self.runner_of(name) == Some(runner) || self.recipe_runner_of(name) == Some(runner)
+    }
+
+    /// Refuse a project or recipe name this instance does not know.
+    fn known(&self, class: Class, name: &str) -> Result<(), Refusal> {
+        match class {
+            Class::Terraform if !self.projects.contains_key(name) => Err(Refusal::UnknownProject),
+            Class::Recipe if !self.recipes.contains_key(name) => Err(Refusal::UnknownRecipe),
+            Class::Terraform | Class::Recipe => Ok(()),
+        }
+    }
+
+    /// The refusals every admission shares, in order: a job awaits a
+    /// verdict, then the class's own limits. Changes nothing.
+    fn admission(&self, class: Class, policy: &Policy, name: &str) -> Result<(), Refusal> {
+        if self.entries.iter().any(Entry::awaiting) {
+            return Err(Refusal::Busy);
+        }
+        match class {
+            Class::Terraform => {
+                if self
+                    .entries
+                    .iter()
+                    .any(|e| e.running() && !e.job.kind.is_recipe())
+                {
+                    return Err(Refusal::Busy);
+                }
+            }
+            Class::Recipe => {
+                let running = self
+                    .entries
+                    .iter()
+                    .filter(|e| e.running() && e.job.kind.is_recipe());
+                if running.clone().count() >= policy.max_running_recipes {
+                    return Err(Refusal::Busy);
+                }
+                let parallel = self.recipes.get(name).is_some_and(|r| r.parallel);
+                if !parallel && running.into_iter().any(|e| e.job.project == name) {
+                    return Err(Refusal::Busy);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// What [`Jobs::request`] would refuse for a `trust` or `apply` of
+    /// `project` at `now`, in the same order, without changing anything. A
+    /// cheap check to run before the agent's payload is decoded or hashed;
+    /// `request` still decides.
     pub fn precheck(
         &self,
         now: SystemTime,
@@ -471,16 +623,22 @@ impl Jobs {
         project: &str,
     ) -> Result<(), Refusal> {
         let now = now.max(self.high_water);
-        if !self.projects.contains_key(project) {
-            return Err(Refusal::UnknownProject);
-        }
-        if self
-            .entries
-            .iter()
-            .any(|e| !matches!(e.job.state, JobState::Done(_)))
-        {
-            return Err(Refusal::Busy);
-        }
+        self.known(Class::Terraform, project)?;
+        self.admission(Class::Terraform, policy, project)?;
+        gate.check(now, policy)
+    }
+
+    /// [`Jobs::precheck`] for a recipe request.
+    pub fn precheck_recipe(
+        &self,
+        now: SystemTime,
+        gate: &Gate,
+        policy: &Policy,
+        recipe: &str,
+    ) -> Result<(), Refusal> {
+        let now = now.max(self.high_water);
+        self.known(Class::Recipe, recipe)?;
+        self.admission(Class::Recipe, policy, recipe)?;
         gate.check(now, policy)
     }
 
@@ -490,8 +648,10 @@ impl Jobs {
             .retain(|e| e.done_at.is_none_or(|at| at + DONE_RETENTION > now));
     }
 
-    /// File a job. Refuses an unknown project, an empty reason, and, in this
-    /// order, a job already active, then the gate's busy, cooldown and cap.
+    /// File a job. For a recipe, `project` is the recipe name. Refuses an
+    /// unknown project or recipe, an empty reason, and, in this order, the
+    /// admission rules in the module docs, then the gate's busy, cooldown
+    /// and cap.
     #[allow(clippy::too_many_arguments)]
     pub fn request(
         &mut self,
@@ -506,20 +666,17 @@ impl Jobs {
     ) -> Result<Job, Refusal> {
         let now = self.clamp(now);
         self.prune(now);
-        if !self.projects.contains_key(project) {
-            return Err(Refusal::UnknownProject);
-        }
+        let class = if kind.is_recipe() {
+            Class::Recipe
+        } else {
+            Class::Terraform
+        };
+        self.known(class, project)?;
         let reason = printable(reason.trim(), 200);
         if reason.is_empty() {
             return Err(Refusal::NoReason);
         }
-        if self
-            .entries
-            .iter()
-            .any(|e| !matches!(e.job.state, JobState::Done(_)))
-        {
-            return Err(Refusal::Busy);
-        }
+        self.admission(class, policy, project)?;
         gate.tick(now);
         gate.admit(now, policy, Occupant::Job(id))?;
         let job = Job {
@@ -556,37 +713,40 @@ impl Jobs {
     /// claimed. A job past its limit is expired here instead of handed out.
     pub fn poll(&mut self, now: SystemTime, gate: &mut Gate, runner: &str) -> Option<Job> {
         let now = self.clamp(now);
-        for i in 0..self.entries.len() {
+        let mine: Vec<usize> = (0..self.entries.len())
+            .filter(|&i| self.runner_for(&self.entries[i].job) == Some(runner))
+            .collect();
+        // With several recipes approved at once, lapse every one of this
+        // runner's jobs before choosing, so an expired approval is never
+        // handed out behind a live one.
+        for &i in &mine {
             let entry = &mut self.entries[i];
-            if self.projects.get(&entry.job.project).map(String::as_str) != Some(runner) {
-                continue;
-            }
-            if lapse_planning(entry, &mut self.events, gate, now)
-                || lapse_approved(entry, &mut self.events, now)
-            {
-                continue;
-            }
-            match &entry.job.state {
-                JobState::Queued => {
-                    entry.job.state = JobState::Working {
-                        runner: runner.to_owned(),
-                    };
-                    self.events.push(JobEvent::Started {
-                        id: entry.job.id,
-                        project: entry.job.project.clone(),
-                        kind: entry.job.kind.name(),
-                        at: now,
-                    });
-                    return Some(entry.job.clone());
-                }
-                JobState::Approved { .. } => return Some(entry.job.clone()),
-                JobState::Working { .. }
-                | JobState::Waiting { .. }
-                | JobState::Claimed
-                | JobState::Done(_) => {}
+            if !lapse_planning(entry, &mut self.events, gate, now) {
+                lapse_approved(entry, &mut self.events, now);
             }
         }
-        None
+        // A queued job moves along first: it is handed out once, whereas an
+        // approved one is handed out until claimed and would otherwise hide
+        // everything behind it.
+        for &i in &mine {
+            let entry = &mut self.entries[i];
+            if entry.job.state == JobState::Queued {
+                entry.job.state = JobState::Working {
+                    runner: runner.to_owned(),
+                };
+                self.events.push(JobEvent::Started {
+                    id: entry.job.id,
+                    project: entry.job.project.clone(),
+                    kind: entry.job.kind.name(),
+                    at: now,
+                });
+                return Some(entry.job.clone());
+            }
+        }
+        mine.into_iter()
+            .map(|i| &self.entries[i])
+            .find(|e| matches!(e.job.state, JobState::Approved { .. }))
+            .map(|e| e.job.clone())
     }
 
     /// The runner hands in the scope it planned. Accepted once, from
@@ -661,6 +821,8 @@ impl Jobs {
             JobResult::Trusted
             | JobResult::Applied
             | JobResult::ApplyFailed(_)
+            | JobResult::Ran
+            | JobResult::RecipeFailed(_)
             | JobResult::OutcomeUnknown
             | JobResult::Declined
             | JobResult::TimedOut
@@ -749,6 +911,9 @@ impl Jobs {
                     return Err(Refusal::StaleBaseline);
                 }
             }
+            // A recipe scope is checked by the runner against its own
+            // definition when it claims; the daemon has nothing to compare.
+            JobScope::Recipe(_) => {}
         }
         let frozen = frozen.clone();
         let entry = &mut self.entries[i];
@@ -794,7 +959,7 @@ impl Jobs {
     pub fn claim(&mut self, now: SystemTime, runner: &str, id: u64) -> Result<JobScope, Refusal> {
         let now = self.clamp(now);
         let i = self.index(id).ok_or(Refusal::NoSuchRequest)?;
-        let assigned = self.runner_of(&self.entries[i].job.project);
+        let assigned = self.runner_for(&self.entries[i].job);
         if assigned != Some(runner) {
             return Err(Refusal::WrongRunner);
         }
@@ -819,6 +984,7 @@ impl Jobs {
                             return Err(Refusal::Untrusted);
                         }
                     }
+                    JobScope::Recipe(_) => {}
                 }
                 entry.job.state = JobState::Claimed;
                 entry.claimed_at = Some(now);
@@ -849,7 +1015,7 @@ impl Jobs {
             if result != JobResult::OutcomeUnknown {
                 return Err(Refusal::NoSuchRequest);
             }
-            if self.runner_of(project) != Some(runner) {
+            if !self.serves(runner, project) {
                 return Err(Refusal::WrongRunner);
             }
             let project = project.to_owned();
@@ -861,7 +1027,7 @@ impl Jobs {
             return Ok(());
         };
         if self.entries[i].job.project != project
-            || self.runner_of(&self.entries[i].job.project) != Some(runner)
+            || self.runner_for(&self.entries[i].job) != Some(runner)
         {
             return Err(Refusal::WrongRunner);
         }
@@ -871,34 +1037,48 @@ impl Jobs {
         }
         let project = entry.job.project.clone();
         let is_trust = matches!(entry.job.kind, JobKind::Trust { .. });
-        let event = match (&result, is_trust) {
-            (JobResult::Trusted, true) => JobEvent::Trusted {
+        let is_recipe = entry.job.kind.is_recipe();
+        let event = match (&result, is_trust, is_recipe) {
+            (JobResult::Trusted, true, false) => JobEvent::Trusted {
                 id,
                 project,
                 at: now,
             },
-            (JobResult::Applied, false) => JobEvent::Applied {
+            (JobResult::Applied, false, false) => JobEvent::Applied {
                 id,
                 project,
                 at: now,
             },
-            (JobResult::ApplyFailed(_), _) => JobEvent::ApplyFailed {
+            (JobResult::ApplyFailed(_), _, false) => JobEvent::ApplyFailed {
                 id,
                 project,
                 at: now,
             },
-            (JobResult::OutcomeUnknown, _) => JobEvent::OutcomeUnknown {
+            (JobResult::Ran, _, true) => JobEvent::Ran {
                 id,
                 project,
                 at: now,
             },
-            (JobResult::Trusted, false)
-            | (JobResult::Applied, true)
-            | (JobResult::Refused(_), _)
-            | (JobResult::PlanFailed(_), _)
-            | (JobResult::Declined, _)
-            | (JobResult::TimedOut, _)
-            | (JobResult::Killed, _) => return Err(Refusal::ScopeMismatch),
+            (JobResult::RecipeFailed(_), _, true) => JobEvent::RecipeFailed {
+                id,
+                project,
+                at: now,
+            },
+            (JobResult::OutcomeUnknown, _, _) => JobEvent::OutcomeUnknown {
+                id,
+                project,
+                at: now,
+            },
+            (JobResult::Trusted, ..)
+            | (JobResult::Applied, ..)
+            | (JobResult::ApplyFailed(_), ..)
+            | (JobResult::Ran, ..)
+            | (JobResult::RecipeFailed(_), ..)
+            | (JobResult::Refused(_), ..)
+            | (JobResult::PlanFailed(_), ..)
+            | (JobResult::Declined, ..)
+            | (JobResult::TimedOut, ..)
+            | (JobResult::Killed, ..) => return Err(Refusal::ScopeMismatch),
         };
         entry.settle(result, now);
         self.events.push(event);
@@ -952,7 +1132,13 @@ impl Jobs {
         if !self.projects.contains_key(project) {
             return Err(Refusal::UnknownProject);
         }
-        for entry in self.entries.iter_mut().filter(|e| e.job.project == project) {
+        // A recipe shares no namespace with a project, so a recipe job whose
+        // name equals the project's is not this project's to kill.
+        for entry in self
+            .entries
+            .iter_mut()
+            .filter(|e| e.job.project == project && !e.job.kind.is_recipe())
+        {
             let id = entry.job.id;
             match &entry.job.state {
                 JobState::Queued | JobState::Working { .. } => gate.release(Occupant::Job(id)),
@@ -1004,16 +1190,21 @@ impl Jobs {
         self.entries.iter().find(|e| e.job.id == id).map(|e| &e.job)
     }
 
-    /// The job that has not finished, if any. At most one exists.
+    /// The job to show as the current one: the unfinished job that holds the
+    /// gate's slot (at most one exists), else the first approved or claimed
+    /// one. Several recipes can be running at once, so this is a summary,
+    /// not a census.
     pub fn active(&mut self, now: SystemTime) -> Option<&Job> {
         self.clamp(now);
         self.entries
             .iter()
-            .find(|e| !matches!(e.job.state, JobState::Done(_)))
+            .find(|e| e.awaiting())
+            .or_else(|| self.entries.iter().find(|e| e.running()))
             .map(|e| &e.job)
     }
 
-    /// The job awaiting the approver's verdict, if any.
+    /// The job awaiting the approver's verdict, if any. The gate's single
+    /// slot means at most one exists, however many recipes are running.
     pub fn waiting(&mut self, now: SystemTime) -> Option<&Job> {
         self.clamp(now);
         self.entries
@@ -1028,7 +1219,7 @@ mod tests {
     use std::time::UNIX_EPOCH;
 
     use super::*;
-    use crate::scope::{BaselineStatus, Counts};
+    use crate::scope::{BaselineStatus, Counts, RecipeScope};
 
     const MIN: Duration = Duration::from_secs(60);
 
@@ -1051,7 +1242,33 @@ mod tests {
         let mut projects = BTreeMap::new();
         projects.insert("web".to_owned(), "runner-a".to_owned());
         projects.insert("db".to_owned(), "runner-b".to_owned());
-        Jobs::new(projects)
+        let mut jobs = Jobs::new(projects);
+        let recipe = |runner: &str, parallel| RecipeInfo {
+            runner: runner.to_owned(),
+            parallel,
+        };
+        jobs.set_recipes(BTreeMap::from([
+            ("backup".to_owned(), recipe("runner-a", false)),
+            ("scan".to_owned(), recipe("runner-a", true)),
+            ("report".to_owned(), recipe("runner-b", false)),
+        ]));
+        jobs
+    }
+
+    fn recipe_kind() -> JobKind {
+        JobKind::Recipe {
+            params: "level=3".into(),
+        }
+    }
+
+    fn recipe_scope(name: &str) -> JobScope {
+        JobScope::Recipe(RecipeScope {
+            recipe: name.into(),
+            definition: "a".repeat(64),
+            args: "b".repeat(64),
+            tree: None,
+            runner_nonce: "c".repeat(64),
+        })
     }
 
     fn trust_kind() -> JobKind {
@@ -1161,6 +1378,40 @@ mod tests {
                 scope,
                 &mut self.entropy,
             )
+        }
+
+        fn request_recipe(&mut self, now: SystemTime, id: u64, name: &str) -> Result<Job, Refusal> {
+            self.jobs.request(
+                now,
+                &mut self.gate,
+                &self.policy,
+                &mut self.entropy,
+                id,
+                name,
+                recipe_kind(),
+                "run the recipe",
+            )
+        }
+
+        /// Takes a recipe served by `runner-a` from request to `Approved`,
+        /// starting at `from` seconds and using four more.
+        fn approved_recipe(&mut self, from: u64, id: u64, name: &str) -> Result<(), Refusal> {
+            self.request_recipe(t(from), id, name)?;
+            let job = self.jobs.poll(t(from + 1), &mut self.gate, "runner-a");
+            assert_eq!(job.map(|j| j.id), Some(id), "polled the job just filed");
+            let scope = recipe_scope(name);
+            self.jobs
+                .submit(
+                    t(from + 2),
+                    &mut self.gate,
+                    "runner-a",
+                    id,
+                    scope.clone(),
+                    &mut self.entropy,
+                )
+                .unwrap();
+            let nonce = self.nonce(id);
+            self.approve(t(from + 3), id, &nonce, &scope)
         }
 
         fn nonce(&mut self, id: u64) -> String {
@@ -2212,5 +2463,626 @@ mod tests {
         assert!(r.jobs.reopen_trusted(1));
         assert_eq!(r.state(1), JobState::Claimed);
         assert!(!r.jobs.reopen_trusted(1));
+    }
+
+    #[test]
+    fn recipe_request_is_filed_under_its_name_and_holds_the_slot() {
+        let mut r = Rig::new();
+        let job = r.request_recipe(t(0), 1, "scan").unwrap();
+        assert_eq!(job.project, "scan");
+        assert_eq!(job.state, JobState::Queued);
+        assert_eq!(r.gate.busy(), Some(Occupant::Job(1)));
+        assert_eq!(
+            r.jobs.take_events(),
+            vec![JobEvent::Requested {
+                id: 1,
+                project: "scan".into(),
+                kind: "recipe",
+                reason: "run the recipe".into(),
+                at: t(0),
+            }]
+        );
+    }
+
+    #[test]
+    fn unknown_recipe_is_refused() {
+        let mut r = Rig::new();
+        assert_eq!(
+            r.request_recipe(t(0), 1, "nope"),
+            Err(Refusal::UnknownRecipe)
+        );
+        assert_eq!(
+            r.request_recipe(t(0), 1, "web"),
+            Err(Refusal::UnknownRecipe),
+            "a project name is not a recipe name"
+        );
+        assert_eq!(
+            r.request(t(0), 1, trust_kind()).map(|j| j.id),
+            Ok(1),
+            "trust still finds its project"
+        );
+        let mut r = Rig::new();
+        let res = r.jobs.request(
+            t(0),
+            &mut r.gate,
+            &r.policy,
+            &mut r.entropy,
+            1,
+            "scan",
+            trust_kind(),
+            "why",
+        );
+        assert_eq!(
+            res,
+            Err(Refusal::UnknownProject),
+            "a recipe name is not a project name"
+        );
+        assert_eq!(r.gate.busy(), None);
+        assert_eq!(
+            r.jobs.precheck_recipe(t(0), &r.gate, &r.policy, "nope"),
+            Err(Refusal::UnknownRecipe)
+        );
+    }
+
+    #[test]
+    fn recipe_walks_to_done_and_drops_its_parameters() {
+        let mut r = Rig::new();
+        r.approved_recipe(0, 1, "backup").unwrap();
+        assert_eq!(r.gate.busy(), None, "approved recipes free the slot");
+        let scope = r.jobs.claim(t(10), "runner-a", 1).unwrap();
+        assert_eq!(scope, recipe_scope("backup"));
+        r.jobs.take_events();
+        r.jobs
+            .finish(t(11), "runner-a", "backup", 1, JobResult::Ran)
+            .unwrap();
+        assert_eq!(r.state(1), JobState::Done(JobResult::Ran));
+        assert_eq!(
+            r.jobs.take_events(),
+            vec![JobEvent::Ran {
+                id: 1,
+                project: "backup".into(),
+                at: t(11),
+            }]
+        );
+        assert_eq!(
+            r.jobs.job(t(12), 1).unwrap().kind,
+            JobKind::Recipe {
+                params: String::new()
+            },
+            "the parameters text is dropped when the job is done"
+        );
+    }
+
+    #[test]
+    fn second_claim_of_an_approved_recipe_is_already_claimed() {
+        let mut r = Rig::new();
+        r.approved_recipe(0, 1, "backup").unwrap();
+        r.jobs.claim(t(10), "runner-a", 1).unwrap();
+        assert_eq!(
+            r.jobs.claim(t(11), "runner-a", 1),
+            Err(Refusal::AlreadyClaimed)
+        );
+        assert_eq!(r.state(1), JobState::Claimed);
+    }
+
+    #[test]
+    fn wrong_runner_is_refused_for_a_recipe_job() {
+        let mut r = Rig::new();
+        r.request_recipe(t(0), 1, "backup").unwrap();
+        assert!(r.jobs.poll(t(1), &mut r.gate, "runner-b").is_none());
+        r.jobs.poll(t(1), &mut r.gate, "runner-a").unwrap();
+        assert_eq!(
+            r.jobs.submit(
+                t(2),
+                &mut r.gate,
+                "runner-b",
+                1,
+                recipe_scope("backup"),
+                &mut r.entropy
+            ),
+            Err(Refusal::WrongRunner)
+        );
+        r.submit(t(2), 1, recipe_scope("backup")).unwrap();
+        let nonce = r.nonce(1);
+        r.approve(t(3), 1, &nonce, &recipe_scope("backup")).unwrap();
+        assert!(r.jobs.poll(t(4), &mut r.gate, "runner-b").is_none());
+        assert_eq!(
+            r.jobs.poll(t(4), &mut r.gate, "runner-a").map(|j| j.id),
+            Some(1)
+        );
+        assert_eq!(r.jobs.claim(t(5), "runner-b", 1), Err(Refusal::WrongRunner));
+        r.jobs.claim(t(5), "runner-a", 1).unwrap();
+        assert_eq!(
+            r.jobs.finish(t(6), "runner-b", "backup", 1, JobResult::Ran),
+            Err(Refusal::WrongRunner)
+        );
+        assert_eq!(
+            r.jobs.finish(t(6), "runner-a", "web", 1, JobResult::Ran),
+            Err(Refusal::WrongRunner),
+            "the name must be the job's"
+        );
+        assert_eq!(r.state(1), JobState::Claimed);
+    }
+
+    #[test]
+    fn recipe_scope_for_another_recipe_or_kind_is_refused_at_submit() {
+        let mut r = Rig::new();
+        r.request_recipe(t(0), 1, "backup").unwrap();
+        r.jobs.poll(t(1), &mut r.gate, "runner-a").unwrap();
+        assert_eq!(
+            r.submit(t(2), 1, recipe_scope("scan")),
+            Err(Refusal::ScopeMismatch)
+        );
+        assert_eq!(
+            r.submit(t(2), 1, trust_scope()),
+            Err(Refusal::ScopeMismatch)
+        );
+        let JobScope::Recipe(mut bad) = recipe_scope("backup") else {
+            unreachable!()
+        };
+        bad.args = "x".into();
+        assert_eq!(
+            r.submit(t(2), 1, JobScope::Recipe(bad)),
+            Err(Refusal::MalformedScope)
+        );
+        let mut r = Rig::new();
+        r.request(t(0), 1, trust_kind()).unwrap();
+        r.jobs.poll(t(1), &mut r.gate, "runner-a").unwrap();
+        assert_eq!(
+            r.submit(t(2), 1, recipe_scope("web")),
+            Err(Refusal::ScopeMismatch),
+            "a recipe scope for a trust job"
+        );
+    }
+
+    #[test]
+    fn recipe_results_are_refused_for_other_kinds_and_the_reverse() {
+        let failure = || Failure {
+            category: "exit".into(),
+            addresses: Vec::new(),
+            detail: None,
+        };
+        let mut r = Rig::new();
+        r.approved_recipe(0, 1, "backup").unwrap();
+        r.jobs.claim(t(10), "runner-a", 1).unwrap();
+        for bad in [
+            JobResult::Trusted,
+            JobResult::Applied,
+            JobResult::ApplyFailed(failure()),
+            JobResult::Refused(failure()),
+            JobResult::PlanFailed(failure()),
+            JobResult::Declined,
+            JobResult::TimedOut,
+            JobResult::Killed,
+        ] {
+            assert_eq!(
+                r.jobs.finish(t(11), "runner-a", "backup", 1, bad.clone()),
+                Err(Refusal::ScopeMismatch),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(r.state(1), JobState::Claimed);
+        r.jobs
+            .finish(
+                t(12),
+                "runner-a",
+                "backup",
+                1,
+                JobResult::RecipeFailed(failure()),
+            )
+            .unwrap();
+        assert_eq!(
+            r.jobs.take_events().last(),
+            Some(&JobEvent::RecipeFailed {
+                id: 1,
+                project: "backup".into(),
+                at: t(12),
+            })
+        );
+
+        for (kind, scope) in [(trust_kind(), trust_scope()), (apply_kind(), apply_scope())] {
+            let mut r = Rig::new();
+            let nonce = r.waiting(1, kind, scope.clone());
+            r.approve(t(3), 1, &nonce, &scope).unwrap();
+            r.jobs.claim(t(4), "runner-a", 1).unwrap();
+            for bad in [JobResult::Ran, JobResult::RecipeFailed(failure())] {
+                assert_eq!(
+                    r.jobs.finish(t(5), "runner-a", "web", 1, bad.clone()),
+                    Err(Refusal::ScopeMismatch),
+                    "{bad:?}"
+                );
+            }
+            assert_eq!(r.state(1), JobState::Claimed);
+        }
+    }
+
+    #[test]
+    fn recipe_may_end_outcome_unknown_and_refuse_during_planning() {
+        let mut r = Rig::new();
+        r.approved_recipe(0, 1, "backup").unwrap();
+        r.jobs.claim(t(10), "runner-a", 1).unwrap();
+        r.jobs
+            .finish(t(11), "runner-a", "backup", 1, JobResult::OutcomeUnknown)
+            .unwrap();
+        assert_eq!(r.state(1), JobState::Done(JobResult::OutcomeUnknown));
+
+        let mut r = Rig::new();
+        r.request_recipe(t(0), 1, "scan").unwrap();
+        r.jobs.poll(t(1), &mut r.gate, "runner-a").unwrap();
+        let failure = Failure {
+            category: "bad_params".into(),
+            addresses: Vec::new(),
+            detail: None,
+        };
+        r.jobs
+            .refuse(
+                t(2),
+                &mut r.gate,
+                "runner-a",
+                1,
+                JobResult::Refused(failure),
+            )
+            .unwrap();
+        assert_eq!(r.gate.busy(), None);
+        assert_eq!(
+            r.jobs.job(t(3), 1).unwrap().kind,
+            JobKind::Recipe {
+                params: String::new()
+            }
+        );
+    }
+
+    #[test]
+    fn a_result_for_a_forgotten_recipe_job_is_accepted_only_as_outcome_unknown() {
+        let mut r = Rig::new();
+        assert_eq!(
+            r.jobs.finish(t(1), "runner-a", "backup", 9, JobResult::Ran),
+            Err(Refusal::NoSuchRequest)
+        );
+        assert_eq!(
+            r.jobs
+                .finish(t(1), "runner-b", "backup", 9, JobResult::OutcomeUnknown),
+            Err(Refusal::WrongRunner)
+        );
+        r.jobs
+            .finish(t(1), "runner-a", "backup", 9, JobResult::OutcomeUnknown)
+            .unwrap();
+        assert_eq!(
+            r.jobs.take_events(),
+            vec![JobEvent::OutcomeUnknown {
+                id: 9,
+                project: "backup".into(),
+                at: t(1),
+            }]
+        );
+    }
+
+    #[test]
+    fn recipe_request_is_busy_while_an_ssh_request_awaits_a_verdict() {
+        let mut r = Rig::new();
+        r.gate
+            .admit(t(0), &r.policy, Occupant::Ssh(99))
+            .expect("the slot is free");
+        assert_eq!(r.request_recipe(t(1), 1, "scan"), Err(Refusal::Busy));
+        assert_eq!(
+            r.jobs.precheck_recipe(t(1), &r.gate, &r.policy, "scan"),
+            Err(Refusal::Busy)
+        );
+        assert!(r.jobs.take_events().is_empty());
+        r.gate.release(Occupant::Ssh(99));
+        assert!(r.request_recipe(t(2), 1, "scan").is_ok());
+    }
+
+    #[test]
+    fn recipe_request_is_busy_while_another_job_awaits_a_verdict() {
+        for step in 0..3 {
+            let mut r = Rig::new();
+            r.request(t(0), 1, trust_kind()).unwrap();
+            if step >= 1 {
+                r.jobs.poll(t(1), &mut r.gate, "runner-a").unwrap();
+            }
+            if step >= 2 {
+                r.submit(t(2), 1, trust_scope()).unwrap();
+            }
+            assert_eq!(
+                r.request_recipe(t(3), 2, "scan"),
+                Err(Refusal::Busy),
+                "trust at step {step}"
+            );
+        }
+        let mut r = Rig::new();
+        r.request_recipe(t(0), 1, "scan").unwrap();
+        assert_eq!(r.request_recipe(t(1), 2, "scan"), Err(Refusal::Busy));
+        assert_eq!(r.request_recipe(t(1), 2, "backup"), Err(Refusal::Busy));
+        assert_eq!(r.request(t(1), 2, trust_kind()), Err(Refusal::Busy));
+        let mut r = Rig::new();
+        r.waiting(1, trust_kind(), trust_scope());
+        assert_eq!(
+            r.jobs.waiting(t(3)).map(|j| j.id),
+            Some(1),
+            "a waiting job is the one awaiting the verdict"
+        );
+        assert_eq!(r.request_recipe(t(3), 2, "scan"), Err(Refusal::Busy));
+    }
+
+    #[test]
+    fn recipe_request_is_admitted_while_another_recipe_is_approved_or_claimed() {
+        let mut r = Rig::new();
+        r.approved_recipe(0, 1, "backup").unwrap();
+        assert!(r.request_recipe(t(10), 2, "scan").is_ok(), "one approved");
+        let mut r = Rig::new();
+        r.approved_recipe(0, 1, "backup").unwrap();
+        r.jobs.claim(t(10), "runner-a", 1).unwrap();
+        assert!(r.request_recipe(t(11), 2, "scan").is_ok(), "one claimed");
+        assert_eq!(r.gate.busy(), Some(Occupant::Job(2)));
+    }
+
+    #[test]
+    fn the_fifth_concurrent_recipe_is_refused() {
+        let mut r = Rig::new();
+        assert_eq!(r.policy.max_running_recipes, 4);
+        for i in 0..4u64 {
+            r.approved_recipe(i * 10, i + 1, "scan").unwrap();
+            if i % 2 == 0 {
+                r.jobs.claim(t(i * 10 + 5), "runner-a", i + 1).unwrap();
+            }
+        }
+        assert_eq!(r.request_recipe(t(50), 5, "scan"), Err(Refusal::Busy));
+        assert_eq!(
+            r.jobs.precheck_recipe(t(50), &r.gate, &r.policy, "scan"),
+            Err(Refusal::Busy)
+        );
+        assert_eq!(r.gate.busy(), None, "the refusal took no slot");
+        r.jobs
+            .finish(t(51), "runner-a", "scan", 1, JobResult::Ran)
+            .unwrap();
+        assert!(r.request_recipe(t(52), 5, "scan").is_ok(), "a place opened");
+    }
+
+    #[test]
+    fn the_running_limit_follows_the_policy() {
+        let mut r = Rig::new();
+        r.policy.max_running_recipes = 1;
+        r.approved_recipe(0, 1, "scan").unwrap();
+        assert_eq!(r.request_recipe(t(10), 2, "scan"), Err(Refusal::Busy));
+        assert_eq!(r.request_recipe(t(10), 2, "backup"), Err(Refusal::Busy));
+    }
+
+    #[test]
+    fn second_run_of_a_non_parallel_recipe_is_refused_and_a_parallel_one_admitted() {
+        let mut r = Rig::new();
+        r.approved_recipe(0, 1, "backup").unwrap();
+        assert_eq!(r.request_recipe(t(10), 2, "backup"), Err(Refusal::Busy));
+        r.jobs.claim(t(11), "runner-a", 1).unwrap();
+        assert_eq!(
+            r.request_recipe(t(12), 2, "backup"),
+            Err(Refusal::Busy),
+            "still refused while claimed"
+        );
+        assert!(
+            r.request_recipe(t(13), 2, "scan").is_ok(),
+            "another recipe is not blocked"
+        );
+        r.jobs
+            .finish(t(14), "runner-a", "backup", 1, JobResult::Ran)
+            .unwrap();
+
+        let mut r = Rig::new();
+        r.approved_recipe(0, 1, "scan").unwrap();
+        r.approved_recipe(10, 2, "scan").unwrap();
+        r.jobs.claim(t(20), "runner-a", 1).unwrap();
+        assert!(r.request_recipe(t(21), 3, "scan").is_ok());
+    }
+
+    #[test]
+    fn a_non_parallel_recipe_may_run_again_once_the_first_is_over() {
+        let mut r = Rig::new();
+        r.approved_recipe(0, 1, "backup").unwrap();
+        r.jobs.claim(t(10), "runner-a", 1).unwrap();
+        r.jobs
+            .finish(t(11), "runner-a", "backup", 1, JobResult::Ran)
+            .unwrap();
+        assert!(r.request_recipe(t(12), 2, "backup").is_ok());
+    }
+
+    #[test]
+    fn trust_is_admitted_while_a_recipe_runs_and_refused_while_an_apply_is_unfinished() {
+        let mut r = Rig::new();
+        r.approved_recipe(0, 1, "backup").unwrap();
+        r.jobs.claim(t(10), "runner-a", 1).unwrap();
+        r.approved_recipe(20, 2, "scan").unwrap();
+        assert!(r.request(t(30), 3, trust_kind()).is_ok(), "recipes run");
+        assert_eq!(
+            r.jobs.precheck(t(31), &r.gate, &r.policy, "web"),
+            Err(Refusal::Busy),
+            "the trust now waits for a verdict"
+        );
+
+        for stage in 0..3 {
+            let mut r = Rig::new();
+            let scope = apply_scope();
+            let nonce = r.waiting(1, apply_kind(), scope.clone());
+            if stage >= 1 {
+                r.approve(t(3), 1, &nonce, &scope).unwrap();
+            }
+            if stage >= 2 {
+                r.jobs.claim(t(4), "runner-a", 1).unwrap();
+            }
+            assert_eq!(
+                r.request(t(5), 2, trust_kind()),
+                Err(Refusal::Busy),
+                "apply at stage {stage}"
+            );
+            assert_eq!(
+                r.jobs.precheck(t(5), &r.gate, &r.policy, "web"),
+                Err(Refusal::Busy),
+                "precheck agrees at stage {stage}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_is_refused_while_a_trust_runs_and_admitted_while_a_recipe_runs() {
+        let mut r = Rig::new();
+        let nonce = r.waiting(1, trust_kind(), trust_scope());
+        r.approve(t(3), 1, &nonce, &trust_scope()).unwrap();
+        assert_eq!(r.request(t(4), 2, apply_kind()), Err(Refusal::Busy));
+        assert_eq!(
+            r.request_recipe(t(4), 2, "scan").map(|j| j.id),
+            Ok(2),
+            "a running trust does not block a recipe"
+        );
+        let mut r = Rig::new();
+        r.approved_recipe(0, 1, "scan").unwrap();
+        assert!(r.request(t(10), 2, apply_kind()).is_ok());
+    }
+
+    #[test]
+    fn kill_by_project_leaves_recipe_jobs_alone() {
+        let mut r = Rig::new();
+        r.approved_recipe(0, 1, "scan").unwrap();
+        r.approved_recipe(10, 2, "backup").unwrap();
+        r.jobs.claim(t(20), "runner-a", 2).unwrap();
+        r.request_recipe(t(21), 3, "scan").unwrap();
+        r.jobs.take_events();
+        let p = r.policy.clone();
+        r.jobs.kill(t(22), &mut r.gate, &p, "web").unwrap();
+        assert!(matches!(r.state(1), JobState::Approved { .. }));
+        assert_eq!(r.state(2), JobState::Claimed);
+        assert_eq!(r.state(3), JobState::Queued);
+        assert_eq!(r.gate.busy(), Some(Occupant::Job(3)));
+        assert!(r.jobs.take_events().is_empty());
+        assert_eq!(
+            r.jobs.kill(t(23), &mut r.gate, &p, "scan"),
+            Err(Refusal::UnknownProject),
+            "a recipe name is not a project"
+        );
+    }
+
+    #[test]
+    fn kill_by_project_still_ends_a_terraform_job_beside_running_recipes() {
+        let mut r = Rig::new();
+        r.approved_recipe(0, 1, "scan").unwrap();
+        r.request(t(10), 2, trust_kind()).unwrap();
+        let p = r.policy.clone();
+        r.jobs.kill(t(11), &mut r.gate, &p, "web").unwrap();
+        assert_eq!(r.state(2), JobState::Done(JobResult::Killed));
+        assert!(matches!(r.state(1), JobState::Approved { .. }));
+        assert_eq!(r.gate.busy(), None);
+    }
+
+    #[test]
+    fn poll_hands_out_each_approved_recipe_in_turn_and_does_not_hide_a_queued_job() {
+        let mut r = Rig::new();
+        r.approved_recipe(0, 1, "scan").unwrap();
+        r.approved_recipe(10, 2, "scan").unwrap();
+        assert_eq!(
+            r.jobs.poll(t(20), &mut r.gate, "runner-a").map(|j| j.id),
+            Some(1)
+        );
+        r.jobs.claim(t(21), "runner-a", 1).unwrap();
+        assert_eq!(
+            r.jobs.poll(t(22), &mut r.gate, "runner-a").map(|j| j.id),
+            Some(2),
+            "the next approval, not the claimed one"
+        );
+        r.jobs.claim(t(23), "runner-a", 2).unwrap();
+        assert!(r.jobs.poll(t(24), &mut r.gate, "runner-a").is_none());
+
+        let mut r = Rig::new();
+        r.approved_recipe(0, 1, "scan").unwrap();
+        r.request(t(10), 2, trust_kind()).unwrap();
+        let polled = r.jobs.poll(t(11), &mut r.gate, "runner-a").unwrap();
+        assert_eq!(polled.id, 2, "the queued job is not starved");
+        assert_eq!(
+            r.jobs.poll(t(12), &mut r.gate, "runner-a").map(|j| j.id),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn each_approved_recipe_lapses_on_its_own_clock() {
+        let mut r = Rig::new();
+        r.approved_recipe(0, 1, "scan").unwrap();
+        r.approved_recipe(600, 2, "scan").unwrap();
+        let p = r.policy.clone();
+        let first_lapse = 3 + p.max_plan_age.as_secs();
+        r.tick(t(first_lapse + 1));
+        assert_eq!(r.state(1), JobState::Done(JobResult::TimedOut));
+        assert!(matches!(r.state(2), JobState::Approved { .. }));
+        assert_eq!(
+            r.jobs.claim(t(first_lapse + 2), "runner-a", 1),
+            Err(Refusal::NoSuchRequest)
+        );
+        assert!(r.jobs.claim(t(first_lapse + 2), "runner-a", 2).is_ok());
+    }
+
+    #[test]
+    fn each_claimed_recipe_lapses_to_outcome_unknown_on_its_own_clock() {
+        let mut r = Rig::new();
+        r.approved_recipe(0, 1, "scan").unwrap();
+        r.approved_recipe(10, 2, "scan").unwrap();
+        r.jobs.claim(t(20), "runner-a", 1).unwrap();
+        let ttl = r.policy.claim_ttl.as_secs();
+        r.jobs.claim(t(30), "runner-a", 2).unwrap();
+        r.tick(t(20 + ttl + 1));
+        assert_eq!(r.state(1), JobState::Done(JobResult::OutcomeUnknown));
+        assert_eq!(r.state(2), JobState::Claimed);
+        assert_eq!(
+            r.jobs.active(t(20 + ttl + 2)).map(|j| j.id),
+            Some(2),
+            "the one still running is the active one"
+        );
+    }
+
+    #[test]
+    fn active_prefers_the_job_holding_the_slot_over_running_recipes() {
+        let mut r = Rig::new();
+        assert!(r.jobs.active(t(0)).is_none());
+        r.approved_recipe(0, 1, "scan").unwrap();
+        r.approved_recipe(10, 2, "scan").unwrap();
+        assert_eq!(r.jobs.active(t(20)).map(|j| j.id), Some(1));
+        r.request(t(21), 3, trust_kind()).unwrap();
+        assert_eq!(r.jobs.active(t(22)).map(|j| j.id), Some(3));
+        assert!(r.jobs.waiting(t(22)).is_none());
+    }
+
+    #[test]
+    fn finished_recipes_are_pruned_after_the_retention_and_running_ones_are_not() {
+        let mut r = Rig::new();
+        r.approved_recipe(0, 1, "scan").unwrap();
+        r.approved_recipe(10, 2, "scan").unwrap();
+        r.jobs.claim(t(20), "runner-a", 1).unwrap();
+        r.jobs
+            .finish(t(21), "runner-a", "scan", 1, JobResult::Ran)
+            .unwrap();
+        r.jobs.tick(t(22), &mut r.gate, &r.policy.clone());
+        assert!(r.jobs.job(t(22), 1).is_some());
+        r.jobs.high_water = t(0);
+        r.policy.max_plan_age = Duration::from_secs(10 * 3600);
+        let p = r.policy.clone();
+        r.jobs.tick(t(21 + 3601), &mut r.gate, &p);
+        assert!(r.jobs.job(t(21 + 3602), 1).is_none(), "finished and old");
+        assert!(r.jobs.job(t(21 + 3602), 2).is_some(), "still approved");
+    }
+
+    #[test]
+    fn a_running_recipe_holds_no_slot_so_a_restarted_daemon_has_nothing_to_free() {
+        let mut r = Rig::new();
+        r.approved_recipe(0, 1, "backup").unwrap();
+        r.jobs.claim(t(10), "runner-a", 1).unwrap();
+        assert_eq!(r.gate.busy(), None);
+        let saved = r.gate.clone();
+        let mut restarted = Rig::new();
+        restarted.gate = saved;
+        assert_eq!(restarted.gate.busy(), None);
+        assert!(restarted.request_recipe(t(20), 2, "backup").is_ok());
+        assert_eq!(
+            restarted
+                .jobs
+                .finish(t(21), "runner-a", "backup", 1, JobResult::OutcomeUnknown),
+            Ok(()),
+            "the runner's re-sent result for the forgotten job is recorded"
+        );
     }
 }
