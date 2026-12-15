@@ -13,11 +13,12 @@ use base64::Engine;
 use serde_json::json;
 use shoephone::api::{
     ApplyBody, AttestBody, AttestField, AttestStatus, JobReply, JobStatus, MAX_ARCHIVE_BYTES,
-    MAX_MANIFEST_BYTES, RequestBody, RequestState, TrustBody,
+    MAX_MANIFEST_BYTES, MAX_PARAMS_BYTES, ParamView, RequestBody, RequestState, RunBody, TrustBody,
 };
 use shoephone::client::{Client, Error};
 use shoephone::exit::{SKILL, Status, VERSION};
 use shoephone::session::Session;
+use shoephone::text::printable;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -45,6 +46,9 @@ struct Opts {
     manifest: Option<String>,
     statement: Option<String>,
     allow_destroy: bool,
+    /// Each `--param` as given, `name=value`. A value may be something the
+    /// agent should not echo, so nothing here is ever printed.
+    params: Vec<String>,
     positional: Vec<String>,
 }
 
@@ -58,6 +62,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         manifest: None,
         statement: None,
         allow_destroy: false,
+        params: Vec::new(),
         positional: Vec::new(),
     };
     let mut it = args.iter();
@@ -80,6 +85,10 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                     .ok_or("--statement needs a file, or - for stdin")?;
                 opts.statement = Some(v.clone());
             }
+            "--param" => {
+                let v = it.next().ok_or("--param needs name=value")?;
+                opts.params.push(v.clone());
+            }
             "--reason" => {
                 let v = it.next().ok_or("--reason needs text")?;
                 opts.reason = Some(v.clone());
@@ -91,7 +100,14 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                         .map_err(|_| format!("--window {v:?}: not a number"))?,
                 );
             }
-            s if s.starts_with("--") => return Err(format!("unknown flag {s}")),
+            // `--param=name=value` is `--param name=value`.
+            s if s.starts_with("--param=") => opts.params.push(s["--param=".len()..].to_owned()),
+            // Only the flag's name is repeated: what follows an `=` may be
+            // a value the caller must not see echoed.
+            s if s.starts_with("--") => {
+                let name = s.split_once('=').map_or(s, |(name, _)| name);
+                return Err(format!("unknown flag {}", printable(name)));
+            }
             _ => opts.positional.push(a.clone()),
         }
     }
@@ -152,6 +168,12 @@ fn run(args: &[String]) -> Status {
         (Some("disavow"), Some(h)) => disavow(&opts, h),
         (Some("trust"), Some(p)) => trust(&opts, p),
         (Some("apply"), Some(p)) => apply(&opts, p),
+        (Some("run"), Some(r)) => run_recipe(&opts, r),
+        (Some("run"), None) => {
+            eprintln!("shoephone: run needs a recipe; `shoephone recipes` lists them; try --skill");
+            Status::Usage
+        }
+        (Some("recipes"), _) => recipes(&opts),
         (Some("attest"), Some(svc)) => attest(&opts, svc),
         (Some("attest"), None) => {
             eprintln!("shoephone: attest needs a service; try --skill");
@@ -463,10 +485,10 @@ fn request(opts: &Opts, host: &str) -> Status {
     );
     eprintln!(
         "shoephone: match code {}  <- the person compares this with their phone",
-        reply.match_code
+        printable(&reply.match_code)
     );
     if !opts.json {
-        println!("match code: {}", reply.match_code);
+        println!("match code: {}", printable(&reply.match_code));
     }
     eprintln!(
         "shoephone: waiting for a verdict (up to {} min)",
@@ -578,10 +600,10 @@ fn attest(opts: &Opts, service: &str) -> Status {
     };
     eprintln!(
         "shoephone: match code {}  <- the person compares this with their phone",
-        reply.match_code
+        printable(&reply.match_code)
     );
     if !opts.json {
-        println!("match code: {}", reply.match_code);
+        println!("match code: {}", printable(&reply.match_code));
     }
     eprintln!(
         "shoephone: waiting for a verdict (up to {} min)",
@@ -992,14 +1014,20 @@ fn apply(opts: &Opts, project: &str) -> Status {
 fn wait_for_job(opts: &Opts, client: &Client, reply: &JobReply, kind: &str) -> Status {
     eprintln!(
         "shoephone: match code {}  <- the person compares this with their phone",
-        reply.match_code
+        printable(&reply.match_code)
     );
     if !opts.json {
-        println!("match code: {}", reply.match_code);
+        println!("match code: {}", printable(&reply.match_code));
     }
-    eprintln!(
-        "shoephone: waiting for the {kind} (the runner plans first, then the person decides)"
-    );
+    if kind == "recipe" {
+        eprintln!(
+            "shoephone: waiting for the recipe (the runner checks the parameters first, then the person decides)"
+        );
+    } else {
+        eprintln!(
+            "shoephone: waiting for the {kind} (the runner plans first, then the person decides)"
+        );
+    }
     // The daemon settles every state on its own clock, so this is only a
     // backstop against a poll loop that never ends.
     let deadline = Instant::now() + Duration::from_secs(8 * 3600);
@@ -1022,6 +1050,10 @@ fn wait_for_job(opts: &Opts, client: &Client, reply: &JobReply, kind: &str) -> S
                     hinted = true;
                     if kind == "trust" {
                         eprintln!("shoephone: approve on your phone: trust this code");
+                    } else if kind == "recipe" {
+                        eprintln!(
+                            "shoephone: approve this command on your phone; it shows the recipe's name and its exact arguments"
+                        );
                     } else {
                         eprintln!("shoephone: approve this apply on your phone");
                     }
@@ -1057,7 +1089,11 @@ fn wait_for_job(opts: &Opts, client: &Client, reply: &JobReply, kind: &str) -> S
         }
         std::thread::sleep(Duration::from_secs(2));
     };
-    report_job(opts, &done)
+    if kind == "recipe" {
+        report_recipe(opts, &done)
+    } else {
+        report_job(opts, &done)
+    }
 }
 
 fn report_job(opts: &Opts, job: &JobStatus) -> Status {
@@ -1147,4 +1183,352 @@ fn report_job(opts: &Opts, job: &JobStatus) -> Status {
         println!("{outcome}: {}", job.project);
     }
     status
+}
+
+/// A parameter's name as the runner takes it: a lowercase letter or `_`,
+/// then lowercase letters, digits or `_`, at most 64 characters.
+fn param_name_ok(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some('a'..='z' | '_'))
+        && name.len() <= 64
+        && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_'))
+}
+
+/// The parameters text `POST /api/run` carries: one `name=value` line per
+/// `--param`, in the order given. A message from here names a parameter or
+/// its position and never repeats a value, or anything that might be one.
+fn params_text(params: &[String]) -> Result<String, (Status, String)> {
+    let usage = |msg: String| (Status::Usage, msg);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut text = String::new();
+    for (i, param) in params.iter().enumerate() {
+        let n = i + 1;
+        let Some((name, value)) = param.split_once('=') else {
+            return Err(usage(format!(
+                "--param number {n} is not name=value (it is not repeated here, because it may hold a value)"
+            )));
+        };
+        if !param_name_ok(name) {
+            return Err(usage(format!(
+                "--param number {n}: what comes before `=` is not a parameter name (a lowercase letter or _, then lowercase letters, digits or _; `shoephone recipes` lists the names)"
+            )));
+        }
+        if value.contains('\n') {
+            return Err(usage(format!(
+                "--param {name}: the value holds a line break, which a parameter cannot carry"
+            )));
+        }
+        if !seen.insert(name) {
+            return Err(usage(format!("--param {name} is given more than once")));
+        }
+        text.push_str(name);
+        text.push('=');
+        text.push_str(value);
+        text.push('\n');
+    }
+    if text.len() > MAX_PARAMS_BYTES {
+        return Err((
+            Status::Permanent,
+            format!(
+                "params_too_large: the parameters come to {} bytes; the limit is {MAX_PARAMS_BYTES}",
+                text.len()
+            ),
+        ));
+    }
+    Ok(text)
+}
+
+/// What to say when the daemon has no route for recipes at all.
+fn no_recipe_route(client: &Client, path: &str) -> Status {
+    eprintln!(
+        "shoephone: the daemon at {} does not serve recipes: it answered 404 for {path}, so it is older than this CLI or something in front of it hides the path. Nothing was filed. Recipes cannot be used until the daemon is upgraded; the other commands work as before",
+        client.base()
+    );
+    Status::Precondition
+}
+
+/// `shoephone run <recipe> [--param name=value ...] --reason "..."`: ask
+/// the approver to let one named, pre-configured command run once, wait,
+/// and report the outcome with the recipe's declared result fields. The
+/// CLI never sees what the command printed, and never prints a parameter
+/// value back.
+fn run_recipe(opts: &Opts, recipe: &str) -> Status {
+    if opts.positional.len() > 2 {
+        eprintln!(
+            "shoephone: run takes one recipe name; pass each parameter as --param name=value"
+        );
+        return Status::Usage;
+    }
+    if !project_ok(recipe) || recipe.len() > 64 {
+        eprintln!(
+            "shoephone: the recipe name is not a name (letters, digits, `-`, `.` and `_`, at most 64); `shoephone recipes` lists them"
+        );
+        return Status::Usage;
+    }
+    let Some(reason) = opts
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    else {
+        eprintln!(
+            "shoephone: --reason is required: say what the task is and why it needs this recipe; the person reads it before approving"
+        );
+        return Status::Usage;
+    };
+    let params = match params_text(&opts.params) {
+        Ok(p) => p,
+        Err((status, msg)) => {
+            eprintln!("shoephone: {msg}");
+            return status;
+        }
+    };
+    let client = match need_client(opts) {
+        Ok(c) => c,
+        Err(s) => return s,
+    };
+    let reply = match client.run(&RunBody {
+        recipe: recipe.to_owned(),
+        params,
+        reason: reason.to_owned(),
+        requester: requester(),
+        context: opts.context.clone().or_else(session_link),
+    }) {
+        Ok(r) => r,
+        Err(e) if e.is_missing_route() => return no_recipe_route(&client, "/api/run"),
+        Err(e) => {
+            if let Error::Daemon { reply, .. } = &e {
+                match reply.code.as_str() {
+                    "unknown_recipe" => eprintln!(
+                        "shoephone: the daemon has no recipe of that name; `shoephone recipes` lists what can be asked for"
+                    ),
+                    "recipe_unavailable" | "recipe_timeout_too_long" => eprintln!(
+                        "shoephone: nothing was filed and nobody was asked. This is the operator's to fix; right after a daemon restart `recipe_unavailable` clears by itself within about a minute"
+                    ),
+                    _ => {}
+                }
+            }
+            return fail(&e);
+        }
+    };
+    wait_for_job(opts, &client, &reply, "recipe")
+}
+
+/// Report a finished recipe job. Everything printed comes from the job
+/// status, which holds no parameter value and nothing the command printed.
+fn report_recipe(opts: &Opts, job: &JobStatus) -> Status {
+    let outcome = job.result.as_deref().unwrap_or("unknown");
+    let category = job.failure.as_ref().map(|f| printable(&f.category));
+    // On a refusal the runner names the parameters that did not fit.
+    let parameters: Vec<&str> = job
+        .failure
+        .iter()
+        .flat_map(|f| f.addresses.iter())
+        .map(String::as_str)
+        .filter(|a| param_name_ok(a))
+        .collect();
+    let exit_status = job.run.as_ref().and_then(|r| r.exit_status).or_else(|| {
+        let f = job.failure.as_ref()?;
+        (f.category == "exit_status")
+            .then(|| f.detail.as_deref()?.parse::<i32>().ok())
+            .flatten()
+    });
+    let duration_ms = job.run.as_ref().map(|r| r.duration_ms);
+    let no_fields = std::collections::BTreeMap::new();
+    let fields = job.run.as_ref().map(|r| &r.fields).unwrap_or(&no_fields);
+
+    if let Some(c) = &category {
+        eprintln!("shoephone: {}: {c}", printable(outcome));
+    }
+    for p in &parameters {
+        eprintln!("shoephone:   parameter {p}");
+    }
+    let status = match outcome {
+        _ if job.kind != "recipe" => {
+            eprintln!(
+                "shoephone: the daemon answered with a {} job where a recipe was filed; check `shoephone status`",
+                printable(&job.kind)
+            );
+            Status::RetryUnknown
+        }
+        "ran" => Status::Ok,
+        "recipe_failed" => {
+            match category.as_deref() {
+                Some("exit_status") => eprintln!(
+                    "shoephone: the command ran and exited {}; what it did before failing stays done. Check the real state before filing it again",
+                    exit_status.map_or_else(|| "nonzero".to_owned(), |c| c.to_string())
+                ),
+                Some("timeout") => eprintln!(
+                    "shoephone: the command ran past the recipe's time limit and was stopped; what it did before that stays done. Check the real state before filing it again"
+                ),
+                Some("signal") => eprintln!(
+                    "shoephone: the command was ended by a signal; what it did before that stays done. Check the real state before filing it again"
+                ),
+                _ => eprintln!(
+                    "shoephone: the approved run did not complete; the runner reports this category when it stops a run before the command starts. The approval is spent; file it again if it is still needed"
+                ),
+            }
+            Status::RecipeFailed
+        }
+        "declined" | "timed_out" => {
+            eprintln!("shoephone: {outcome}; do not retry");
+            Status::AuthDenied
+        }
+        "killed" => {
+            eprintln!("shoephone: the job was killed; do not retry");
+            Status::AuthDenied
+        }
+        "refused" => {
+            eprintln!(
+                "shoephone: the runner refused the request before anyone was asked; nothing ran and no cooldown applies. Change what the category names, then file it again"
+            );
+            Status::Permanent
+        }
+        "plan_failed" => {
+            eprintln!(
+                "shoephone: the runner could not prepare the run; nobody was asked and nothing ran. This is the operator's to fix"
+            );
+            Status::PlanFailed
+        }
+        "outcome_unknown" => {
+            eprintln!(
+                "shoephone: the runner cannot say whether the command ran. Check the real state before anything else; do not retry"
+            );
+            Status::OutcomeUnknown
+        }
+        other => {
+            eprintln!("shoephone: unexpected result {other:?}; check `shoephone status`");
+            Status::RetryUnknown
+        }
+    };
+    if opts.json {
+        println!(
+            "{}",
+            json!({
+                "result": {
+                    "id": job.id,
+                    "recipe": job.project,
+                    "kind": job.kind,
+                    "outcome": outcome,
+                    "category": category,
+                    "parameters": parameters,
+                    "exit_status": exit_status,
+                    "duration_ms": duration_ms,
+                    "fields": fields,
+                },
+                "empty": false,
+            })
+        );
+    } else if status == Status::Ok {
+        println!("ran: {}", printable(&job.project));
+        for (name, value) in fields {
+            println!("{}={}", printable(name), printable(value));
+        }
+    }
+    status
+}
+
+/// One declared parameter as a line of `shoephone recipes`.
+fn param_line(p: &ParamView) -> String {
+    let mut what = match p.ty.as_str() {
+        "bool" => "true or false".to_owned(),
+        "number" if p.integer => "a whole number".to_owned(),
+        other => format!("a {}", printable(other)),
+    };
+    if let Some(choices) = &p.one_of {
+        let list: Vec<String> = choices.iter().map(|c| printable(c)).collect();
+        what = format!("one of: {}", list.join(", "));
+    }
+    if let Some(pattern) = &p.pattern {
+        what.push_str(&format!(" matching {}", printable(pattern)));
+    }
+    if let Some(max_len) = p.max_len {
+        what.push_str(&format!(", at most {max_len} characters"));
+    }
+    match (p.min, p.max) {
+        (Some(min), Some(max)) => what.push_str(&format!(", {min} to {max}")),
+        (Some(min), None) => what.push_str(&format!(", at least {min}")),
+        (None, Some(max)) => what.push_str(&format!(", at most {max}")),
+        (None, None) => {}
+    }
+    if p.allow_leading_dash {
+        what.push_str(", may start with -");
+    }
+    format!("  --param {}=<{what}>", printable(&p.name))
+}
+
+/// `shoephone recipes`: what can be asked for now, with each recipe's
+/// description and declared parameters. Read-only; nobody is asked.
+fn recipes(opts: &Opts) -> Status {
+    let client = match need_client(opts) {
+        Ok(c) => c,
+        Err(s) => return s,
+    };
+    let listed = match client.recipes() {
+        Ok(r) => r.recipes,
+        Err(e) if e.is_missing_route() => return no_recipe_route(&client, "/api/recipes"),
+        Err(e) => return fail(&e),
+    };
+    if listed.is_empty() {
+        let reason = "no recipe can be asked for now";
+        eprintln!(
+            "shoephone: {reason}: the daemon has none configured, or no runner has listed one"
+        );
+        if opts.json {
+            println!(
+                "{}",
+                json!({ "result": null, "empty": true, "reason": reason })
+            );
+        }
+        return Status::Empty;
+    }
+    if opts.json {
+        let recipes: Vec<serde_json::Value> = listed
+            .iter()
+            .map(|r| {
+                let params: Vec<serde_json::Value> = r
+                    .params
+                    .iter()
+                    .map(|p| {
+                        json!({
+                            "name": p.name,
+                            "type": p.ty,
+                            "pattern": p.pattern,
+                            "one_of": p.one_of,
+                            "max_len": p.max_len,
+                            "min": p.min,
+                            "max": p.max,
+                            "integer": p.integer,
+                            "allow_leading_dash": p.allow_leading_dash,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "name": r.name,
+                    "description": r.description,
+                    "params": params,
+                    "timeout_minutes": r.timeout_minutes,
+                    "parallel": r.parallel,
+                    "definition": r.definition,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            json!({ "result": { "recipes": recipes }, "empty": false })
+        );
+    } else {
+        for r in &listed {
+            println!(
+                "{}: {} (up to {} min)",
+                printable(&r.name),
+                printable(&r.description),
+                r.timeout_minutes
+            );
+            for p in &r.params {
+                println!("{}", param_line(p));
+            }
+        }
+    }
+    Status::Ok
 }

@@ -12,6 +12,7 @@ use ureq::tls::{RootCerts, TlsConfig};
 
 use crate::api::*;
 use crate::exit::Status;
+use crate::text::printable;
 
 #[derive(Debug)]
 pub enum Error {
@@ -36,8 +37,17 @@ impl fmt::Display for Error {
                 f,
                 "the daemon may have acted on this request; the outcome is unknown: {e}; check `shoephone status` before retrying"
             ),
-            Error::Daemon { reply, .. } => write!(f, "{} ({})", reply.error, reply.code),
-            Error::Protocol(e) => write!(f, "unexpected reply from daemon: {e}"),
+            // What the daemon wrote goes to a terminal: nothing in it may
+            // move the cursor or hide what is beside it.
+            Error::Daemon { reply, .. } => write!(
+                f,
+                "{} ({})",
+                printable(&reply.error),
+                printable(&reply.code)
+            ),
+            Error::Protocol(e) => {
+                write!(f, "unexpected reply from daemon: {}", printable(e))
+            }
         }
     }
 }
@@ -55,6 +65,8 @@ impl Error {
             Error::Daemon { http, reply } => match reply.code.as_str() {
                 "unknown_host"
                 | "unknown_project"
+                | "unknown_recipe"
+                | "params_too_large"
                 | "unknown_service"
                 | "malformed_statement"
                 | "bad_key"
@@ -68,6 +80,14 @@ impl Error {
                 | "inconsistent_scope"
                 | "stale_baseline" => Status::Permanent,
                 code if code.starts_with("manifest_") => Status::Permanent,
+                // The daemon knows the recipe and nothing can run it now:
+                // its runner has not listed it, or lists it with a timeout
+                // the daemon will not wait for. Neither is the request's
+                // fault. A timeout that is too long never clears by asking
+                // again. An unlisted recipe clears only when its runner
+                // uploads a catalog that names it, which after a daemon
+                // restart happens by itself within about a minute.
+                "recipe_unavailable" | "recipe_timeout_too_long" => Status::Precondition,
                 "busy" => Status::RetryClean,
                 "cooldown" | "rate_capped" => Status::RetryLater,
                 "no_window" | "no_such_request" => Status::AuthNeedsHuman,
@@ -76,6 +96,15 @@ impl Error {
                 _ => Status::Permanent,
             },
         }
+    }
+}
+
+impl Error {
+    /// True when the daemon has no such route: a 404 whose body is not an
+    /// error document. A refusal the daemon wrote itself (`unknown_host`,
+    /// `no_such_job`) carries its own code and is not this.
+    pub fn is_missing_route(&self) -> bool {
+        matches!(self, Error::Daemon { http: 404, reply } if reply.code == "http_404")
     }
 }
 
@@ -203,6 +232,16 @@ impl Client {
         self.post("/api/apply", body)
     }
 
+    /// File a recipe request; see `POST /api/run`.
+    pub fn run(&self, body: &RunBody) -> Result<JobReply, Error> {
+        self.post("/api/run", body)
+    }
+
+    /// The recipes that can be asked for now; see `GET /api/recipes`.
+    pub fn recipes(&self) -> Result<RecipesReply, Error> {
+        self.get("/api/recipes")
+    }
+
     pub fn attest(&self, body: &AttestBody) -> Result<AttestReply, Error> {
         self.post("/api/attest", body)
     }
@@ -281,6 +320,52 @@ mod tests {
         ] {
             assert_eq!(daemon(code, 400).status(), Status::Permanent, "{code}");
         }
+    }
+
+    #[test]
+    fn recipe_refusals_map_to_the_documented_exit_codes() {
+        for (code, http, want) in [
+            ("unknown_recipe", 400, Status::Permanent),
+            ("params_too_large", 413, Status::Permanent),
+            ("reason_required", 400, Status::Permanent),
+            ("recipe_unavailable", 409, Status::Precondition),
+            ("recipe_timeout_too_long", 409, Status::Precondition),
+            ("busy", 409, Status::RetryClean),
+            ("cooldown", 429, Status::RetryLater),
+            ("rate_capped", 429, Status::RetryLater),
+        ] {
+            assert_eq!(daemon(code, http).status(), want, "{code}");
+        }
+    }
+
+    #[test]
+    fn only_a_404_with_no_error_document_is_a_missing_route() {
+        assert!(daemon("http_404", 404).is_missing_route());
+        assert!(!daemon("no_such_job", 404).is_missing_route());
+        assert!(!daemon("unknown_host", 404).is_missing_route());
+        assert!(!daemon("http_502", 502).is_missing_route());
+        assert!(!Error::Unreachable("x".into()).is_missing_route());
+    }
+
+    #[test]
+    fn what_the_daemon_wrote_is_made_safe_before_it_is_shown() {
+        let refusal = Error::Daemon {
+            http: 400,
+            reply: ErrorReply {
+                code: "bad\u{1b}[2J".into(),
+                error: "gone\u{1b}[1Aand\u{202e}back\nnext".into(),
+                until: None,
+            },
+        };
+        assert_eq!(refusal.to_string(), "gone?[1Aand?back?next (bad?[2J)");
+        let nonsense = Error::Protocol("EOF: <html>\u{7}\r\n".into());
+        assert_eq!(
+            nonsense.to_string(),
+            "unexpected reply from daemon: EOF: <html>???"
+        );
+        // Plain text is left as it was.
+        let plain = daemon("busy", 409);
+        assert_eq!(plain.to_string(), " (busy)");
     }
 
     #[test]
