@@ -142,3 +142,45 @@ plan's backlog, not here.
   moment to ask what else differs.
 - Fix belongs in: the agent's own practice, and the `project-plan` skill's
   verification step (a test of "nothing leaks" must plant the leak).
+
+## 2026-12-14T18:39-08:00 — A check that tests can fail was read before its log
+
+- Chapter: M4a.
+- What happened: the script that ran fifteen temporary code changes printed
+  only the names of the failing tests. For two changes the only names were
+  executor tests with no path to the changed code, and for four more only a
+  unit test, because `cargo test` stops at the first failing binary and the
+  HTTP-level tests never ran. Both were nearly recorded as coverage.
+- Cost: one more run of six changes, and about ten minutes measuring the
+  unrelated failures (which turned out to be a real finding, backlog B18).
+- Would have prevented it: running such a script with `--no-fail-fast`, and
+  having it print each failing assertion beside the test's name.
+- Fix belongs in: the agent's own practice; the M3 entry about temporary
+  changes that prove nothing is the same lesson from the other side.
+
+## 2026-12-14T18:43-08:00 — The split into M4a and M4b was decided before the session
+
+- Chapter: M4a.
+- What happened: the orchestrating session chose the plan's safe split
+  before launching the implementer and wrote the divided criteria and
+  rollout tests into the brief. The implementing session opened the
+  notebook before its first edit this time and wrote each entry when the
+  thing happened.
+- Cost: none; this records that both changes worked. The daemon half alone
+  came to about 3,000 changed lines.
+- Would have prevented it: not applicable.
+- Fix belongs in: nowhere.
+
+## 2026-12-14T18:58-08:00 — A review decision met a fact the decider did not have
+
+- Chapter: M4a.
+- What happened: the decision on one finding said to refuse any recipe
+  failure that carries `addresses`. The runner built in M2 uses that field
+  to name the parameter that did not fit. The implementing session kept
+  parameter names on a refusal, wrote down why, and flagged it, instead of
+  either following the wording or asking and waiting.
+- Cost: none yet; a recheck that disagrees would cost one more round.
+- Would have prevented it: the implementer's first report listing, for
+  each wire field, who already writes it and what they put there.
+- Fix belongs in: the `orchestrate-milestones` skill's report format (name
+  the existing writers of any field a milestone starts to check).

@@ -652,6 +652,7 @@ impl Runner {
                 result,
                 failure: f.as_ref().map(view),
                 project: Some(project.to_string()),
+                run: None,
             },
             install,
             journaled: true,
@@ -684,6 +685,7 @@ impl Runner {
                         result: "outcome_unknown".to_string(),
                         failure: None,
                         project: body.project.clone(),
+                        run: None,
                     };
                     match self.client.finish(&unknown) {
                         Ok(()) => Sent::Delivered,
@@ -773,6 +775,7 @@ impl Runner {
                 result: result.to_string(),
                 failure: f.as_ref().map(view),
                 project: Some(project.to_string()),
+                run: None,
             },
             install,
             journaled: false,

@@ -154,7 +154,6 @@ impl From<&Event> for LedgerEntry {
 }
 
 /// The name for a job's `kind`, one of the three `JobKind::name` returns.
-/// The recipe names are placeholders until M4 settles them.
 fn job_kind(
     kind: &str,
     trust: &'static str,
@@ -173,11 +172,20 @@ fn job_kind(
 }
 
 impl From<&JobEvent> for LedgerEntry {
-    /// `host` carries the project name. Only ids, kinds, times, the stated
-    /// reason and the refusal category are copied; nothing that could hold
-    /// a credential reaches the ledger. A job's approval, decline, timeout
-    /// and kill have `job_` kinds of their own, so the ledger never mixes
-    /// them up with an SSH window's.
+    /// `host` carries the project name, or for a recipe job the recipe's
+    /// name (the daemon's configuration never gives one name to both). Only
+    /// ids, kinds, times, the stated reason and the refusal category are
+    /// copied; nothing that could hold a credential reaches the ledger: no
+    /// manifest, no recipe parameter, no result field. A job's approval,
+    /// decline, timeout and kill have `job_` kinds of their own, so the
+    /// ledger never mixes them up with an SSH window's.
+    ///
+    /// A recipe job's lines are `recipe_requested`, `recipe_started`,
+    /// `recipe_waiting`, `recipe_ran` and `recipe_failed`. Its approval,
+    /// refusal, decline, timeout and unknown outcome share `job_approved`,
+    /// `plan_refused`, `job_declined`, `job_timed_out` and
+    /// `outcome_unknown` with the other job kinds; the id joins them to the
+    /// `recipe_requested` line.
     fn from(e: &JobEvent) -> Self {
         let (kind, project, at, id) = match e {
             JobEvent::Requested {
@@ -226,9 +234,7 @@ impl From<&JobEvent> for LedgerEntry {
             JobEvent::Trusted { id, project, at } => ("trusted", project, at, id),
             JobEvent::Applied { id, project, at } => ("applied", project, at, id),
             JobEvent::ApplyFailed { id, project, at } => ("apply_failed", project, at, id),
-            // recipes: M4 wires this
             JobEvent::Ran { id, project, at } => ("recipe_ran", project, at, id),
-            // recipes: M4 wires this
             JobEvent::RecipeFailed { id, project, at } => ("recipe_failed", project, at, id),
             JobEvent::OutcomeUnknown { id, project, at } => ("outcome_unknown", project, at, id),
             JobEvent::Declined { id, project, at } => ("job_declined", project, at, id),

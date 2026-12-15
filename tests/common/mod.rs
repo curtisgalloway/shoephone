@@ -181,9 +181,22 @@ pub async fn start_everything(
     projects: &[(&str, &str)],
     runners: &[(&str, &PrivateKey)],
 ) -> (Client, Arc<Daemon>) {
+    start_config(test_config(dir, ca_key, notify, projects, runners)).await
+}
+
+/// The configuration [`start_everything`] starts a daemon with. A test that
+/// needs more (recipes, a policy) changes the result and calls
+/// [`start_config`].
+pub fn test_config(
+    dir: &Path,
+    ca_key: &Path,
+    notify: Option<NotifyConfig>,
+    projects: &[(&str, &str)],
+    runners: &[(&str, &PrivateKey)],
+) -> Config {
     let mut principals = BTreeMap::new();
     principals.insert("web01".to_owned(), "agent-admin:web01".to_owned());
-    let config = Config {
+    Config {
         listen: "127.0.0.1:0".into(),
         state_dir: dir.to_path_buf(),
         ca_key: ca_key.to_path_buf(),
@@ -219,7 +232,12 @@ pub async fn start_everything(
             })
             .collect(),
         attest: Default::default(),
-    };
+        recipes: Default::default(),
+    }
+}
+
+/// Start a daemon with exactly `config`, on a port of its own.
+pub async fn start_config(config: Config) -> (Client, Arc<Daemon>) {
     let daemon = Arc::new(Daemon::new(config).unwrap());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

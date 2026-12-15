@@ -82,6 +82,36 @@ const withChallenge = async (job, bytes) => {
   return job;
 };
 (async () => {
+  // A job of a kind this page does not know (a recipe, until the page
+  // learns it) is never shown as an apply and cannot be approved here.
+  assert.equal(jobLabels('trust').band, 'TRUST NEW CODE');
+  assert.equal(jobLabels('apply').band, 'APPLY');
+  for (const kind of ['recipe', 'future', undefined, '']) assert.equal(jobLabels(kind), null, String(kind));
+  assert.ok(!/apply/i.test(UNKNOWN_KIND));
+  const at = id => document.getElementById(id);
+  const recipeJob = {id: 3, kind: 'recipe', project: 'dns-record-delete', nonce: 'n', reason: 'r', match_code: 'M', expires: 0,
+    scope: {kind: 'recipe', recipe: 'dns-record-delete', definition: 'd'.repeat(64), args: 'a'.repeat(64), tree: null, runner_nonce: 'e'.repeat(64)},
+    display: {recipe: {description: 'x', args: [], secrets: []}}};
+  showJob(recipeJob);
+  assert.equal(at('jobband').textContent, 'UNKNOWN REQUEST');
+  assert.equal(at('jobband').className, 'band unknown');
+  assert.equal(at('jobheading').textContent, 'A request of kind recipe');
+  assert.equal(at('jobapprove').textContent, 'Cannot approve here');
+  for (const id of ['jobband', 'jobheading', 'jobapprove']) assert.ok(!/apply/i.test(at(id).textContent), id);
+  // Once the hold is over, decline works and approve stays off.
+  releasedGen = renderGen; releaseJobButtons();
+  assert.equal(at('jobdecline').disabled, false);
+  assert.equal(at('jobapprove').disabled, true);
+  await refused({...recipeJob, challenge: 'AAAA'}, 'a recipe job');
+  // A known kind is as it was.
+  showJob({id: 4, kind: 'apply', project: 'p', nonce: 'n', reason: 'r', match_code: 'M', expires: 0, scope: {kind: 'apply', project: 'p'}, display: {}});
+  assert.equal(at('jobband').textContent, 'APPLY');
+  assert.equal(at('jobheading').textContent, 'Apply to p');
+  assert.equal(at('jobapprove').textContent, 'Apply');
+  releasedGen = renderGen; releaseJobButtons();
+  assert.equal(at('jobapprove').disabled, false);
+  showJob(null);
+
   let applyIndex = 0;
   for (const v of V.vectors) {
     if (v.kind === 'recipe') continue; // recipes: M4 wires this
