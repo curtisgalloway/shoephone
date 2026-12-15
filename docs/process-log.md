@@ -284,3 +284,94 @@ plan's backlog, not here.
 - Fix belongs in: the agent's own practice; the review's correctness arm
   caught it, as it should.
 
+## 2026-12-14T20:06-08:00 — A notebook timestamp was guessed
+
+- Chapter: M5.
+- What happened: two notebook entries were stamped a few minutes ahead of
+  the clock, because the time was estimated from the previous entry
+  instead of read. The next reading of the clock showed it; a correction
+  entry was appended.
+- Cost: one correction entry.
+- Would have prevented it: reading the clock in the same command that
+  appends the entry.
+- Fix belongs in: the `lab-notebook` skill could give the append as one
+  command that takes the timestamp from `date`.
+
+## 2026-12-14T20:21-08:00 — An edit script stopped halfway, twice
+
+- Chapter: M5.
+- What happened: source edits were made with small scripts that assert each
+  replaced text occurs once. Twice a later assertion failed after an
+  earlier file in the same script had been written, so the script had to
+  be split and its second half run again.
+- Cost: about three minutes and one confusing compile.
+- Would have prevented it: checking every assertion of a script before
+  writing any file, or one file per script.
+- Fix belongs in: the agent's own practice.
+
+## 2026-12-14T20:21-08:00 — New tests that all passed the first time
+
+- Chapter: M5.
+- What happened: ten end-to-end refusal tests passed on their first run,
+  and every refusal reports the same category, so nothing showed that each
+  test was refusing for the reason in its name. Removing each check in turn
+  settled it, found two missing tests, and showed one test passing for a
+  neighboring reason.
+- Cost: about ten minutes of machine time, run beside the writing.
+- Would have prevented it: not applicable; this is the practice working.
+  It was cheap because the script from the earlier milestones' entries
+  prints each failing test's name.
+- Fix belongs in: nowhere.
+
+## 2026-12-14T20:21-08:00 — Two sessions edit the same long table rows
+
+- Chapter: M5.
+- What happened: `AGENTS.md` keeps each decision as one very long table
+  row, and the M6 session edits the "Recipe jobs" row in parallel. To keep
+  the merge possible this session added a new row that says it supersedes
+  one sentence of that row, which leaves the file saying two things until
+  someone folds them.
+- Cost: a wart in `AGENTS.md` for the orchestrating session to tidy.
+- Would have prevented it: a brief that names which session owns which row
+  when two run in parallel, or decisions kept as short sections instead of
+  one-line table cells.
+- Fix belongs in: the `orchestrate-milestones` skill (parallel briefs
+  should assign shared files by section), and the project's `AGENTS.md`
+  layout.
+
+## 2026-12-14T20:45-08:00 — A limitation written where reviewers read, not where the claim was made
+
+- Chapter: M5.
+- What happened: the implementing session recorded what the runner's check
+  does not prove in the evidence file, the plan's backlog and the notebook,
+  and left the unqualified claim standing in the code's module comment,
+  `AGENTS.md` and `RUNNER.md`. The security review rated the gap between
+  the two high.
+- Cost: one high finding and three documents to correct after review.
+- Would have prevented it: on recording a limitation, search the tree for
+  the sentence it limits and qualify each place before the review.
+- Fix belongs in: the `project-plan` skill's close-out step (when a
+  limitation is added, grep for the claim it contradicts).
+
+## 2026-12-14T20:45-08:00 — A test hook that stated the result instead of moving the clock
+
+- Chapter: M5.
+- What happened: the first hook for "the wall clock went backwards" set a
+  flag after the real clock had been read, so the code that reads the
+  clock was not under test. Removing that code's handling failed nothing.
+  The temporary change found it within minutes.
+- Cost: one rewrite of the hook and one more round of temporary changes.
+- Would have prevented it: an injected clock replaces what the clock
+  returns, never what the caller concludes from it.
+- Fix belongs in: the agent's own practice.
+
+## 2026-12-14T20:45-08:00 — A banned word in a commit subject, caught before the commit
+
+- Chapter: M5.
+- What happened: the first draft of a commit subject used a word the
+  user's instructions rule out. It was caught on re-reading the message
+  file, before `git commit`.
+- Cost: none.
+- Would have prevented it: the grep for those words, already run over the
+  diff, run over the message file too.
+- Fix belongs in: the agent's own practice.

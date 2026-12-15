@@ -97,6 +97,8 @@ impl Fx {
             terraform_timeout_minutes: 1,
             projects,
             recipes: BTreeMap::new(),
+            approval: None,
+            approvers: BTreeMap::new(),
         };
         exec::test_hooks_run_without_sandbox();
         Fx {

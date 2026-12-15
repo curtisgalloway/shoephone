@@ -136,6 +136,14 @@ impl ProjectPaths {
         self.dir.join("journal.json")
     }
 
+    /// A recipe's record of the runner nonce it last submitted (see
+    /// [`crate::runner::journal::NonceRecord`]). Beside the journal and not
+    /// in it, so the journal stays a file a runner from before this record
+    /// reads.
+    pub fn nonce_json(&self) -> PathBuf {
+        self.dir.join("nonce.json")
+    }
+
     /// Root's copies of saved plans, one per job.
     pub fn plans_dir(&self) -> PathBuf {
         self.dir.join("plans")

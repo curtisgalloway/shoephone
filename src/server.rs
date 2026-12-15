@@ -107,6 +107,12 @@ struct Inner {
     /// The trust scope of each claimed trust job, so `finish` can record
     /// what was trusted. Dropped when the job finishes.
     claimed: HashMap<u64, TrustScope>,
+    /// The approver's assertion for each approved recipe job, by job id,
+    /// with the job's nonce, for the runner to check for itself. Set only
+    /// by a verified ceremony, handed out once with the claim, and dropped
+    /// when the job is no longer approved. In memory only, like jobs; never
+    /// ledgered or pushed. It is not secret.
+    approvals: HashMap<u64, ApprovalWire>,
     /// What each project currently trusts; mirrors `trusted.json`.
     trusted: BTreeMap<String, TrustRecord>,
     /// Checks the runners' signatures and remembers their nonces.
@@ -149,6 +155,7 @@ impl Inner {
             displays: HashMap::new(),
             summaries: HashMap::new(),
             claimed: HashMap::new(),
+            approvals: HashMap::new(),
             trusted: BTreeMap::new(),
             verifier: Verifier::new(BTreeMap::new()),
             job_meta: HashMap::new(),
@@ -427,6 +434,7 @@ impl Daemon {
                 displays: HashMap::new(),
                 summaries: HashMap::new(),
                 claimed: HashMap::new(),
+                approvals: HashMap::new(),
                 trusted,
                 verifier,
                 job_meta: HashMap::new(),
@@ -1320,6 +1328,7 @@ fn prune_jobs(inner: &mut Inner, now: SystemTime) {
         .chain(inner.summaries.keys())
         .chain(inner.runs.keys())
         .chain(inner.claimed.keys())
+        .chain(inner.approvals.keys())
         .copied()
         .collect();
     for id in ids {
@@ -1340,6 +1349,12 @@ fn prune_jobs(inner: &mut Inner, now: SystemTime) {
         }
         if !claimed {
             inner.claimed.remove(&id);
+        }
+        if !matches!(
+            inner.jobs.job(now, id).map(|j| &j.state),
+            Some(JobState::Approved { .. })
+        ) {
+            inner.approvals.remove(&id);
         }
         if over {
             inner.job_meta.remove(&id);
@@ -1659,6 +1674,39 @@ async fn job(State(d): App, Path(id): Path<u64>) -> Reply<JobStatus> {
         .ok_or_else(|| Fail::new(StatusCode::NOT_FOUND, "no_such_job", "no job with that id"))
 }
 
+/// A recipe's runner verifies the approval itself and checks ES256
+/// signatures only, so a device with any other kind of key can never be
+/// listed there. Its approval of a recipe is refused here, before the job
+/// becomes approved, so the person is told on the page and the request
+/// keeps waiting for a device that can approve it, where it would
+/// otherwise be approved here and then always refused by the runner. A
+/// trust or an apply, like an SSH window or an attest statement, is not
+/// checked by a runner and may be approved by any enrolled device.
+fn recipe_needs_es256(scope: &JobScope, has_es256_key: bool) -> Result<(), Fail> {
+    if matches!(scope, JobScope::Recipe(_)) && !has_es256_key {
+        return Err(Fail::new(
+            StatusCode::FORBIDDEN,
+            "device_cannot_approve_recipes",
+            "this device's key is not ES256, the only kind a recipe's runner checks; \
+             approve this request with another enrolled device",
+        ));
+    }
+    Ok(())
+}
+
+/// The approver's assertion in the form a recipe's runner takes it: the
+/// bytes the device sent, re-encoded, beside the job's nonce.
+fn approval_wire(nonce: &str, credential: &PublicKeyCredential) -> ApprovalWire {
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    ApprovalWire {
+        nonce: nonce.to_owned(),
+        credential_id: b64(credential.raw_id.as_ref()),
+        authenticator_data: b64(credential.response.authenticator_data.as_ref()),
+        client_data_json: b64(credential.response.client_data_json.as_ref()),
+        signature: b64(credential.response.signature.as_ref()),
+    }
+}
+
 /// One enrolled device's public credential, for `status`. Only EC P-256
 /// keys (ES256) are listed: that is what the app and hardware keys use, and
 /// what a service verifying attestations expects.
@@ -1936,6 +1984,7 @@ async fn approve_finish(
                 )
             })?;
         let device_name = device.name.clone();
+        let has_es256_key = device.es256_key().is_some();
         if device.key.update_credential(&result) == Some(true) {
             d.store
                 .save_devices(&inner.devices)
@@ -1961,6 +2010,7 @@ async fn approve_finish(
                 // runner endpoints do, so an `untrust` since the last look
                 // counts.
                 refresh_trusted(&d, inner)?;
+                recipe_needs_es256(&scope, has_es256_key)?;
                 inner.jobs.approve(
                     now,
                     inner.grants.gate_mut(),
@@ -1969,6 +2019,16 @@ async fn approve_finish(
                     &ceremony.nonce,
                     &scope,
                 )?;
+                // A recipe's runner checks the approval itself, so the
+                // assertion is kept exactly as the device sent it, with the
+                // nonce that ends the signed bytes. A trust or an apply
+                // keeps nothing.
+                if matches!(scope, JobScope::Recipe(_)) {
+                    inner.approvals.insert(
+                        ceremony.id,
+                        approval_wire(&ceremony.nonce, &body.credential),
+                    );
+                }
                 Ok(Json(serde_json::json!({
                     "approved": ceremony.id,
                     "device": device_name,
@@ -3259,7 +3319,7 @@ async fn runner_refuse(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<
     })
 }
 
-async fn runner_claim(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<JobScopeWire> {
+async fn runner_claim(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<ClaimReply> {
     let runner = authenticate(
         &d,
         &headers,
@@ -3276,8 +3336,13 @@ async fn runner_claim(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<J
         if let JobScope::Trust(t) = &scope {
             inner.claimed.insert(req.id, t.clone());
         }
+        // Handed out once, with the one claim; only a recipe job has one.
+        let approval = inner.approvals.remove(&req.id);
         prune_jobs(inner, now);
-        Ok(Json(scope_to_wire(&scope)))
+        Ok(Json(ClaimReply {
+            scope: scope_to_wire(&scope),
+            approval,
+        }))
     })
 }
 
@@ -4194,6 +4259,121 @@ mod tests {
         assert!(text.starts_with("{\"kind\":\"recipe\","), "{text}");
         let back: JobScopeWire = serde_json::from_str(&text).unwrap();
         assert_eq!(scope_from_wire(back).unwrap(), scope);
+    }
+
+    #[test]
+    fn only_a_recipe_needs_a_device_with_an_es256_key() {
+        let recipe = JobScope::Recipe(RecipeScope {
+            recipe: "dns-record-delete".into(),
+            definition: "d".repeat(64),
+            args: "a".repeat(64),
+            tree: None,
+            runner_nonce: "e".repeat(64),
+        });
+        let trust = JobScope::Trust(TrustScope {
+            project: "net".into(),
+            baseline: None,
+            candidate: "c".repeat(64),
+            diff: "d".repeat(64),
+            schema: "5".repeat(64),
+            policy_version: 1,
+            files_changed: 1,
+            lines_added: 1,
+            lines_removed: 0,
+            schema_changed: false,
+        });
+        assert!(recipe_needs_es256(&recipe, true).is_ok());
+        let refused = recipe_needs_es256(&recipe, false).unwrap_err();
+        assert_eq!(refused.0, StatusCode::FORBIDDEN);
+        assert_eq!(refused.1.code, "device_cannot_approve_recipes");
+        assert!(refused.1.error.contains("another enrolled device"));
+        // Any enrolled device may still approve a trust.
+        assert!(recipe_needs_es256(&trust, true).is_ok());
+        assert!(recipe_needs_es256(&trust, false).is_ok());
+    }
+
+    #[test]
+    fn an_approval_is_dropped_once_its_job_is_no_longer_approved() {
+        // An approval kept for a job the state machine no longer knows (it
+        // lapsed, or was pruned) goes at the next housekeeping pass.
+        let mut inner = inner_with(test_grants());
+        inner.approvals.insert(
+            7,
+            ApprovalWire {
+                nonce: "0".repeat(64),
+                credential_id: "aWQ".into(),
+                authenticator_data: "YXV0aA".into(),
+                client_data_json: "e30".into(),
+                signature: "c2ln".into(),
+            },
+        );
+        prune_jobs(&mut inner, SystemTime::now());
+        assert!(inner.approvals.is_empty());
+    }
+
+    #[test]
+    fn a_claims_answer_is_the_scope_and_gains_only_an_approval() {
+        let recipe = scope_to_wire(&JobScope::Recipe(RecipeScope {
+            recipe: "dns-record-delete".into(),
+            definition: "d".repeat(64),
+            args: "a".repeat(64),
+            tree: None,
+            runner_nonce: "e".repeat(64),
+        }));
+        let trust = JobScopeWire::Trust(TrustScopeWire {
+            project: "net".into(),
+            baseline: None,
+            candidate: "c".repeat(64),
+            diff: "d".repeat(64),
+            schema: "5".repeat(64),
+            policy_version: 1,
+            files_changed: 1,
+            lines_added: 1,
+            lines_removed: 0,
+            schema_changed: false,
+        });
+        // With no approval the answer is, byte for byte, the scope alone:
+        // what a trust's and an apply's claim has always been.
+        for scope in [&trust, &recipe] {
+            let reply = ClaimReply {
+                scope: scope.clone(),
+                approval: None,
+            };
+            assert_eq!(
+                serde_json::to_string(&reply).unwrap(),
+                serde_json::to_string(scope).unwrap()
+            );
+        }
+        // With one, the scope's members are where they were and one member
+        // is added. A runner from before it reads the answer as a scope
+        // (rollout rule 3), and this runner reads both.
+        let approval = ApprovalWire {
+            nonce: "0".repeat(64),
+            credential_id: "aWQ".into(),
+            authenticator_data: "YXV0aA".into(),
+            client_data_json: "e30".into(),
+            signature: "c2ln".into(),
+        };
+        let text = serde_json::to_string(&ClaimReply {
+            scope: recipe.clone(),
+            approval: Some(approval.clone()),
+        })
+        .unwrap();
+        let scope_text = serde_json::to_string(&recipe).unwrap();
+        assert!(text.starts_with(scope_text.trim_end_matches('}')), "{text}");
+        let older: JobScopeWire = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            serde_json::to_string(&older).unwrap(),
+            scope_text,
+            "the older runner sees the scope it always saw"
+        );
+        let newer: ClaimReply = serde_json::from_str(&text).unwrap();
+        assert_eq!(newer.approval, Some(approval));
+        assert_eq!(serde_json::to_string(&newer.scope).unwrap(), scope_text);
+        // A daemon from before approvals sends the scope alone; this runner
+        // reads that as no approval.
+        let from_older: ClaimReply = serde_json::from_str(&scope_text).unwrap();
+        assert_eq!(from_older.approval, None);
     }
 
     #[test]

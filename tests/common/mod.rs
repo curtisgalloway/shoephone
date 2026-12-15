@@ -4,6 +4,8 @@
 //! crate uses a different subset, hence the `dead_code` allowance.
 #![allow(dead_code)]
 
+pub mod softkey;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

@@ -125,6 +125,8 @@ fn fixture() -> Fx {
         terraform_timeout_minutes: 60,
         projects: BTreeMap::new(),
         recipes: BTreeMap::new(),
+        approval: None,
+        approvers: BTreeMap::new(),
     };
     let project = ProjectConfig {
         path: "infra".into(),

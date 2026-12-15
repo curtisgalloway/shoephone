@@ -56,6 +56,70 @@ impl Device {
     }
 }
 
+impl Device {
+    /// The device's public credential, if it is an ES256 key (P-256), which
+    /// is what the app and hardware keys use: the credential id and the
+    /// key's X and Y coordinates. Nothing else about the device.
+    pub fn es256_key(&self) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+        use webauthn_rs::prelude::{COSEAlgorithm, COSEKeyType, Credential, ECDSACurve};
+        let cred = Credential::from(self.key.clone());
+        match (&cred.cred.type_, &cred.cred.key) {
+            (COSEAlgorithm::ES256, COSEKeyType::EC_EC2(ec))
+                if ec.curve == ECDSACurve::SECP256R1 =>
+            {
+                Some((
+                    cred.cred_id.as_ref().to_vec(),
+                    ec.x.as_ref().to_vec(),
+                    ec.y.as_ref().to_vec(),
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The enrolled devices' public keys as `[approvers.<handle>]` tables, the
+/// form a runner's configuration takes, for `shoephoned devices
+/// --export-keys`. Each table holds the credential id and the public key
+/// and nothing else: no name, no push token, no counter. Also returns the
+/// handles of the devices left out because their key is not ES256.
+///
+/// A table is named by the device's handle, which `shoephoned devices`
+/// lists beside its name. Two devices whose handles collide get `-2`, `-3`
+/// and so on appended, so the text always parses.
+pub fn export_approver_keys(devices: &[Device]) -> (String, Vec<String>) {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let mut out = String::new();
+    let mut skipped = Vec::new();
+    let mut seen: std::collections::BTreeMap<String, u32> = Default::default();
+    for device in devices {
+        let handle = device.handle();
+        let key = device.es256_key().and_then(|(id, x, y)| {
+            crate::runner::approval::public_key_text(&x, &y).map(|text| (id, text))
+        });
+        let Some((id, public_key)) = key else {
+            skipped.push(handle);
+            continue;
+        };
+        let count = seen.entry(handle.clone()).or_insert(0);
+        *count += 1;
+        let table = if *count == 1 {
+            handle
+        } else {
+            format!("{handle}-{count}")
+        };
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "[approvers.{table}]\ncredential_id = \"{}\"\npublic_key = \"{public_key}\"\n",
+            b64.encode(id)
+        ));
+    }
+    (out, skipped)
+}
+
 /// A one-time enrollment code minted at the console by `shoephoned enroll`.
 /// Only the SHA-256 of the code is stored, so reading the file does not
 /// reveal it. It expires and is deleted on first use or after a few wrong

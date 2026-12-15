@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::runner::approval::Approvers;
 use crate::runner::recipe::Recipe;
 
 fn default_log_days() -> u32 {
@@ -23,6 +24,10 @@ fn default_schema_file() -> String {
 
 fn default_recipe_timeout_minutes() -> u32 {
     10
+}
+
+fn default_approval_max_age_minutes() -> u32 {
+    15
 }
 
 /// Where a value comes from: written in the config, or resolved at run time
@@ -122,6 +127,46 @@ pub struct RecipeConfig {
     pub source: Option<RecipeSourceConfig>,
 }
 
+/// The `[approval]` table: what an approver's signature must say besides
+/// the scope. Both values are the daemon's own (`rp_id` and `rp_origin` in
+/// its configuration), copied here by the operator; the runner never asks
+/// the daemon for them.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalConfig {
+    /// The WebAuthn relying-party id the devices are enrolled for.
+    pub rp_id: String,
+    /// The origins an approval may be made at, each exactly as the
+    /// approver's browser or app reports it: a scheme and a host, no
+    /// trailing slash.
+    pub origins: Vec<String>,
+    /// Accept a credential whose backup flags say it may be synced between
+    /// devices. Off by default, as it is in the daemon.
+    #[serde(default)]
+    pub allow_synced_credentials: bool,
+    /// How long after the runner submitted a scope an approval of it is
+    /// still acted on. The runner measures this itself, from the submit to
+    /// the claim's answer, on its own monotonic clock and its wall clock,
+    /// either one refusing; a wall clock that reads earlier than it did at
+    /// the submit refuses too. It does not depend on the daemon's timeouts.
+    /// Default 15; 0 is refused.
+    #[serde(default = "default_approval_max_age_minutes")]
+    pub max_age_minutes: u32,
+}
+
+/// One `[approvers.<handle>]` table: a device whose approval of a recipe
+/// this runner accepts. `shoephoned devices --export-keys` prints these.
+/// Neither value is secret.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApproverConfig {
+    /// The WebAuthn credential id, URL-safe base64 without padding.
+    pub credential_id: String,
+    /// The device's ES256 public key: the uncompressed P-256 point,
+    /// URL-safe base64 without padding.
+    pub public_key: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunnerConfig {
@@ -154,6 +199,14 @@ pub struct RunnerConfig {
     /// behaves as it did before recipes existed.
     #[serde(default)]
     pub recipes: BTreeMap<String, RecipeConfig>,
+    /// What an approval of a recipe must say. Needed once any approver is
+    /// listed.
+    #[serde(default)]
+    pub approval: Option<ApprovalConfig>,
+    /// The devices whose approval of a recipe this runner accepts. With
+    /// none, every recipe is refused; a trust or an apply needs none.
+    #[serde(default)]
+    pub approvers: BTreeMap<String, ApproverConfig>,
 }
 
 /// True for `^[A-Za-z0-9._-]{1,64}$`.
@@ -274,6 +327,14 @@ impl RunnerConfig {
                 ));
             }
         }
+        for handle in self.approvers.keys() {
+            if !valid_project_name(handle) {
+                return Err(format!(
+                    "approver name {handle:?} must match ^[A-Za-z0-9._-]{{1,64}}$"
+                ));
+            }
+        }
+        Approvers::from_config(self.approval.as_ref(), &self.approvers)?;
         Ok(())
     }
 }
@@ -446,6 +507,115 @@ record_id = { pattern = "^[0-9a-f]{8}$" }
             "user = \"recipe-dns\"\nshell = true",
         );
         assert!(parse(&bad).unwrap_err().contains("shell"));
+    }
+
+    /// A public key for the examples here: the P-256 base point, whose
+    /// private key is 1. A well-known constant, on the curve, nobody's key.
+    const EXAMPLE_KEY: &str =
+        "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU";
+
+    /// The two tables M5 adds.
+    fn with_approver() -> String {
+        format!(
+            "{EXAMPLE}\n[approval]\nrp_id = \"approve.example.internal\"\n\
+             origins = [\"https://approve.example.internal\"]\n\n\
+             [approvers.1a2b3c4d]\ncredential_id = \"AQIDBAUGBwg\"\n\
+             public_key = \"{EXAMPLE_KEY}\"\n"
+        )
+    }
+
+    #[test]
+    fn config_without_approvers_loads_as_before() {
+        let cfg = parse(EXAMPLE).unwrap();
+        assert!(cfg.approval.is_none());
+        assert!(cfg.approvers.is_empty());
+        // Recipes with no approver still load: the runner starts, serves
+        // Terraform, and refuses every recipe.
+        let cfg = parse(&with_recipe()).unwrap();
+        assert_eq!(cfg.recipes.len(), 1);
+        assert!(cfg.approvers.is_empty());
+    }
+
+    #[test]
+    fn config_parses_the_approval_and_approver_tables() {
+        let cfg = parse(&with_approver()).unwrap();
+        let approval = cfg.approval.unwrap();
+        assert_eq!(approval.rp_id, "approve.example.internal");
+        assert_eq!(approval.origins, ["https://approve.example.internal"]);
+        assert!(!approval.allow_synced_credentials);
+        assert_eq!(approval.max_age_minutes, 15, "the default");
+        let longer = with_approver().replace("[approval]", "[approval]\nmax_age_minutes = 30");
+        assert_eq!(
+            parse(&longer).unwrap().approval.unwrap().max_age_minutes,
+            30
+        );
+        assert_eq!(cfg.approvers["1a2b3c4d"].credential_id, "AQIDBAUGBwg");
+    }
+
+    #[test]
+    fn config_refuses_each_bad_approval_or_approver_at_load() {
+        let good = with_approver();
+        parse(&good).unwrap();
+        for (what, bad) in [
+            (
+                "approvers with no [approval]",
+                good.replace("[approval]", "[approvers.other]")
+                    .replace("rp_id = \"approve.example.internal\"\n", "")
+                    .replace(
+                        "origins = [\"https://approve.example.internal\"]",
+                        "credential_id = \"AQID\"\npublic_key = \"x\"",
+                    ),
+            ),
+            (
+                "no age limit",
+                good.replace("[approval]", "[approval]\nmax_age_minutes = 0"),
+            ),
+            (
+                "an empty rp_id",
+                good.replace("rp_id = \"approve.example.internal\"", "rp_id = \"\""),
+            ),
+            (
+                "no origin",
+                good.replace("[\"https://approve.example.internal\"]", "[]"),
+            ),
+            (
+                "an origin with a trailing slash",
+                good.replace("internal\"]", "internal/\"]"),
+            ),
+            (
+                "an unknown member of [approval]",
+                good.replace(
+                    "[approvers.1a2b3c4d]",
+                    "verify = false\n[approvers.1a2b3c4d]",
+                ),
+            ),
+            (
+                "an unknown member of an approver",
+                format!("{good}name = \"phone\"\n"),
+            ),
+            (
+                "a public key of the wrong length",
+                good.replace(EXAMPLE_KEY, &EXAMPLE_KEY[..86]),
+            ),
+            (
+                "a public key that is not an uncompressed point",
+                good.replace("public_key = \"B", "public_key = \"A"),
+            ),
+            (
+                "a public key with one character mistyped, so off the curve",
+                good.replace("BGsX0f", "BGsX0g"),
+            ),
+            (
+                "a credential id that is not base64url",
+                good.replace("AQIDBAUGBwg", "AQID+AUG/wg="),
+            ),
+            (
+                "a table name that is not a plain name",
+                good.replace("[approvers.1a2b3c4d]", "[approvers.\"a b\"]"),
+            ),
+        ] {
+            assert!(parse(&bad).is_err(), "accepted {what}");
+        }
     }
 
     #[test]

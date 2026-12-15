@@ -109,3 +109,66 @@ fn check_config_reports_recipe_errors_without_starting() {
     let out = runner(&["--config", missing.to_str().unwrap(), "check-config"]);
     assert_eq!(out.status.code(), Some(3), "{out:?}");
 }
+
+#[test]
+fn check_config_says_when_recipes_have_no_approver_and_lists_the_ones_there_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("rotate-logs");
+    std::fs::write(&program, b"#!/bin/sh\nexit 0\n").unwrap();
+    let file = dir.path().join("r.toml");
+    let path = file.to_str().unwrap();
+
+    // Recipes and no approver: a working configuration for Terraform, so
+    // the exit status is 0, and stderr says what will happen to a recipe.
+    std::fs::write(&file, with_recipe(&program)).unwrap();
+    let out = runner(&["--config", path, "--json", "check-config"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        err.lines()
+            .filter(|l| l.starts_with("shoephone-runner: WARNING: "))
+            .count(),
+        3,
+        "{err}"
+    );
+    assert!(
+        err.contains("no [approvers]") && err.contains("EVERY RECIPE REQUEST WILL BE REFUSED"),
+        "{err}"
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["approvers"], serde_json::json!([]));
+    assert_eq!(v["warnings"], serde_json::json!(["no_approver_keys"]));
+
+    // With a device listed there is nothing to say. The key is nobody's:
+    // the P-256 base point, a well-known constant.
+    let approver = "\n[approval]\nrp_id = \"approve.example.internal\"\n\
+         origins = [\"https://approve.example.internal\"]\n\n\
+         [approvers.1a2b3c4d]\ncredential_id = \"AQIDBAUGBwg\"\n\
+         public_key = \"BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU\"\n"
+        .to_string();
+    std::fs::write(&file, with_recipe(&program) + &approver).unwrap();
+    let out = runner(&["--config", path, "--json", "check-config"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["approvers"], serde_json::json!(["1a2b3c4d"]));
+    assert_eq!(v["warnings"], serde_json::json!([]));
+
+    // A mistyped key is not a point on the curve, and stops the config
+    // from loading at all.
+    std::fs::write(
+        &file,
+        with_recipe(&program) + &approver.replace("BGsX0f", "BGsX0g"),
+    )
+    .unwrap();
+    let out = runner(&["--config", path, "check-config"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("approver 1a2b3c4d"));
+
+    // No recipes and no approvers: nothing is said (the first test above
+    // checks stdout; this checks stderr stays empty).
+    std::fs::write(&file, EXAMPLE).unwrap();
+    let out = runner(&["--config", path, "check-config"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+}

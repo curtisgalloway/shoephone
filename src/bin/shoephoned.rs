@@ -10,7 +10,11 @@
 //!   public line for every host's `TrustedUserCAKeys`.
 //! - `enroll --name <device>`: mint a one-time code for the approve page's
 //!   enrollment form. Human-only: it runs at this host's console.
-//! - `devices`: list the enrolled approvers.
+//! - `devices`: list the enrolled approvers. With `--export-keys`, print
+//!   their public keys instead, as the `[approvers.<handle>]` tables a
+//!   runner's configuration takes: credential ids and public keys, and
+//!   nothing else. Console-only like `enroll`: it reads the root-only device
+//!   file. Nothing it prints is secret.
 //! - `forget --name <device>` or `--id <handle>`: remove one. Human-only and
 //!   console-only for the same reason as `enroll`, and it refuses to run
 //!   while the daemon holds the device list in memory. Names are not
@@ -69,7 +73,7 @@ const DEFAULT_CONFIG: &str = "/etc/shoephone/shoephoned.toml";
 
 fn usage() -> Status {
     eprintln!(
-        "usage: shoephoned [--config <file>] (serve | init-ca | enroll --name <device>\n                                          | devices | forget (--name <device> | --id <handle>)\n                                          | untrust <project> [--json])\n       shoephoned --version\n\n--config defaults to /etc/shoephone/shoephoned.toml"
+        "usage: shoephoned [--config <file>] (serve | init-ca | enroll --name <device>\n                                          | devices [--export-keys] | forget (--name <device> | --id <handle>)\n                                          | untrust <project> [--json])\n       shoephoned --version\n\n--config defaults to /etc/shoephone/shoephoned.toml"
     );
     Status::Usage
 }
@@ -86,6 +90,8 @@ struct Args {
     /// The verb's positional argument (`untrust <project>`).
     arg: Option<String>,
     json: bool,
+    /// `devices --export-keys`.
+    export_keys: bool,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -109,6 +115,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
                 *slot = Some(value.clone());
             }
             "--json" => out.json = true,
+            "--export-keys" => out.export_keys = true,
             flag if flag.starts_with("--") => return Err(format!("unknown flag {flag}")),
             verb if out.verb.is_none() => out.verb = Some(verb.to_owned()),
             arg if out.verb.as_deref() == Some("untrust") && out.arg.is_none() => {
@@ -144,6 +151,9 @@ fn run(args: &[String]) -> Status {
     if parsed.json && parsed.verb.as_deref() != Some("untrust") {
         return usage();
     }
+    if parsed.export_keys && parsed.verb.as_deref() != Some("devices") {
+        return usage();
+    }
     match (parsed.verb.as_deref(), parsed.name, parsed.id) {
         (Some("untrust"), None, None) => match parsed.arg {
             Some(project) => untrust(&config, &project, parsed.json),
@@ -152,6 +162,7 @@ fn run(args: &[String]) -> Status {
         (Some("serve"), None, None) => serve(config),
         (Some("init-ca"), None, None) => init_ca(&config.ca_key),
         (Some("enroll"), Some(name), None) => enroll(&config, &name),
+        (Some("devices"), None, None) if parsed.export_keys => export_keys(&config),
         (Some("devices"), None, None) => devices(&config),
         (Some("forget"), Some(target), None) | (Some("forget"), None, Some(target)) => {
             forget(&config, &target)
@@ -245,6 +256,35 @@ fn devices(config: &Config) -> Status {
             push
         );
     }
+    Status::Ok
+}
+
+/// `devices --export-keys`: the enrolled devices' public keys on stdout, as
+/// the tables a runner's configuration takes. Stdout holds only those
+/// tables; anything said about a device goes to stderr.
+fn export_keys(config: &Config) -> Status {
+    let devices = match Store::new(&config.state_dir).load_devices() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("shoephoned: {e}");
+            return Status::Precondition;
+        }
+    };
+    if devices.is_empty() {
+        eprintln!("shoephoned: no enrolled devices; `shoephoned enroll --name <device>`");
+        return Status::Empty;
+    }
+    let (text, skipped) = store::export_approver_keys(&devices);
+    for handle in &skipped {
+        eprintln!(
+            "shoephoned: device {handle} is left out: its key is not ES256, which is the only \
+             kind a runner checks"
+        );
+    }
+    if text.is_empty() {
+        return Status::Empty;
+    }
+    print!("{text}");
     Status::Ok
 }
 
@@ -565,6 +605,15 @@ mod tests {
 
     fn argv(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn export_keys_is_a_flag_of_devices() {
+        let p = parse(&argv("--config x devices --export-keys")).unwrap();
+        assert_eq!(p.verb.as_deref(), Some("devices"));
+        assert!(p.export_keys);
+        assert!(!parse(&argv("devices")).unwrap().export_keys);
+        assert!(parse(&argv("devices --export-keys=x")).is_err());
     }
 
     #[test]

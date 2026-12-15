@@ -14,6 +14,11 @@
 //! before the command starts, `report_run` with the result and its run
 //! report. A recipe claimed and never started is reported as a failed run
 //! that ran nothing; one started and never finished as an unknown outcome.
+//!
+//! A recipe also has a [`NonceRecord`], `nonce.json` beside its journal: the
+//! runner nonce of the scope it last submitted, written before the submit
+//! and marked used before the command runs, so one approval starts one
+//! command.
 
 use std::fs::DirBuilder;
 use std::io;
@@ -241,9 +246,171 @@ impl Journal {
     }
 }
 
+/// What `nonce.json` holds: the job a recipe scope was last submitted for,
+/// the runner nonce drawn for it, and whether an approval over that nonce
+/// was already acted on.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Submitted {
+    job: String,
+    runner_nonce: String,
+    used: bool,
+}
+
+/// One recipe's `nonce.json`: the runner's own record that binds an
+/// approval to one job, once.
+///
+/// The approver signs the runner nonce with the scope. The runner records
+/// the nonce here, for the job, before it submits the scope
+/// ([`NonceRecord::submit`]); after it has verified an approval and before
+/// it starts anything it marks the nonce used ([`NonceRecord::spend`]),
+/// which succeeds only for that job, that nonce, and only the first time.
+/// So an approval is acted on for the job it was drawn for and no other,
+/// and at most once, whatever the daemon hands over and however often.
+///
+/// The file holds one job, like the recipe's journal. It is written whole
+/// and synced before either call returns. A runner from before this record
+/// never opens it.
+#[derive(Debug, Clone)]
+pub struct NonceRecord {
+    path: PathBuf,
+}
+
+impl NonceRecord {
+    pub fn new(paths: &ProjectPaths) -> NonceRecord {
+        NonceRecord {
+            path: paths.nonce_json(),
+        }
+    }
+
+    fn read(&self) -> io::Result<Option<Submitted>> {
+        let bytes = match std::fs::read(&self.path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| invalid("nonce.json is unreadable"))
+    }
+
+    fn write(&self, entry: &Submitted) -> io::Result<()> {
+        if let Some(dir) = self.path.parent() {
+            DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        }
+        let bytes = serde_json::to_vec(entry).map_err(io::Error::other)?;
+        write_atomic(&self.path, &bytes)
+    }
+
+    /// Records `runner_nonce` as the one drawn for `job`, not yet used.
+    /// Call it before the scope is submitted. Refuses a nonce the record
+    /// already holds: a nonce is drawn fresh for every scope, so the same
+    /// one twice means the random source failed.
+    pub fn submit(&self, job: u64, runner_nonce: &str) -> io::Result<()> {
+        if self
+            .read()?
+            .is_some_and(|last| last.runner_nonce == runner_nonce)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "the runner nonce was drawn before",
+            ));
+        }
+        self.write(&Submitted {
+            job: job.to_string(),
+            runner_nonce: runner_nonce.to_string(),
+            used: false,
+        })
+    }
+
+    /// Marks `runner_nonce` used for `job`. Succeeds only when the record
+    /// holds exactly this job and this nonce, unused; the mark is on disk
+    /// before this returns. Call it after the approval verified and before
+    /// anything is started. The two ways it fails are kept apart: the
+    /// record says no ([`SpendError::Refused`]), or the record could not be
+    /// read or written ([`SpendError::Io`]). Nothing may start after either.
+    pub fn spend(&self, job: u64, runner_nonce: &str) -> Result<(), SpendError> {
+        let Some(mut entry) = self.read().map_err(SpendError::Io)? else {
+            return Err(SpendError::Refused("no runner nonce is recorded"));
+        };
+        if entry.job != job.to_string() || entry.runner_nonce != runner_nonce {
+            return Err(SpendError::Refused(
+                "the recorded runner nonce is for another job",
+            ));
+        }
+        if entry.used {
+            return Err(SpendError::Refused("the runner nonce was already used"));
+        }
+        entry.used = true;
+        self.write(&entry).map_err(SpendError::Io)
+    }
+}
+
+/// Why [`NonceRecord::spend`] did not mark a nonce used.
+#[derive(Debug)]
+pub enum SpendError {
+    /// The record holds another job, another nonce, a nonce already used,
+    /// or nothing: this approval is not to be acted on.
+    Refused(&'static str),
+    /// The record could not be read or written: a fault of this runner's
+    /// own storage, not of the approval.
+    Io(io::Error),
+}
+
+impl std::fmt::Display for SpendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SpendError::Refused(why) => f.write_str(why),
+            SpendError::Io(e) => write!(f, "nonce.json: {e}"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_runner_nonce_is_spent_once_for_its_own_job_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProjectPaths::for_recipe(dir.path(), "dns-record-delete").unwrap();
+        let record = NonceRecord::new(&paths);
+        let (n1, n2) = ("1".repeat(64), "2".repeat(64));
+
+        // Nothing recorded: nothing can be spent.
+        assert!(record.spend(7, &n1).is_err());
+
+        record.submit(7, &n1).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(paths.nonce_json()).unwrap(),
+            format!(r#"{{"job":"7","runner_nonce":"{n1}","used":false}}"#)
+        );
+        // Another job, or another nonce, cannot spend it.
+        assert!(record.spend(8, &n1).is_err());
+        assert!(record.spend(7, &n2).is_err());
+        // Its own job can, once.
+        record.spend(7, &n1).unwrap();
+        assert!(record.spend(7, &n1).is_err(), "a second time is refused");
+        // The same nonce is never recorded again, used or not.
+        assert!(record.submit(9, &n1).is_err());
+
+        // The next job's nonce replaces the record, and the old one is gone.
+        record.submit(8, &n2).unwrap();
+        assert!(record.spend(7, &n1).is_err());
+        record.spend(8, &n2).unwrap();
+
+        // Each refusal above is the record saying no, not a storage fault.
+        assert!(matches!(record.spend(8, &n2), Err(SpendError::Refused(_))));
+        assert!(matches!(record.spend(7, &n1), Err(SpendError::Refused(_))));
+
+        // A record that cannot be read refuses both, never a clean start,
+        // and is told apart from the record saying no.
+        std::fs::write(paths.nonce_json(), b"{").unwrap();
+        assert!(record.submit(10, &"3".repeat(64)).is_err());
+        assert!(matches!(record.spend(8, &n2), Err(SpendError::Io(_))));
+
+        // The journal beside it is untouched by any of this.
+        assert!(!paths.journal_json().exists());
+    }
     use crate::runner::state;
 
     fn read(j: &Journal) -> state::Journal {

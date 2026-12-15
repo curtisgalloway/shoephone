@@ -51,30 +51,32 @@ use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use ssh_key::PrivateKey;
 
 use crate::api::{
-    ApplyScopeWire, CatalogBody, CountsWire, DisplayWire, FailureView, FinishBody, JobScopeWire,
-    MAX_CATALOG_RECIPES, MAX_RUN_FIELDS, MAX_RUN_VALUE_CHARS, MAX_WARNINGS, RecipeDisplay,
-    RecipeScopeWire, RefuseBody, RunView, RunnerJob, SubmitBody, TrustScopeWire, WarningView,
+    ApplyScopeWire, ApprovalWire, CatalogBody, ClaimReply, CountsWire, DisplayWire, FailureView,
+    FinishBody, JobScopeWire, MAX_CATALOG_RECIPES, MAX_RUN_FIELDS, MAX_RUN_VALUE_CHARS,
+    MAX_WARNINGS, RecipeDisplay, RecipeScopeWire, RefuseBody, RunView, RunnerJob, SubmitBody,
+    TrustScopeWire, WarningView,
 };
 use crate::client::Error;
 use crate::exit::Status;
 use crate::job::Failure;
 use crate::runner::POLICY_VERSION;
+use crate::runner::approval::{Approvers, Unverified};
 use crate::runner::client::RunnerClient;
 use crate::runner::config::{ProjectConfig, RunnerConfig};
 use crate::runner::exec;
-use crate::runner::journal::{Journal, Unfinished};
+use crate::runner::journal::{Journal, NonceRecord, SpendError, Unfinished};
 use crate::runner::recipe::{Recipe, args_digest, fresh_runner_nonce, parse_params};
 use crate::runner::review::{self, Modes, Review, Warning};
 use crate::runner::schema;
 use crate::runner::state::{Applied, AppliedStatus, ProjectPaths, Trusted, write_atomic};
 use crate::runner::tree::{self, Limits, Tree};
-use crate::scope::{Action, TrustScope};
+use crate::scope::{Action, RecipeScope, TrustScope};
 use crate::store::sha256_hex;
 use crate::text::readable;
 
@@ -185,6 +187,13 @@ struct Pending {
     /// Exactly what was submitted; the claim must hand back the same.
     scope: JobScopeWire,
     work: Work,
+    /// When the scope was handed to the daemon, on this runner's own
+    /// monotonic clock and on its wall clock. Read only for a recipe job,
+    /// whose approval is refused when it arrives too long after this by
+    /// either clock. Two clocks because the monotonic one may not advance
+    /// while the machine is suspended, and the wall clock can be stepped.
+    submitted: Instant,
+    submitted_wall: SystemTime,
 }
 
 /// A result journaled and not yet acknowledged by the daemon.
@@ -257,6 +266,9 @@ pub struct Runner {
     /// The checked recipes of `cfg.recipes`. Empty for a runner with no
     /// `[recipes]` table, which then does nothing it did not do before.
     recipes: BTreeMap<String, Recipe>,
+    /// The devices whose approval of a recipe this runner accepts, from the
+    /// `[approval]` and `[approvers]` tables. Read only for a recipe job.
+    approvers: Approvers,
     /// The catalog should be uploaded at the next chance: at start, when
     /// the daemon asks, or after an upload that could not be sent.
     catalog_due: bool,
@@ -268,6 +280,25 @@ pub struct Runner {
     /// and the job. Each is settled on a later pass (see
     /// [`Runner::settle_orphans`]).
     unsettled: Vec<(String, u64)>,
+    /// For integration tests only: what to add to every pending job's age
+    /// on each clock, as if its scope had been submitted that much earlier.
+    /// It can only make an approval older.
+    #[cfg(any(test, feature = "test-hooks"))]
+    test_clocks: TestClocks,
+}
+
+/// For integration tests only: how the two clocks a pending job's age is
+/// read from are made to look. Exists only with `test-hooks`.
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TestClocks {
+    /// Added to the age by the monotonic clock.
+    pub monotonic: Duration,
+    /// The wall clock reads this much later than it really does.
+    pub wall: Duration,
+    /// The wall clock reads this much earlier than it really does: it was
+    /// stepped back.
+    pub wall_back: Duration,
 }
 
 impl fmt::Debug for Runner {
@@ -606,16 +637,59 @@ impl Runner {
             }
             recipes.insert(name.clone(), Recipe::new(name, raw)?);
         }
+        let approvers = Approvers::from_config(cfg.approval.as_ref(), &cfg.approvers)?;
+        if !recipes.is_empty() && approvers.is_empty() {
+            eprintln!(
+                "shoephone-runner: recipes are configured and no [approvers]; every recipe \
+                 request will be refused until a device key is listed"
+            );
+        }
         Ok(Runner {
             cfg,
             client,
             pending: None,
             unreported: Vec::new(),
             recipes,
+            approvers,
             catalog_due: false,
             catalog_refused: false,
             unsettled: Vec::new(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            test_clocks: TestClocks::default(),
         })
+    }
+
+    /// For integration tests only: make every pending job look older on
+    /// either clock, or make the wall clock look stepped back. There is no
+    /// way to make a job look younger: [`Runner::age`] never reports a wall
+    /// age below the real one.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn test_hooks_clocks(&mut self, clocks: TestClocks) {
+        self.test_clocks = clocks;
+    }
+
+    /// How long ago `p`'s scope was submitted: by the monotonic clock, and
+    /// by the wall clock, which is `None` when it now reads earlier than
+    /// it did at the submit.
+    fn age(&self, p: &Pending) -> (Duration, Option<Duration>) {
+        let monotonic = p.submitted.elapsed();
+        let now = SystemTime::now();
+        let wall = now.duration_since(p.submitted_wall).ok();
+        #[cfg(any(test, feature = "test-hooks"))]
+        let (monotonic, wall) = {
+            // The shifted reading can add age or show a step backward. A
+            // step back smaller than the real age would read as a younger
+            // job, so the real age is the floor.
+            let shifted = (now + self.test_clocks.wall - self.test_clocks.wall_back)
+                .duration_since(p.submitted_wall)
+                .ok();
+            let wall = match (wall, shifted) {
+                (Some(real), Some(shifted)) => Some(real.max(shifted)),
+                _ => None,
+            };
+            (monotonic + self.test_clocks.monotonic, wall)
+        };
+        (monotonic, wall)
     }
 
     /// For integration tests only: make the next request to `path` fail.
@@ -1234,7 +1308,7 @@ impl Runner {
             return Err(format!("journal: {e}"));
         }
         match self.client.claim(p.id) {
-            Ok(scope) => self.execute(p, Some(scope)),
+            Ok(reply) => self.execute(p, Some(reply)),
             Err(e) if is_permanent(&e) => {
                 eprintln!("shoephone-runner: claim of job {} refused: {e}", p.id);
                 if let Some(journal) = &journal {
@@ -1434,6 +1508,8 @@ impl Runner {
             job_dir,
             scope: body.scope.clone(),
             work,
+            submitted: Instant::now(),
+            submitted_wall: SystemTime::now(),
         };
         match self.client.submit(&body) {
             Ok(()) => {
@@ -1831,13 +1907,15 @@ impl Runner {
     // After the claim
 
     /// Acts on a claimed job and reports how it ended. `claimed` is what
-    /// the claim returned (absent when its reply was lost); it must be the
-    /// whole scope this runner submitted.
-    fn execute(&mut self, p: Pending, claimed: Option<JobScopeWire>) -> Result<(), String> {
+    /// the claim returned (absent when its reply was lost); its scope must
+    /// be the whole scope this runner submitted.
+    fn execute(&mut self, p: Pending, claimed: Option<ClaimReply>) -> Result<(), String> {
         if matches!(p.work, Work::Recipe { .. }) {
             return self.execute_recipe(p, claimed);
         }
-        let same = claimed.as_ref().is_none_or(|c| same_scope(c, &p.scope));
+        let same = claimed
+            .as_ref()
+            .is_none_or(|c| same_scope(&c.scope, &p.scope));
         let (result, f, install) = if !same {
             ("apply_failed", Some(failure("scope_mismatch")), false)
         } else {
@@ -1884,6 +1962,11 @@ impl Runner {
             .recipes
             .get(&j.project)
             .ok_or_else(|| refused("unknown_recipe"))?;
+        // With no device listed no approval could ever be verified, so the
+        // job ends here, before anyone is asked to approve it.
+        if self.approvers.is_empty() {
+            return Err(plan_failed(failure("no_approver_keys")));
+        }
         let given = parse_params(j.params.as_deref().unwrap_or("")).map_err(recipe_stop)?;
         let prepared = recipe
             .prepare(&given, fresh_runner_nonce())
@@ -1893,6 +1976,18 @@ impl Runner {
         exec::hand_over(job_dir, owner).map_err(|f| plan_failed(category_only(&f)))?;
         let context = exec::recipe_context_digest(&self.cfg, recipe)
             .map_err(|f| plan_failed(category_only(&f)))?;
+        // The runner nonce is recorded for this job before the scope leaves
+        // the runner; only this job can spend it, once (`verify_approval`).
+        self.nonce_record(&j.project)
+            .and_then(|record| {
+                record
+                    .submit(j.id, &prepared.scope.runner_nonce)
+                    .map_err(|e| e.to_string())
+            })
+            .map_err(|e| {
+                eprintln!("shoephone-runner: nonce record for job {}: {e}", j.id);
+                plan_failed(failure("journal_unavailable"))
+            })?;
         let scope = RecipeScopeWire {
             recipe: prepared.scope.recipe,
             definition: prepared.scope.definition,
@@ -1917,11 +2012,16 @@ impl Runner {
 
     /// Acts on a claimed recipe job and reports how it ended, with the run
     /// report. `claimed` is what the claim returned (absent when its reply
-    /// was lost); it must be the whole scope this runner submitted.
-    fn execute_recipe(&mut self, p: Pending, claimed: Option<JobScopeWire>) -> Result<(), String> {
-        let same = claimed.as_ref().is_none_or(|c| same_scope(c, &p.scope));
+    /// was lost); its scope must be the whole scope this runner submitted,
+    /// and its approval must verify. A claim whose reply was lost has no
+    /// approval to check, so nothing runs for it.
+    fn execute_recipe(&mut self, p: Pending, claimed: Option<ClaimReply>) -> Result<(), String> {
+        let same = claimed
+            .as_ref()
+            .is_none_or(|c| same_scope(&c.scope, &p.scope));
+        let approval = claimed.and_then(|c| c.approval);
         let outcome = if same {
-            self.run_claimed_recipe(&p)
+            self.run_claimed_recipe(&p, approval.as_ref())
         } else {
             Err(failure("scope_mismatch"))
         };
@@ -1930,17 +2030,95 @@ impl Runner {
         self.report_recipe(&p.project, p.id, result, f, run)
     }
 
-    /// Everything between the claim and the command's end. In order: the
-    /// claimed scope still names this recipe and these arguments; the
-    /// recipe's definition, with its program file as it is now, still has
-    /// the digest the approver signed; the pinned context is unchanged.
-    /// Only then are the secrets resolved, the start journaled, and the
-    /// command run. `Err` means nothing was started.
-    fn run_claimed_recipe(&self, p: &Pending) -> Result<exec::RecipeRun, Failure> {
+    /// The recipe's record of the runner nonce it last submitted.
+    fn nonce_record(&self, recipe: &str) -> Result<NonceRecord, String> {
+        ProjectPaths::for_recipe(&self.cfg.state_dir, recipe).map(|p| NonceRecord::new(&p))
+    }
+
+    /// The runner's own check that a listed device approved exactly the
+    /// scope this runner submitted for job `id`, that the approval arrived
+    /// within the runner's own time limit (`age` is how long ago the scope
+    /// was submitted, by the monotonic clock and by the wall clock; see
+    /// [`Runner::age`]), and that it has not been acted on before. The
+    /// daemon's word that the job is approved counts for nothing here.
+    /// Every refusal is `approval_unverified`, with the reason in the
+    /// runner's own log and not sent to the daemon; a nonce record that
+    /// cannot be read or written is `journal_unavailable`. Nothing runs
+    /// after either.
+    fn verify_approval(
+        &self,
+        id: u64,
+        age: (Duration, Option<Duration>),
+        submitted: &RecipeScopeWire,
+        approval: Option<&ApprovalWire>,
+    ) -> Result<(), Failure> {
+        let refuse = |why: Unverified| {
+            eprintln!("shoephone-runner: job {id}: not run: {why}");
+            failure("approval_unverified")
+        };
+        // The daemon decides when a claim's answer arrives; the runner
+        // decides how late is too late, on its own clock.
+        let (monotonic, wall) = age;
+        if self.approvers.too_old(monotonic, wall) {
+            eprintln!(
+                "shoephone-runner: job {id}: the scope was submitted {} s ago by the monotonic \
+                 clock and {} by the wall clock",
+                monotonic.as_secs(),
+                wall.map_or_else(
+                    || "before now could be measured (it went backwards)".to_string(),
+                    |w| format!("{} s ago", w.as_secs())
+                )
+            );
+            return Err(refuse(Unverified::TooOld));
+        }
+        let scope = RecipeScope {
+            recipe: submitted.recipe.clone(),
+            definition: submitted.definition.clone(),
+            args: submitted.args.clone(),
+            tree: submitted.tree.clone(),
+            runner_nonce: submitted.runner_nonce.clone(),
+        };
+        let device = self.approvers.verify(&scope, approval).map_err(refuse)?;
+        // Spent on disk before anything starts: the same approval handed
+        // over again, for this job or another, finds the nonce used.
+        let unavailable = |e: &dyn fmt::Display| {
+            eprintln!("shoephone-runner: job {id}: not run: nonce record: {e}");
+            failure("journal_unavailable")
+        };
+        let record = self
+            .nonce_record(&submitted.recipe)
+            .map_err(|e| unavailable(&e))?;
+        match record.spend(id, &submitted.runner_nonce) {
+            Ok(()) => {}
+            Err(SpendError::Refused(why)) => {
+                eprintln!("shoephone-runner: nonce record for job {id}: {why}");
+                return Err(refuse(Unverified::NonceSpent));
+            }
+            // A fault of this runner's own storage, not of the approval.
+            Err(e @ SpendError::Io(_)) => return Err(unavailable(&e)),
+        }
+        eprintln!("shoephone-runner: job {id}: approval by device {device:?} verified");
+        Ok(())
+    }
+
+    /// Everything between the claim and the command's end. In order: a
+    /// device this runner lists signed the submitted scope, runner nonce
+    /// included, and that nonce is spent; the claimed scope still names
+    /// this recipe and these arguments; the recipe's definition, with its
+    /// program file as it is now, still has the digest the approver signed;
+    /// the pinned context is unchanged. Only then are the secrets resolved,
+    /// the start journaled, and the command run. `Err` means nothing was
+    /// started.
+    fn run_claimed_recipe(
+        &self,
+        p: &Pending,
+        approval: Option<&ApprovalWire>,
+    ) -> Result<exec::RecipeRun, Failure> {
         let (Work::Recipe { args, context }, JobScopeWire::Recipe(approved)) = (&p.work, &p.scope)
         else {
             return Err(failure("scope_mismatch"));
         };
+        self.verify_approval(p.id, self.age(p), approved, approval)?;
         let recipe = self
             .recipes
             .get(&p.project)
