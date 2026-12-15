@@ -267,6 +267,12 @@ impl RunnerConfig {
         }
         for (name, r) in &self.recipes {
             Recipe::new(name, r)?;
+            // A recipe's log directory is named after it, as a project's is.
+            if self.projects.contains_key(name) {
+                return Err(format!(
+                    "recipe {name}: a project has the same name; give the recipe another"
+                ));
+            }
         }
         Ok(())
     }
@@ -425,6 +431,14 @@ record_id = { pattern = "^[0-9a-f]{8}$" }
                 "{e} should mention {expected} and the recipe"
             );
         }
+        // A recipe may not take a project's name: they would share a log
+        // directory.
+        let bad = with_recipe().replace("recipes.dns-record-delete", "recipes.example");
+        let e = parse(&bad).unwrap_err();
+        assert!(
+            e.contains("recipe example") && e.contains("project has the same name"),
+            "{e}"
+        );
         let bad = with_recipe().replace("recipes.dns-record-delete", "recipes.\"a/b\"");
         assert!(parse(&bad).unwrap_err().contains("recipe name"));
         let bad = with_recipe().replace(

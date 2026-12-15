@@ -387,14 +387,50 @@ pub(super) fn recipe_bwrap_args(
 /// The descriptor a recipe's command writes its result fields to.
 pub(super) const RESULT_FD: RawFd = 3;
 
+/// The `/dev/null` that keeps descriptor 3 taken. It is opened once and
+/// never closed, so whatever number it was given stays taken too.
+static RESULT_FD_NULL: OnceLock<Option<File>> = OnceLock::new();
+
 static RESULT_FD_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Makes `target` a descriptor this process holds on `null`, when it is
+/// free. True when this process holds it afterward: `null` already is that
+/// descriptor, or a close-on-exec duplicate of `null` was given that number.
+/// The duplicate is asked for with one `fcntl` call that takes the lowest
+/// free number from `target` up, so a descriptor another thread opened at
+/// `target` in the meantime is never replaced: the call then returns a
+/// higher number, which is closed again, and the answer is false.
+pub(super) fn hold_fd(null: &File, target: RawFd) -> bool {
+    let fd = std::os::fd::AsRawFd::as_raw_fd(null);
+    if fd == target {
+        return true;
+    }
+    // SAFETY: fcntl on a descriptor the caller holds; the result is a new
+    // descriptor that nothing else owns.
+    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, target) };
+    if dup == target {
+        // Kept for the life of the process, on purpose.
+        return true;
+    }
+    if dup >= 0 {
+        // SAFETY: dup was just created and is owned only here.
+        unsafe {
+            libc::close(dup);
+        }
+    }
+    false
+}
+
 /// Keeps descriptor 3 open in this process, on `/dev/null`, from the first
-/// call on. The child's `pre_exec` puts the result pipe on descriptor 3 with
-/// `dup2`, which would silently replace whatever the child had there. The
-/// standard library keeps a close-on-exec pipe of its own in the child to
-/// report a failed `exec`, and that pipe gets the lowest free number. While
-/// 3 is taken in the parent it can never be that number.
+/// call that finds it free. The child's `pre_exec` puts the result pipe on
+/// descriptor 3 with `dup2`, which would silently replace whatever the child
+/// had there. The standard library keeps a close-on-exec pipe of its own in
+/// the child to report a failed `exec`, and that pipe gets the lowest free
+/// number. While 3 is taken in the parent it can never be that number.
+///
+/// The `/dev/null` is opened once and kept for the life of the process. If
+/// that open is itself given number 3, it is the holder; otherwise
+/// [`hold_fd`] duplicates it onto 3 when 3 is free.
 ///
 /// If something else holds 3 at this moment, that also keeps the pipe off
 /// it, and the next call tries again. What is left is a holder that closes
@@ -405,27 +441,59 @@ pub(super) fn hold_result_fd() {
     if RESULT_FD_HELD.load(Ordering::SeqCst) {
         return;
     }
-    let Ok(null) = File::open("/dev/null") else {
-        return;
-    };
-    // SAFETY: fcntl on a descriptor we hold; the result is a new descriptor
-    // that nothing else owns.
-    let fd = unsafe {
-        libc::fcntl(
-            std::os::fd::AsRawFd::as_raw_fd(&null),
-            libc::F_DUPFD_CLOEXEC,
-            RESULT_FD,
-        )
-    };
-    if fd == RESULT_FD {
-        // Kept for the life of the process, on purpose.
+    let null = RESULT_FD_NULL.get_or_init(|| File::open("/dev/null").ok());
+    if let Some(null) = null
+        && hold_fd(null, RESULT_FD)
+    {
         RESULT_FD_HELD.store(true, Ordering::SeqCst);
-    } else if fd >= 0 {
-        // SAFETY: fd was just created and is owned only here.
-        unsafe {
-            libc::close(fd);
-        }
     }
+}
+
+/// True when this process holds descriptor 3 itself (see
+/// [`hold_result_fd`]).
+#[cfg(test)]
+pub(super) fn result_fd_held() -> bool {
+    RESULT_FD_HELD.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// True for `bubblewrap X.Y...` at 0.5 or later, which has `--perms`.
+pub(super) fn version_has_perms(version: &str) -> bool {
+    let Some(v) = version.split_whitespace().nth(1) else {
+        return false;
+    };
+    let mut parts = v.split('.').map(|p| p.parse::<u32>().ok());
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(major), Some(minor)) => (major, minor) >= (0, 5),
+        _ => false,
+    }
+}
+
+/// Whether a recipe may be started under the bwrap that answered
+/// `--version` with `version` (`None` when it did not answer). A recipe's
+/// program is mounted with `--perms`, which Terraform's sandbox never
+/// needed. Without it bwrap would exit nonzero on the unknown option and the
+/// run would look like the recipe's own command failing, so the launch is
+/// refused `sandbox_unavailable` instead.
+pub(super) fn require_perms(version: Option<&str>) -> Result<(), Failure> {
+    match version {
+        Some(v) if version_has_perms(v) => Ok(()),
+        _ => Err(refuse("sandbox_unavailable")),
+    }
+}
+
+/// Asks `bwrap` for its version and applies [`require_perms`]. Run for
+/// every recipe launch that uses bwrap; Terraform's launches never call it.
+pub(super) fn recipe_sandbox_supported(bwrap: &Path) -> Result<(), Failure> {
+    let version = Command::new(bwrap)
+        .arg("--version")
+        .env_clear()
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    require_perms(version.as_deref())
 }
 
 /// The two descriptors a recipe's command is started with. Both must be
@@ -440,7 +508,7 @@ pub(super) struct RecipeFds {
 
 /// The command that runs a recipe: `program args` under bwrap as the
 /// recipe's user in a deployed build. The environment is exactly `env`.
-/// Standard input is closed, standard output and standard error are pipes
+/// Standard input is `/dev/null`, standard output and standard error are pipes
 /// for the log, and `fds.result` becomes descriptor 3. Under bwrap,
 /// `fds.program` is inherited too, for [`recipe_bwrap_args`]. Nothing else
 /// is inherited.

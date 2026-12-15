@@ -218,7 +218,8 @@ loading refuses the name `root`, and a run refuses any name that resolves to
 uid 0 or gid 0), `timeout_minutes` (default 10), `parallel` (default false),
 the tables `params`, `env` and `result`, and optionally
 `source = { remote = "...", branch = "..." }`, which is checked but not used
-yet. Refused at load: an element of `args` that holds a brace without being
+yet. Refused at load: a recipe with the same name as a project (its log
+directory is named after it, as a project's is), an element of `args` that holds a brace without being
 exactly `{name}`, a placeholder that names no parameter, a parameter no
 placeholder uses, and an `env` name that is reserved for projects or starts
 with `LD_` or `SHOEPHONE_`. A parameter is
@@ -282,7 +283,9 @@ that does not exist is refused (`recipe_user_unknown`).
   (`recipe_changed`). The sandbox executes that copy, mounted read-only and
   executable at the program's own path, so a file replaced or rewritten after
   the check does not change what runs. This uses bubblewrap's `--perms`
-  option (bubblewrap 0.5 or later). A program larger than 512 MiB is refused.
+  option. The runner asks bwrap for its version before each recipe and
+  refuses the run (`sandbox_unavailable`) when it is older than 0.5;
+  Terraform runs do not need the option and are not checked for it. A program larger than 512 MiB is refused.
   The copy covers the program file only: an interpreter it names, or a file
   it reads, comes from the sandbox's read-only system.
 - **Arguments.** The rendered argument list, one element per argument. No
@@ -291,7 +294,8 @@ that does not exist is refused (`recipe_user_unknown`).
   resolved by `secret_command` as for a project. There is no `PATH` and no
   `HOME`: a program that needs one declares it.
 - **Working directory.** The job directory.
-- **Standard streams.** Standard input is closed. Standard output and
+- **Standard streams.** Standard input is `/dev/null`, so a read returns end
+  of file. Standard output and
   standard error go to `log_dir/<recipe>/<job>.log` (0600, directories 0700)
   and nowhere else. Nothing a command prints is reported to the daemon or the
   agent.
@@ -300,9 +304,10 @@ that does not exist is refused (`recipe_user_unknown`).
   `result` table, the value is at most 256 characters with no control or
   text-direction character, the value matches the field's whole pattern (the
   pattern is anchored at both ends, as parameter patterns are), the value
-  does not contain a resolved secret of 8 or more characters, and no other
-  line names the same field. More than 16 KiB or 64 lines on the descriptor
-  drops every field. Fields are reported only when the command exits 0.
+  does not contain one line (of 8 or more characters) of a resolved secret,
+  and no other line names the same field. More than 16 KiB or 64 lines on
+  the descriptor drops every field, and so does a resolved secret of 8 or
+  more characters anywhere in what was written. Fields are reported only when the command exits 0.
 - **Timeout.** A command still running after `timeout_minutes` is killed with
   its whole process group and reported as `recipe_failed`, category
   `timeout`. A nonzero exit is `recipe_failed`, category `exit_status`, with

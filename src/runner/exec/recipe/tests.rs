@@ -8,7 +8,8 @@
 use super::*;
 use crate::runner::config::RecipeConfig;
 use crate::runner::exec::sandbox::{
-    Launch, RESULT_FD, TEST_LAUNCH, recipe_bwrap_args, unprivileged_ids,
+    Launch, RESULT_FD, TEST_LAUNCH, hold_fd, recipe_bwrap_args, require_perms, result_fd_held,
+    unprivileged_ids, version_has_perms,
 };
 use crate::runner::exec::secret::Secret;
 use std::fs;
@@ -281,9 +282,15 @@ fn a_value_containing_a_secret_is_dropped() {
     );
     let run = run(&fx, &recipe, LONG).unwrap();
     assert!(run.success());
-    // `token` held the 18-character secret. `short` held a 3-character
-    // one, which is below the 8 the rule checks for.
-    assert_eq!(run.result, fields(&[("safe", "fine"), ("short", "abc")]));
+    // `token` held the 18-character secret. A command that writes a
+    // secret to its result descriptor gets no field at all, the harmless
+    // ones included.
+    assert!(run.result.is_empty(), "{:?}", run.result);
+    assert!(
+        fx.log().contains("== result: kept [], dropped 3 lines"),
+        "{}",
+        fx.log()
+    );
 
     // The command also printed the secret on both streams. None of it is in
     // what the runner would report.
@@ -438,12 +445,55 @@ fn the_filter_judges_the_whole_value_against_the_pattern() {
 fn the_filter_drops_a_value_containing_a_secret_of_eight_or_more() {
     let declared = [("a", ".*"), ("b", ".*"), ("c", ".*"), ("d", ".*")];
     let secrets = ["12345678", "short"];
-    let got = filtered(
-        b"a=12345678\nb=prefix-12345678-suffix\nc=short\nd=1234567\n",
-        &declared,
-        &secrets,
+    // Below 8 characters nothing is checked for, and a 7-character prefix
+    // of a secret is not the secret.
+    assert_eq!(
+        filtered(b"c=short\nd=1234567\n", &declared, &secrets),
+        fields(&[("c", "short"), ("d", "1234567")])
     );
-    assert_eq!(got, fields(&[("c", "short"), ("d", "1234567")]));
+    // The secret as a whole value, inside a longer value, in an undeclared
+    // field, and on a line that is not a field at all: each drops every
+    // field, the harmless ones too.
+    for raw in [
+        &b"a=12345678\nc=fine\n"[..],
+        b"c=fine\nb=prefix-12345678-suffix\n",
+        b"c=fine\nundeclared=12345678\n",
+        b"c=fine\n12345678\n",
+        b"c=fine\n\xff12345678\n",
+    ] {
+        assert!(filtered(raw, &declared, &secrets).is_empty(), "{raw:?}");
+    }
+}
+
+#[test]
+fn the_filter_finds_a_secret_that_has_several_lines() {
+    let declared = [("a", ".*"), ("b", ".*"), ("c", ".*")];
+    // A key file: three lines, the last one short.
+    let secrets = ["-----BEGIN KEY-----\nc2VjcmV0LWJ5dGVz\r\nend"];
+    // Written out whole, it spans three result lines. No single line holds
+    // the secret, and every field is dropped.
+    assert!(
+        filtered(
+            b"c=fine\na=-----BEGIN KEY-----\nc2VjcmV0LWJ5dGVz\r\nend\n",
+            &declared,
+            &secrets
+        )
+        .is_empty()
+    );
+    // One line of it in a value drops that value and no other.
+    assert_eq!(
+        filtered(b"a=c2VjcmV0LWJ5dGVz\nc=fine\n", &declared, &secrets),
+        fields(&[("c", "fine")])
+    );
+    assert_eq!(
+        filtered(b"b=x -----BEGIN KEY----- y\nc=fine\n", &declared, &secrets),
+        fields(&[("c", "fine")])
+    );
+    // Its short line is below 8 characters and is not checked for.
+    assert_eq!(
+        filtered(b"a=end\n", &declared, &secrets),
+        fields(&[("a", "end")])
+    );
 }
 
 #[test]
@@ -774,10 +824,12 @@ fn a_missing_job_directory_is_refused() {
 // The sandbox
 
 #[test]
-fn a_user_that_resolves_to_uid_zero_is_refused_at_launch() {
+fn the_user_lookup_refuses_uid_zero_and_unknown_users() {
     // `root` is the one name every system resolves to uid 0. Loading a
-    // recipe already refuses that name, so this checks the lookup itself:
-    // the rule is about the id, and any other name for it ends here too.
+    // recipe already refuses that name, so this checks the lookup that
+    // `launch_recipe` makes, called on its own: the rule is about the id,
+    // and any other name for it ends here too. No test here runs
+    // `launch_recipe` far enough to make the call itself.
     assert_eq!(
         unprivileged_ids("root").unwrap_err().category,
         "recipe_user_root"
@@ -879,6 +931,143 @@ fn descriptors_for_the_child_are_close_on_exec_and_clear_of_the_result() {
     // SAFETY: F_GETFD on a descriptor we own.
     let flags = unsafe { libc::fcntl(dup.as_raw_fd(), libc::F_GETFD) };
     assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+}
+
+/// A close-on-exec descriptor on `/dev/null` numbered `min` or above.
+fn null_at_or_above(min: i32) -> OwnedFd {
+    let null = File::open("/dev/null").unwrap();
+    // SAFETY: fcntl on a descriptor we hold; the result is owned only here.
+    let fd = unsafe { libc::fcntl(null.as_raw_fd(), libc::F_DUPFD_CLOEXEC, min) };
+    assert!(fd >= min);
+    // SAFETY: fd was just created and is owned only here.
+    unsafe { OwnedFd::from_raw_fd(fd) }
+}
+
+fn is_open(fd: i32) -> bool {
+    // SAFETY: F_GETFD only reads the descriptor's flags.
+    unsafe { libc::fcntl(fd, libc::F_GETFD) != -1 }
+}
+
+#[test]
+fn hold_fd_takes_a_free_number_and_never_replaces_an_open_one() {
+    // The numbers used here are far above anything another test's thread is
+    // given, since a new descriptor always gets the lowest free number.
+
+    // The case the first version missed: the `/dev/null` that was opened
+    // is itself the target number. It is the holder, and it stays open.
+    let null = File::from(null_at_or_above(180));
+    let own = null.as_raw_fd();
+    assert!(hold_fd(&null, own));
+    assert!(is_open(own));
+
+    // A free target: a duplicate is put on it, close-on-exec.
+    let target = {
+        let probe = null_at_or_above(200);
+        probe.as_raw_fd()
+        // `probe` closes here, so its number is free again.
+    };
+    assert!(!is_open(target));
+    assert!(hold_fd(&null, target));
+    assert!(is_open(target));
+    // SAFETY: F_GETFD on a descriptor this test now owns.
+    let flags = unsafe { libc::fcntl(target, libc::F_GETFD) };
+    assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+    // SAFETY: the duplicate `hold_fd` made is owned by this test.
+    drop(unsafe { OwnedFd::from_raw_fd(target) });
+
+    // A target something else holds: it is left as it is. The holder here
+    // is the write end of a pipe, which must still be that pipe afterward.
+    let (mut reader, writer) = io::pipe().unwrap();
+    // SAFETY: fcntl on a descriptor we hold; the result is owned only here.
+    let taken = unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 220) };
+    assert!(taken >= 220);
+    // SAFETY: taken was just created and is owned only here.
+    let mut taken_end = File::from(unsafe { OwnedFd::from_raw_fd(taken) });
+    drop(writer);
+    assert!(!hold_fd(&null, taken));
+    taken_end.write_all(b"still the pipe").unwrap();
+    drop(taken_end);
+    let mut got = String::new();
+    reader.read_to_string(&mut got).unwrap();
+    assert_eq!(got, "still the pipe");
+    // And the number just above it was not left open by the attempt.
+    assert!(!is_open(taken + 1));
+}
+
+#[test]
+fn descriptor_three_is_taken_in_this_process_after_a_recipe_ran() {
+    let fx = fixture();
+    run(&fx, &fx.recipe("ok", &[], ""), LONG).unwrap();
+    // Either the runner holds it, or something else did when it looked.
+    // In both cases the standard library's pipe was kept off it. Once the
+    // runner holds it, it holds it for good, on `/dev/null`, close-on-exec.
+    if result_fd_held() {
+        assert!(is_open(RESULT_FD));
+        // SAFETY: F_GETFD only reads the descriptor's flags.
+        let flags = unsafe { libc::fcntl(RESULT_FD, libc::F_GETFD) };
+        assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+        // The command still got its own descriptor 3: the result pipe.
+        let run = run(
+            &fx,
+            &fx.recipe("result", &["id=abc123"], ID_AND_SNAPSHOT),
+            LONG,
+        )
+        .unwrap();
+        assert_eq!(run.result, fields(&[("id", "abc123")]));
+    }
+}
+
+#[test]
+fn a_bwrap_without_perms_refuses_the_recipe_before_anything_runs() {
+    // The decision, for each answer `bwrap --version` can give.
+    for old in [
+        "bubblewrap 0.4.1",
+        "bubblewrap 0.3.0\n",
+        "bubblewrap",
+        "",
+        "0.8.0",
+    ] {
+        assert!(!version_has_perms(old), "{old:?}");
+        let err = require_perms(Some(old)).unwrap_err();
+        assert_eq!(err.category, "sandbox_unavailable", "{old:?}");
+    }
+    for new in [
+        "bubblewrap 0.5.0",
+        "bubblewrap 0.8.0\n",
+        "bubblewrap 0.11.0",
+        "bubblewrap 1.0",
+    ] {
+        assert!(version_has_perms(new), "{new:?}");
+        require_perms(Some(new)).unwrap();
+    }
+    assert_eq!(
+        require_perms(None).unwrap_err().category,
+        "sandbox_unavailable"
+    );
+
+    // Through a run: a launch that uses bwrap, and a bwrap that gives no
+    // answer. Nothing is staged, logged or started.
+    let mut fx = fixture();
+    fx.cfg.bwrap = fx.path("no-such-bwrap");
+    let recipe = fx.recipe("ok", &[], "");
+    no_sandbox();
+    let resolved = resolve_recipe(&fx.cfg, &recipe).unwrap();
+    let signed = recipe.definition_digest().unwrap();
+    TEST_LAUNCH.with(|c| c.set(Some(Launch::BwrapAsSelf)));
+    let dir = fx.job_dir();
+    let job = RecipeJob { id: 7, dir: &dir };
+    let err = run_recipe(
+        &fx.cfg,
+        &recipe,
+        &job,
+        &recipe.render(&[]).unwrap(),
+        &signed,
+        &resolved,
+    )
+    .unwrap_err();
+    assert_eq!(err.category, "sandbox_unavailable");
+    assert_eq!(fx.record(), "");
+    assert!(!fx.path("logs").exists());
 }
 
 // ---------------------------------------------------------------------

@@ -66,7 +66,7 @@ pub struct Resolved {
 
 /// The shortest secret value checked for in addresses. A shorter one would
 /// match ordinary address text by chance and refuse plans for no reason.
-const MIN_MASK_CHARS: usize = 8;
+pub(super) const MIN_MASK_CHARS: usize = 8;
 
 impl Resolved {
     /// True when `text` contains a resolved secret value of at least

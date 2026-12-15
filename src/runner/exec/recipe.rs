@@ -11,7 +11,7 @@
 //! - an environment of exactly the recipe's `env`, with secrets resolved by
 //!   the root process. No `PATH`, no `HOME`;
 //! - its job directory as the working directory;
-//! - standard input closed, standard output and standard error going to the
+//! - standard input on `/dev/null`, standard output and standard error going to the
 //!   root-only log, and descriptor 3 for result fields.
 //!
 //! What comes back is a [`RecipeRun`]: the exit status, the run time, and
@@ -33,8 +33,11 @@ use std::time::{Duration, Instant};
 use ssh_key::sha2::{Digest, Sha256};
 
 use super::log::open_log;
-use super::sandbox::{RecipeFds, hold_result_fd, launch_recipe, recipe_command, run_streaming};
-use super::secret::recipe_env_name_allowed;
+use super::sandbox::{
+    RecipeFds, hold_result_fd, launch_recipe, recipe_command, recipe_sandbox_supported,
+    run_streaming,
+};
+use super::secret::{MIN_MASK_CHARS, recipe_env_name_allowed};
 use super::{
     Resolved, hash_file, hex, open_regular, plain_path, refuse, remove_if_present, resolve,
 };
@@ -211,6 +214,30 @@ fn result_kinds(recipe: &Recipe) -> Result<BTreeMap<String, Kind>, Failure> {
         .collect()
 }
 
+/// True when `raw` contains a whole resolved secret of
+/// [`MIN_MASK_CHARS`] or more characters, compared as bytes, so a secret
+/// that spans lines is found too.
+fn raw_holds_a_secret(raw: &[u8], resolved: &Resolved) -> bool {
+    resolved.masks.iter().any(|m| {
+        let secret = m.expose().as_bytes();
+        m.expose().chars().count() >= MIN_MASK_CHARS
+            && raw.windows(secret.len()).any(|w| w == secret)
+    })
+}
+
+/// Every line of [`MIN_MASK_CHARS`] or more characters of every resolved
+/// secret, without a carriage return at its end. A value holding one of
+/// these holds part of a secret that has several lines.
+fn secret_lines(resolved: &Resolved) -> Vec<&str> {
+    resolved
+        .masks
+        .iter()
+        .flat_map(|m| m.expose().split('\n'))
+        .map(|line| line.trim_end_matches('\r'))
+        .filter(|line| line.chars().count() >= MIN_MASK_CHARS)
+        .collect()
+}
+
 /// The result fields worth reporting, out of what the command wrote to its
 /// result descriptor, and how many lines were dropped.
 ///
@@ -222,12 +249,17 @@ fn result_kinds(recipe: &Recipe) -> Result<BTreeMap<String, Kind>, Failure> {
 /// - `value` is at most [`MAX_RESULT_VALUE_CHARS`] characters, holds no
 ///   control or text-direction character, and matches the field's whole
 ///   pattern;
-/// - `value` does not contain a resolved secret of 8 or more characters;
+/// - `value` does not contain a resolved secret of 8 or more characters,
+///   nor any one line of 8 or more characters of a secret that has several
+///   lines;
 /// - no other line names the same field. A field written twice is dropped
 ///   whole, so which line wins is never a question.
 ///
 /// More than [`MAX_RESULT_BYTES`] bytes or [`MAX_RESULT_LINES`] lines drops
-/// everything.
+/// everything. So does a resolved secret of 8 or more characters anywhere
+/// in `raw`, across lines or not: a secret with a newline in it could never
+/// be found in one line, and a command that wrote a secret to its result
+/// descriptor is not one to take any field from.
 pub(super) fn filter_results(
     raw: &[u8],
     fields: &BTreeMap<String, Kind>,
@@ -237,9 +269,13 @@ pub(super) fn filter_results(
         .split(|b| *b == b'\n')
         .filter(|line| !line.is_empty())
         .collect();
-    if raw.len() > MAX_RESULT_BYTES || lines.len() > MAX_RESULT_LINES {
+    if raw.len() > MAX_RESULT_BYTES
+        || lines.len() > MAX_RESULT_LINES
+        || raw_holds_a_secret(raw, resolved)
+    {
         return (BTreeMap::new(), lines.len());
     }
+    let secret_lines = secret_lines(resolved);
     let mut kept: BTreeMap<String, String> = BTreeMap::new();
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     let mut dropped = 0;
@@ -264,7 +300,7 @@ pub(super) fn filter_results(
             continue;
         }
         let fits = schema::check(name, kind, &Val::Str(value.to_string())).is_ok();
-        if !fits || resolved.reveals(value) {
+        if !fits || resolved.reveals(value) || secret_lines.iter().any(|l| value.contains(l)) {
             dropped += 1;
             continue;
         }
@@ -321,6 +357,9 @@ fn run_recipe_within(
     timeout: Duration,
 ) -> Result<RecipeRun, Failure> {
     let launch = launch_recipe(recipe.user())?;
+    if launch.uses_bwrap() {
+        recipe_sandbox_supported(&cfg.bwrap)?;
+    }
     // Before any descriptor of this job's is opened, so none of them is the
     // one that ends up holding number 3.
     hold_result_fd();
