@@ -60,6 +60,9 @@ pub enum Status {
     /// The runner could not say whether an apply took effect. Check the real
     /// state before doing anything else.
     OutcomeUnknown = 102,
+    /// A recipe's command was approved and did not finish with exit status
+    /// 0: it exited nonzero, ran out of time, or the runner stopped the run.
+    RecipeFailed = 103,
 }
 
 impl From<Status> for ExitCode {

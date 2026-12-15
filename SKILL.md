@@ -1,6 +1,6 @@
 ---
 name: shoephone
-description: Request a phone-approved, short-lived SSH certificate for admin work on a host, renew it inside the approved window, end it early, and check why a request cannot succeed before making it. Also file Terraform trust and apply jobs for a person to approve. Use when an agent session needs escalation beyond its promptless read-only account, or when `shoephone` exits non-zero and you need to know what the code means.
+description: Request a phone-approved, short-lived SSH certificate for admin work on a host, renew it inside the approved window, end it early, and check why a request cannot succeed before making it. Also file Terraform trust and apply jobs, and ask for one run of a named, pre-approved command (a recipe) whose secrets the agent never sees, each for a person to approve. Use when an agent session needs escalation beyond its promptless read-only account, or when `shoephone` exits non-zero and you need to know what the code means.
 ---
 <!--
   SPDX-FileCopyrightText: 2026 Curtis Galloway
@@ -18,6 +18,10 @@ goes into your ssh-agent.
 Use it only when the task needs admin. A decline is a normal answer, not a
 tool failure.
 
+It also asks for narrower things than admin on a host, each approved the
+same way: a Terraform change (`trust`, `apply`), or one run of a command the
+operator set up ahead of time (`run`; see [Recipes](#recipes-one-run-of-a-named-command)).
+
 ## Invocation
 
 ```bash
@@ -26,9 +30,11 @@ shoephone doctor                     # check everything a request needs
 shoephone request <host> --reason "..." [--context URL] [--window MINUTES]
 shoephone renew <host>               # a fresh certificate inside the open window
 shoephone disavow <host>             # end the window early; unload the key
-shoephone status                     # list open windows and the active Terraform job
+shoephone status                     # list open windows and the job that has not finished
 shoephone trust <project> --reason "..."
 shoephone apply <project> --manifest FILE --reason "..." [--allow-destroy]
+shoephone recipes                    # list the recipes that can be asked for now
+shoephone run <recipe> [--param name=value ...] --reason "..."
 shoephone attest <service> --statement FILE --reason "..."   # FILE may be -
 shoephone --skill                    # print this document
 shoephone --version
@@ -114,6 +120,111 @@ runner has planned.
 `export-subst` and archives submodules empty, so what is reviewed and run is
 the archived form, and modules that live in submodules are absent.
 
+## Recipes: one run of a named command
+
+A recipe is one command the operator set up ahead of time on a runner (the
+machine that holds the credentials): a fixed program, a fixed argument
+template with named parameters, and the secrets the command needs. You pick
+the recipe and give its parameters. You never write the command line, never
+see a secret, and never get the command's output. A person approves each run
+on their phone, where they read **the recipe's name and the exact arguments**
+your parameters turned into.
+
+**When to use a recipe, and when a window.** Look at `shoephone recipes`
+first. If a recipe does the operation you need, use it: it is one approved
+run of one known command, with credentials you never hold, and it is easy for
+a person to judge. Ask for an SSH window (`request`) only when no recipe
+fits, because admin on a host is the wider grant.
+
+- `shoephone recipes` lists what can be asked for now: each recipe's name,
+  its description, how long one run may take, and its parameters with their
+  types and limits. It only reads; nobody is asked. With nothing listed it
+  exits 1.
+- `shoephone run <recipe> [--param name=value ...] --reason "..."` files one
+  run. Give every declared parameter exactly once; there are no defaults and
+  no positional parameters. `--param=name=value` is the same as
+  `--param name=value`. The value is everything after the first `=`, may
+  be empty, and may not hold a line break. A `string` must fit its `pattern`
+  or be `one_of` the listed values, a `number` must fit `min`, `max` and
+  `integer`, a `bool` is `true` or `false`. Every value must be printable
+  ASCII, and one that starts with `-` is refused unless the parameter says
+  `allow_leading_dash`.
+
+`run` prints a match code and then waits, polling every 2 seconds, until the
+job is done. The runner checks the parameters first. If one does not fit,
+the job ends `refused` before anyone is asked and without a cooldown, and
+the CLI names the parameter (exit 30). Otherwise the person compares the
+code with their phone and approves or declines. One approval is one run.
+
+**Parameter values are never printed back.** Not in text, not in `--json`,
+not in an error message: the CLI names the parameter, or its position when
+it cannot tell the name from the value. Do the same in what you write. The
+approver does read every value, as an argument, so do not pass anything the
+approver should not see, and never pass a secret: a secret a recipe needs is
+already on the runner.
+
+On success the text output is `ran: <recipe>`, then one `name=value` line
+per result field the recipe declares (for example the id of a record it
+made). `--json` prints, once the job is done:
+
+```
+{"result": {"id", "recipe", "kind", "outcome", "category", "parameters", "exit_status", "duration_ms", "fields"}, "empty": false}
+```
+
+`kind` is `recipe`. `outcome` is `ran`, `recipe_failed`, `refused`,
+`plan_failed`, `outcome_unknown`, `declined`, `timed_out` or `killed`.
+`category` says why a job did not run to exit status 0 (`null` otherwise),
+and `parameters` lists the names of the parameters a refusal is about (`[]`
+otherwise). `exit_status` is the command's own status, `null` when it never
+started or a signal ended it. `duration_ms` is `null` when nothing ran.
+`fields` is an object of the declared result fields, `{}` unless the command
+exited 0. What the command printed is not in the document and cannot be
+asked for; it is in a log on the runner that only the operator reads.
+
+`shoephone recipes --json` prints:
+
+```
+{"result": {"recipes": [{"name", "description", "params", "timeout_minutes", "parallel", "definition"}]}, "empty": false}
+```
+
+with each of `params` as
+`{"name", "type", "pattern", "one_of", "max_len", "min", "max", "integer", "allow_leading_dash"}`.
+`type` is `string`, `number` or `bool`; a limit that is not set is `null`.
+`parallel` says whether a second run may be approved while one is running.
+`definition` is a digest of the recipe's definition; it changes when the
+operator changes the recipe. With nothing listed the document is
+`{"result": null, "empty": true, "reason": "..."}`.
+
+A recipe request that is waiting cannot be withdrawn from the CLI: the
+person declines it, or it times out.
+
+### What each recipe refusal and outcome exits with
+
+A refusal when the request is filed names its code in parentheses on stderr;
+nothing was queued, nobody was asked, and `--json` prints no document. The
+others are a finished job's `outcome` and `category`.
+
+| When | Code or outcome | Exit | Meaning | What to do |
+|---|---|---|---|---|
+| before filing | a missing `--reason` or recipe name, a `--param` that is not `name=value`, a name given twice, a line break in a value | 2 | usage; no request was sent | fix the argument stderr names |
+| before filing | `params_too_large` | 30 | the parameters come to more than 16 KiB | shorten them |
+| filing | `unknown_recipe` | 30 | the daemon has no recipe of that name | `shoephone recipes` |
+| filing | `recipe_unavailable` | 3 | the recipe exists, and its runner has not listed it, so nothing can run it now | tell the person; right after a daemon restart, one retry a minute later is reasonable |
+| filing | `recipe_timeout_too_long` | 3 | the recipe's time limit is longer than the daemon will wait | tell the person; the operator must change it |
+| filing | 404 with no error document | 3 | the daemon is older than recipes, or the path is hidden | recipes cannot be used there; the other commands work |
+| filing | `busy` | 20 | another request is waiting for a verdict | wait for it; a retry is free |
+| filing | `cooldown`, `rate_capped` | 23 | the shared cooldown or hourly cap; stderr says until when | come back after that time |
+| filing | `reason_required`, `bad_request` | 30 | the daemon refused the body | fix the request |
+| done | `refused`: `param_missing`, `param_unknown`, `param_duplicate`, `param_type`, `param_constraint`, `param_leading_dash`, `param_not_ascii` | 30 | a parameter does not fit the recipe; `parameters` and stderr name it. Nobody was asked; no cooldown | fix that parameter and file again |
+| done | `refused`: `params_malformed`, `params_too_large`, `unknown_recipe`, `recipe_source_unsupported` | 30 | the runner cannot take the request as filed, or does not have that recipe | change the request, or tell the person |
+| done | `plan_failed`, any category (`plan_timeout`: no runner took the request in time) | 100 | the runner could not prepare the run. Nobody was asked; nothing ran | tell the person; the operator must fix it |
+| done | `declined`, `timed_out`, `killed` | 12 | the person's answer | do not retry |
+| done | `ran` | 0 | the command exited 0 | read `fields` |
+| done | `recipe_failed`: `exit_status`, `timeout`, `signal` | 103 | the approved command started and exited nonzero, ran past its time limit, or was ended by a signal. What it did before that stays done | check the real state before filing again |
+| done | `recipe_failed`, any other category (such as `recipe_changed`) | 103 | the run was approved and the runner stopped it before the command started. The approval is spent | file again if still needed; tell the person if it repeats |
+| done | `outcome_unknown` | 102 | the runner cannot say whether the command ran | check the real state before anything else; do not retry |
+| any | the daemon forgot the job, an unknown outcome, a 5xx | 22, or 102 once the job was approved | as for `trust` and `apply` | `shoephone status` first |
+
 ## Attest: a service asks the person to sign a statement
 
 Some services gate their own admin actions on the person's approval and
@@ -143,20 +254,21 @@ the hourly cap and the cooldown with SSH requests and jobs.
 | Code | Meaning | What to do |
 |---|---|---|
 | 0 | success | continue |
-| 1 | ran fine; the answer is empty (`disavow` with no window) | not an error; `set -e` will still abort, so use `\|\| true` |
+| 1 | ran fine; the answer is empty (`disavow` with no window; `recipes` with none listed) | not an error; `set -e` will still abort, so use `\|\| true` |
 | 2 | usage error | fix the argument named in stderr |
-| 3 | missing precondition | configure what stderr names: daemon address, ssh-agent, state dir |
+| 3 | missing precondition | configure what stderr names: daemon address, ssh-agent, state dir. For `run`/`recipes`: the daemon does not serve recipes, or no runner can run that one now (`recipe_unavailable`, `recipe_timeout_too_long`); tell the person |
 | 4 | daemon unreachable | check DNS, route, TLS trust, and whether the daemon is up |
 | 10 | certificate issued but not loaded into the agent | use `ssh -i <key>` as stderr says, or fix ssh-agent |
 | 11 | a person must act (no open window; the request needs approval) | run `shoephone request <host>` if the task still needs admin |
-| 12 | denied: declined, timed out, or the key does not match the window; for `trust`/`apply` also `killed` | do not retry; the person saw the request and chose |
+| 12 | denied: declined, timed out, or the key does not match the window; for `trust`/`apply`/`run` also `killed` | do not retry; the person saw the request and chose |
 | 20 | another request is pending | wait for it; a retry is free |
-| 22 | the daemon answered with an error or nonsense, or the connection failed after the request may have been sent; outcome unknown; for `trust`/`apply` also an unknown result, no result after the CLI's 8 hour backstop, or the daemon forgot the job before it was ever approved (nothing ran) | run `shoephone status` before retrying |
+| 22 | the daemon answered with an error or nonsense, or the connection failed after the request may have been sent; outcome unknown; for `trust`/`apply`/`run` also an unknown result, no result after the CLI's 8 hour backstop, or the daemon forgot the job before it was ever approved (nothing ran) | run `shoephone status` before retrying |
 | 23 | cooldown or hourly cap; stderr says until when | come back after that time |
-| 30 | permanent: unknown host or project, a malformed key, a manifest or archive the runner or daemon refused | the request itself must change; stderr names the category |
-| 100 | `plan_failed`: the Terraform plan failed; nothing was applied | read the category on stderr, fix the code or manifest, then file again |
+| 30 | permanent: unknown host, project or recipe, a malformed key, a manifest, archive or recipe parameter the runner or daemon refused | the request itself must change; stderr names the category |
+| 100 | `plan_failed`: the Terraform plan failed; nothing was applied. For `run`: the runner could not prepare the run; nobody was asked and nothing ran | read the category on stderr, fix the code or manifest, then file again; for `run`, tell the person |
 | 101 | `apply_failed`: the apply started and failed; infrastructure may be partly changed. For `trust`, the runner could not install the change and the previous trust stands | check the real state; do not blindly file the same apply again |
-| 102 | `outcome_unknown`: the runner cannot say whether the apply took effect, or the daemon no longer knows a job it had approved (it restarted) | check the real state before anything else; do not retry |
+| 102 | `outcome_unknown`: the runner cannot say whether the apply took effect or the recipe's command ran, or the daemon no longer knows a job it had approved (it restarted) | check the real state before anything else; do not retry |
+| 103 | `recipe_failed`: a recipe's run was approved and did not end with exit status 0. The command exited nonzero, ran out of time or was ended by a signal, or the runner stopped the run before the command started; `category` says which | for a command that started, check the real state before filing again |
 
 ## Output
 
@@ -167,7 +279,9 @@ document is its output.
 
 An empty result is marked in the payload
 (`{"result": null, "empty": true, "reason": "..."}`), so a caller never needs
-the exit status to learn the answer was empty. `request` and `renew` return:
+the exit status to learn the answer was empty. `trust`, `apply`, `run` and
+`recipes` have their shapes in their own sections. `request` and `renew`
+return:
 
 ```
 {"result": {"host", "serial", "valid_before", "ends_at", "certificate", "key", "in_agent"}, "empty": false}
@@ -183,6 +297,17 @@ the exit status to learn the answer was empty. `request` and `renew` return:
   another apply, and never retry it.
 - **Never retry exit 12 on `trust` or `apply` either.** A declined or timed-out
   job is the person's answer, and it adds to the cooldown.
+- **Never retry exit 12 on `run`,** for the same reason. Exit 30 on `run` is
+  different: the runner refused a parameter before anyone was asked, so fix
+  it and file again.
+- **Prefer a recipe to a window.** When `shoephone recipes` lists the
+  operation, ask for that, not for admin on the host. Say in `--reason` what
+  the run is for; the person reads it beside the exact arguments.
+- **Exit 103 is not a retry signal.** A command that started may have done
+  part of its work. Read `category` and `exit_status`, check the real state,
+  and only then decide.
+- **Do not repeat a parameter value** in your own output when it came to you
+  in confidence. The CLI never does.
 - **A trust request is rare.** The person has to read a diff of the whole
   repository. File one only after the code change is committed and reviewed,
   and say in `--reason` what changed.

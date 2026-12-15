@@ -46,6 +46,16 @@ pub fn plain_ascii(text: &str, max: usize) -> bool {
     text.len() <= max && text.bytes().all(|b| (0x20..=0x7e).contains(&b))
 }
 
+/// `text` with every [`unseen`] character replaced by `?`, so that text
+/// from another program can go on a terminal line or into an agent's
+/// context without moving the cursor, hiding or reordering what is beside
+/// it, or starting a new line.
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| if unseen(c) { '?' } else { c })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
