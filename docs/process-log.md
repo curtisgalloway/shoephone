@@ -295,3 +295,40 @@ plan's backlog, not here.
 - Fix belongs in: the `orchestrate-milestones` skill (parallel briefs
   should assign shared files by section), and the project's `AGENTS.md`
   layout.
+
+## 2026-12-14T20:45-08:00 — A limitation written where reviewers read, not where the claim was made
+
+- Chapter: M5.
+- What happened: the implementing session recorded what the runner's check
+  does not prove in the evidence file, the plan's backlog and the notebook,
+  and left the unqualified claim standing in the code's module comment,
+  `AGENTS.md` and `RUNNER.md`. The security review rated the gap between
+  the two high.
+- Cost: one high finding and three documents to correct after review.
+- Would have prevented it: on recording a limitation, search the tree for
+  the sentence it limits and qualify each place before the review.
+- Fix belongs in: the `project-plan` skill's close-out step (when a
+  limitation is added, grep for the claim it contradicts).
+
+## 2026-12-14T20:45-08:00 — A test hook that stated the result instead of moving the clock
+
+- Chapter: M5.
+- What happened: the first hook for "the wall clock went backwards" set a
+  flag after the real clock had been read, so the code that reads the
+  clock was not under test. Removing that code's handling failed nothing.
+  The temporary change found it within minutes.
+- Cost: one rewrite of the hook and one more round of temporary changes.
+- Would have prevented it: an injected clock replaces what the clock
+  returns, never what the caller concludes from it.
+- Fix belongs in: the agent's own practice.
+
+## 2026-12-14T20:45-08:00 — A banned word in a commit subject, caught before the commit
+
+- Chapter: M5.
+- What happened: the first draft of a commit subject used a word the
+  user's instructions rule out. It was caught on re-reading the message
+  file, before `git commit`.
+- Cost: none.
+- Would have prevented it: the grep for those words, already run over the
+  diff, run over the message file too.
+- Fix belongs in: the agent's own practice.

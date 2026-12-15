@@ -95,7 +95,7 @@ every milestone, and each milestone's evidence file says how it met them.
 | M3 | The runner executes a recipe in the sandbox and filters what comes back | M2 | complete ([evidence](../../evidence/M3.md)) |
 | M4a | The daemon knows recipe jobs: its configuration, the agent's and the runner's routes, the catalog, ledger lines and pushes | M1 | complete ([evidence](../../evidence/M4a.md)) |
 | M4b | A recipe runs end to end through the real runner, and the approve page shows and signs one | M4a, M3 | complete ([evidence](../../evidence/M4b.md)) |
-| M5 | The runner verifies the approver's signature itself | M4b | in progress: implementation complete, review pending ([evidence](../../evidence/M5.md)) |
+| M5 | The runner verifies the approver's signature itself | M4b | complete ([evidence](../../evidence/M5.md)) |
 | M6 | `shoephone run` and `shoephone recipes`, exit code 103, and the agent-facing docs | M4a | pending |
 | M7 | Several approved recipes run at once on the runner | M4b | pending |
 | M8 | Recipes that run from a source tree pinned by commit | M5, M7 | pending |
@@ -251,84 +251,39 @@ Limitations at completion (snapshot, M4b, `d965fa6`):
 
 ## M5 — The runner verifies the approval
 
-**Design coverage:** R3, R4.
-**Dependencies:** M4b.
-**In scope:** device public keys in the runner's configuration; the daemon
-keeping and forwarding the assertion; verification in the runner; replay
-refusal; a console command to print the keys.
-**Out of scope:** the same check for `trust` and `apply` (backlog B2).
+Outcome: for a recipe job the runner checks the approver's signature
+itself, against device keys in its own configuration, over the scope and
+runner nonce it submitted and within its own time limit, and runs nothing
+otherwise; the daemon keeps the assertion and hands it over with the
+claim; `shoephoned devices --export-keys` prints the keys. Dependencies:
+M4b.
+Status: complete. Evidence: [M5](../../evidence/M5.md). Notebook:
+[M5](../../notebook/M5.md).
 
-### Implementation steps
+Limitations at completion (snapshot, M5, `db2cc1a`):
 
-1. `shoephoned devices --export-keys`: print each enrolled device's handle
-   and public key in the form the runner's configuration takes.
-2. `src/runner/config.rs`: `[approvers.<handle>] public_key = "..."` and the
-   relying-party id.
-3. Daemon: keep the verified assertion (authenticator data, client data,
-   signature, credential id) with the approved job and return it with the
-   claim. It is not secret.
-4. New `src/runner/approval.rs`: recompute the challenge from the runner's
-   own scope and runner nonce; check the client data's challenge, type and
-   origin; check the relying-party hash and the user-presence flag; verify
-   the signature against the listed key for that credential id. Decide at
-   the start whether to call `webauthn-rs` or verify directly with the
-   primitives it brings; record the choice and why in the notebook.
-5. The runner refuses a recipe claim with no assertion or a failing one, and
-   reports `approval_unverified`. The journal records the runner nonce so a
-   nonce is used once.
-6. The test-hook approval cannot satisfy this check. Integration tests use a
-   software authenticator, as `tests/webauthn.rs` does.
-
-### Acceptance criteria
-
-- [ ] A recipe runs when a listed device approved it.
-- [ ] Each of these is refused, with its own test: no assertion; a signature
-      by an unlisted key; an assertion for a different scope; a different
-      relying party; user presence not set; an assertion replayed for a
-      second job.
-- [ ] With the daemon's approval forged (the job marked approved, no valid
-      assertion), nothing runs.
-- [ ] `trust` and `apply` still work with no approver keys configured.
-
-### Testing and review
-
-- Tests: unit tests in `approval.rs` with generated keys; integration tests.
-- Verify with: the project checks.
-- Review focus: this is the security core. Review method: `review-swarm`
-  and `/security-review`.
-
-### Session sizing
-
-Files to start: the design, `tests/webauthn.rs`, the approve handlers in
-`src/server.rs`, `src/runner/run.rs` around claim. Uncertainty: how much of
-`webauthn-rs` is usable without its ceremony state. If that investigation
-takes more than a third of the session, stop and record it as a bounded
-investigation before writing the verifier.
-
-### Evidence and findings
-
-Status: in progress. The implementation, its tests, the evidence file and
-the documents are done and committed (`recipes: M5 implementation —`
-commits on `recipes-m5`); the closing review (`review-swarm` and the
-repository's security review) is the orchestrating session's and has not
-run. The checkpoint commit comes after it. Evidence:
-[M5](../../evidence/M5.md). Notebook: [M5](../../notebook/M5.md).
-
-Limitations before review (snapshot, M5, at the last
-`recipes: M5 implementation —` commit):
-
+- The runner proves which bytes a listed device signed, not what the
+  person was shown. The web approve page is served by the daemon, so a
+  daemon under someone else's control can still get a recipe run with one
+  tap. → B32 (in front of B4), B1, B22
+- The keys the runner trusts are exported from the daemon's own device
+  file; the operator confirms each by one approval. Nothing shows a key
+  fingerprint on the device. → B35
 - A claim whose answer is lost runs nothing: the approval went with the
-  answer. → B30
-- The runner proves that a listed device signed the scope, not what the
-  person was shown. The web approve page is served by the daemon. → B32,
-  B1, B22
+  answer. Accepted for M5. → B30
 - A daemon older than this runner forwards no approval, so every recipe
   ends `approval_unverified` after the approver has tapped. `RUNNER.md`
-  says to upgrade the daemon first. Accepted.
+  gives daemon-first as the order. Accepted.
+- A recipe-configured runner upgraded without approver tables refuses
+  every recipe, and `check-config` exits 0 with a warning. Accepted.
 - The nonce record holds one job per recipe. → B33
 - User verification is not required by the runner. → B34
-- Not run: a real older daemon or runner binary; a browser or the app as
-  the approver (the tests use a software authenticator). → M9
+- A clock stepped backward on the runner while an approval is pending
+  costs that approval. By decision.
+- The daemon's refusal of a recipe approval from a device with no ES256
+  key is tested as a decision, not through such a device.
+- Not run: a real older daemon or runner binary; a browser, a hardware key
+  or the app as the approver; anything on Linux before CI. → M9
 - The same check for `trust` and `apply`. → B2
 
 ## M6 — CLI and agent-facing docs
@@ -532,11 +487,12 @@ The current obligations list.
 | B23 | The Terraform path's `orphan` in `src/runner/run.rs` journals a claim for an approval it has no plan for and, when the claim's answer is lost, returns with nothing pending and the entry open. If the claim did arrive, that project's journal stays `claimed` until the runner restarts and refuses every later claim for the project. M4b's review found this shape in the new recipe copy (S-F3) and fixed it there (`settle_orphans`); the Terraform path was left alone because rollout rule 5 forbids changing how a Terraform job moves through the loop in this milestone. It needs a restart between a submit and its approval, then a lost claim reply. Decide whether to give `orphan` the same settling step, with M7's loop change or M9's verification. | M4b review S-F3; orchestrator 2026-12-14 | optional: the operator decides |
 | B24 | The approver is shown each secret's reference as the secret's name, and the daemon's pending view carries it without a credential while a request waits, so an agent can read which references a recipe uses. Kept by the orchestrating session's decision (2026-12-14): a reference is not a credential, and it tells the approver which secret a run will use, which an environment variable's name does not. `RUNNER.md` and `AGENTS.md` say a reference is not private. The alternative is to show the environment variable's name. For the operator's review; M9's "Changes during the build" must record whichever stands. | M4b builder's call; orchestrator 2026-12-14 | open, operator's decision, not blocking |
 | B22 | On the approve page, a recipe's name and arguments are tied to the signed bytes, but its description and secret names are not: the definition digest covers them only on the runner, and the page cannot recompute it because it includes the program's hash. The page labels them as the daemon's word (M4b, by the orchestrating session's decision after a security review). Decide whether a later scope version should carry a digest of the display text (description and secret names) so an approver's device can check them. It would change the signed format, which M1's vectors and the approved design fix, so it is a design change. M9's "Changes during the build" must record the labeling and this open question. After M5 the runner checks the approval against its own definition digest, so a daemon that lies about a description cannot change what runs. | M4b security review; orchestrator 2026-12-14 | open, operator's decision, not blocking |
-| B30 | A recipe claim whose answer is lost on the way back runs nothing since M5: the approval travels in that answer and the daemon hands it out once, so the job ends `recipe_failed` / `approval_unverified` and the request must be made and approved again. Before M5 such a claim still ran. Decide whether the daemon should let a runner read the approval of a job it has claimed a second time (a new signed runner route; safe in principle, because the approval is not secret and the runner's nonce record spends it once) or whether one more tap after a network fault is acceptable. | M5 builder's call | open, optional: the operator decides |
+| B30 | A recipe claim whose answer is lost on the way back runs nothing since M5: the approval travels in that answer and the daemon hands it out once, so the job ends `recipe_failed` / `approval_unverified` and the request must be made and approved again. Before M5 such a claim still ran. Decide whether the daemon should let a runner read the approval of a job it has claimed a second time (a new signed runner route; safe in principle, because the approval is not secret and the runner's nonce record spends it once) or whether one more tap after a network fault is acceptable. | M5 builder's call; M5 review S-F3 | open, optional: the operator decides. Accepted for M5 by the orchestrating session, 2026-12-14: one more tap after a network fault, against a second route to an assertion ([evidence](../../evidence/M5.md#review)) |
 | B31 | `tests/common/softkey.rs` holds a copy of the software authenticator in `tests/webauthn.rs`, made so that M5 changed no line of that file. Have `tests/webauthn.rs` use the shared one. | M5 | open, optional: test-only tidying |
-| B32 | What M5 does not prove. The runner now proves that a device it lists signed exactly the scope it submitted. It cannot prove what the person was shown. The web approve page is served by the daemon, so a daemon under someone else's control can file a request of its own, have the runner submit a true scope for it, and serve a page that shows something else while the key signs that scope's challenge. An approver that is not the daemon's own page (the app, B1) recomputes the challenge from what it displays, and for a recipe the arguments are tied to the signed bytes (the description and secret names are not, B22). Until the app handles recipes, "a daemon under someone else's control can refuse work or lose results, and nothing more" holds only when the approver reads the request in something the daemon does not serve. This bears on B4 (a hosted daemon). Record it in M9's "Changes during the build". | M5 threat table | open, the operator's decision; blocks B4, not M5 |
+| B32 | What M5 does not prove. The runner now proves that a device it lists signed exactly the scope it submitted. It cannot prove what the person was shown. The web approve page is served by the daemon, so a daemon under someone else's control can file a request of its own, have the runner submit a true scope for it, and serve a page that shows something else while the key signs that scope's challenge. An approver that is not the daemon's own page (the app, B1) recomputes the challenge from what it displays, and for a recipe the arguments are tied to the signed bytes (the description and secret names are not, B22). Until the app handles recipes, "a daemon under someone else's control can refuse work or lose results, and nothing more" holds only when the approver reads the request in something the daemon does not serve. This bears on B4 (a hosted daemon). Record it in M9's "Changes during the build". | M5 threat table; M5 security review X-F1 (high) | open, the operator's decision; **stands in front of B4**: a hosted daemon, or any daemon trusted less than its runner, should not serve recipes until this is closed. The review had the claims corrected in `src/runner/approval.rs`, `AGENTS.md` and `RUNNER.md` ([evidence](../../evidence/M5.md#review)); no code closes it |
 | B33 | `state_dir/recipes/<name>/nonce.json` holds one job per recipe, like the recipe's journal. Two runs of a `parallel` recipe submitted before either is claimed would overwrite each other's record, and the first claim would end `approval_unverified`. Not reachable while the runner takes one job at a time. M7 must key the record by job when it keys the journal by job. | M5 | open, blocks M7's completion |
-| B34 | The runner accepts an approval made with user presence alone (a touch, no PIN or biometric), as the daemon does, so that a hardware key with no PIN works. Decide whether the runner should have its own stricter setting (`require_user_verification`) for recipes. | M5 builder's call | open, optional: the operator decides |
+| B34 | The runner accepts an approval made with user presence alone (a touch, no PIN or biometric), as the daemon does, so that a hardware key with no PIN works. Decide whether the runner should have its own stricter setting (`require_user_verification`) for recipes. | M5 builder's call; M5 security review X-F4 | open, optional: the operator decides |
+| B35 | Nothing shows a device's credential id or key fingerprint on the device itself, so an operator cannot compare an exported `[approvers.<handle>]` table with the device before pasting it. `shoephoned devices --export-keys` reads the daemon's own device file, so a daemon host compromised before the export can get a key of its own pasted into the runner's configuration. Today's check is after the paste: one approval per device and the runner's log line naming the table that verified it, and one table per device held (`RUNNER.md`, "Approver keys"). Have the app or the approve page show the credential id and a fingerprint of the public key at enrollment, and have `--export-keys` and `check-config` print the same fingerprint per table. | M5 security review X-F3 | open, the operator's decision, not blocking |
 
 ## Next session
 
@@ -564,10 +520,11 @@ The current obligations list.
   between them.
 - Resume action: once `recipes-m4b` is merged, begin M5 on a new branch
   `recipes-m5` from `origin/main`.
-- M5 (added by the M5 session, 2026-12-14): implementation complete on
-  `recipes-m5`, review pending; see the M5 section's status block and the
-  [M5 evidence](../../evidence/M5.md). New backlog items B30 to B34; B33
-  binds M7. M8 inherits: the signed scope's `tree` is already part of what
+- M5 (added by the M5 session, 2026-12-14): complete on `recipes-m5`,
+  reviewed (`review-swarm`, full tier, and a dedicated security review;
+  13 findings, see the [M5 evidence](../../evidence/M5.md#review)). The
+  orchestrating session rechecks the fixes and lands the branch. New
+  backlog items B30 to B35; B33 binds M7; B32 stands in front of B4. M8 inherits: the signed scope's `tree` is already part of what
   the runner verifies (`runner::approval` takes the whole scope), and
   `run_claimed_recipe` still refuses a scope with a tree after the check.
 - Read first for M5: the design; this plan's Conventions, Rollout rules and
