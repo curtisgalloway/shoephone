@@ -57,7 +57,8 @@ pub enum Push {
     Trusted,
     /// A runner began reviewing a trust or planning an apply.
     PlanStarted,
-    /// A trust or apply ended without a scope for the approver.
+    /// A trust, apply or recipe request ended without a scope for the
+    /// approver.
     PlanRefused,
     /// A plan was applied.
     Applied,
@@ -65,13 +66,14 @@ pub enum Push {
     ApplyFailed,
     /// A claimed job may have run; the daemon cannot say how it ended.
     OutcomeUnknown,
-    /// A trust or apply request was filed. Silent on purpose: nobody is
-    /// asked until the plan is ready, and `TrustWaiting` or `ApplyWaiting`
-    /// says so then.
+    /// A trust, apply or recipe request was filed. Silent on purpose:
+    /// nobody is asked until the plan or the command is ready, and
+    /// `TrustWaiting`, `ApplyWaiting` or `RecipeWaiting` says so then.
     JobRequested,
-    /// The approver approved a trust or apply.
+    /// The approver approved a trust, an apply or a recipe.
     JobApproved,
-    /// A trust or apply was cancelled from the page.
+    /// A trust or apply was cancelled from the page. (Nothing cancels a
+    /// recipe request this way yet.)
     JobKilled,
     /// A runner began checking a recipe request.
     RecipeStarted,

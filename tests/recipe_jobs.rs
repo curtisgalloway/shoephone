@@ -367,87 +367,97 @@ fn apply_pair(project: &str) -> (Value, Value) {
     (scope, display)
 }
 
+/// A signed runner call that must succeed; its body, exactly as received,
+/// is added to `seen`.
+async fn seen_post(rig: &Rig, seen: &mut Vec<String>, path: &str, body: Value) -> Value {
+    let job = body["id"].as_u64();
+    let reply = rig.post(path, body, job).await;
+    let text = String::from_utf8(reply.body.clone()).unwrap();
+    assert_eq!(reply.http, 200, "{path}: {text}");
+    seen.push(text);
+    reply.json()
+}
+
+/// An agent-side call that must succeed; its body, exactly as received, is
+/// added to `seen`.
+async fn seen_call(
+    s: &Setup,
+    seen: &mut Vec<String>,
+    method: &'static str,
+    path: &str,
+    body: Option<Value>,
+) -> Value {
+    let reply = call(&s.base, method, path, body).await;
+    assert_eq!(reply.http, 200, "{path}: {}", reply.text);
+    seen.push(reply.text.clone());
+    reply.json()
+}
+
 /// A trust and then an apply of project `net`, start to finish, through a
 /// runner that sends only what a runner from before recipes sends. Returns
-/// every body the daemon answered with.
+/// the body of every reply the daemon gave on the way, each as the bytes
+/// received: the filing, each poll, submit, the pending view, the overall
+/// status, the test-hook approval, the claim, the finish and the job status,
+/// for both jobs (20 bodies).
 async fn trust_then_apply(rig: &Rig, s: &Setup) -> Vec<String> {
     use base64::Engine;
     let mut seen = Vec::new();
     let archive = base64::engine::general_purpose::STANDARD.encode(b"tar");
-    let filed = call(
-        &s.base,
-        "POST",
-        "/api/trust",
-        Some(json!({ "project": "net", "archive": archive, "reason": "mix test: trust" })),
-    )
-    .await;
-    assert_eq!(filed.http, 200, "{}", filed.text);
-    let id = filed.json()["id"].as_u64().unwrap();
-    let polled = rig.poll().await;
-    assert_eq!(
-        (&polled["id"], &polled["kind"]),
-        (&json!(id), &json!("trust"))
-    );
-    seen.push(polled.to_string());
-    let (scope, display) = trust_pair("net");
-    rig.ok(
-        "/api/runner/submit",
-        json!({ "id": id, "scope": scope, "display": display }),
-        Some(id),
-    )
-    .await;
-    seen.push(call(&s.base, "GET", "/api/pending", None).await.text);
-    approve(&s.base, id).await;
-    let claimed = rig
-        .ok("/api/runner/claim", json!({ "id": id }), Some(id))
+    let jobs = [
+        (
+            "trust",
+            "/api/trust",
+            json!({ "project": "net", "archive": archive, "reason": "mix test: trust" }),
+            trust_pair("net"),
+            "trusted",
+        ),
+        (
+            "apply",
+            "/api/apply",
+            json!({ "project": "net", "manifest": "{}", "reason": "mix test: apply" }),
+            apply_pair("net"),
+            "applied",
+        ),
+    ];
+    for (kind, path, body, (scope, display), result) in jobs {
+        let filed = seen_call(s, &mut seen, "POST", path, Some(body)).await;
+        let id = filed["id"].as_u64().unwrap();
+        let polled = seen_post(rig, &mut seen, "/api/runner/poll", json!({})).await;
+        assert_eq!((&polled["id"], &polled["kind"]), (&json!(id), &json!(kind)));
+        seen_post(
+            rig,
+            &mut seen,
+            "/api/runner/submit",
+            json!({ "id": id, "scope": scope, "display": display }),
+        )
         .await;
-    assert_eq!(claimed["kind"], "trust");
-    rig.ok(
-        "/api/runner/finish",
-        json!({ "id": id, "result": "trusted" }),
-        Some(id),
-    )
-    .await;
-    let done = status(&s.base, id).await;
-    assert_eq!(done["result"], "trusted");
-    seen.push(done.to_string());
-
-    let filed = call(
-        &s.base,
-        "POST",
-        "/api/apply",
-        Some(json!({ "project": "net", "manifest": "{}", "reason": "mix test: apply" })),
-    )
-    .await;
-    assert_eq!(filed.http, 200, "{}", filed.text);
-    let id = filed.json()["id"].as_u64().unwrap();
-    let polled = rig.poll().await;
-    assert_eq!(
-        (&polled["id"], &polled["kind"]),
-        (&json!(id), &json!("apply"))
-    );
-    seen.push(polled.to_string());
-    let (scope, display) = apply_pair("net");
-    rig.ok(
-        "/api/runner/submit",
-        json!({ "id": id, "scope": scope, "display": display }),
-        Some(id),
-    )
-    .await;
-    approve(&s.base, id).await;
-    let claimed = rig
-        .ok("/api/runner/claim", json!({ "id": id }), Some(id))
+        let pending = seen_call(s, &mut seen, "GET", "/api/pending", None).await;
+        assert_eq!(pending["job"]["id"], id);
+        let overall = seen_call(s, &mut seen, "GET", "/api/status", None).await;
+        assert_eq!(overall["job"]["id"], id);
+        seen_call(
+            s,
+            &mut seen,
+            "POST",
+            "/api/test/approve_job",
+            Some(json!({ "id": id })),
+        )
         .await;
-    assert_eq!(claimed["kind"], "apply");
-    rig.ok(
-        "/api/runner/finish",
-        json!({ "id": id, "result": "applied" }),
-        Some(id),
-    )
-    .await;
-    let done = status(&s.base, id).await;
-    assert_eq!(done["result"], "applied");
-    seen.push(done.to_string());
+        let approved = seen_post(rig, &mut seen, "/api/runner/poll", json!({})).await;
+        assert_eq!(approved["state"], "approved");
+        let claimed = seen_post(rig, &mut seen, "/api/runner/claim", json!({ "id": id })).await;
+        assert_eq!(claimed["kind"], kind);
+        seen_post(
+            rig,
+            &mut seen,
+            "/api/runner/finish",
+            json!({ "id": id, "result": result }),
+        )
+        .await;
+        let done = seen_call(s, &mut seen, "GET", &format!("/api/job/{id}"), None).await;
+        assert_eq!(done["result"], result);
+    }
+    assert_eq!(seen.len(), 20);
     seen
 }
 
@@ -475,6 +485,11 @@ async fn a_recipe_goes_from_request_to_ran_and_the_declared_field_arrives() {
     assert_eq!(queued["project"], RECIPE);
     assert_eq!(queued["state"], "queued");
     let mut agent_saw = vec![queued.to_string()];
+    // The overall status shows the unfinished job; each reading of it is
+    // kept, as received, and checked below with the rest.
+    let overall = call(&s.base, "GET", "/api/status", None).await;
+    assert_eq!(overall.json()["job"]["id"], id, "queued: {}", overall.text);
+    agent_saw.push(overall.text);
 
     // The runner gets the parameters text exactly as the agent sent it.
     let polled = rig.poll().await;
@@ -495,6 +510,14 @@ async fn a_recipe_goes_from_request_to_ran_and_the_declared_field_arrives() {
     )
     .await;
     agent_saw.push(status(&s.base, id).await.to_string());
+    let overall = call(&s.base, "GET", "/api/status", None).await;
+    assert_eq!(
+        overall.json()["job"]["state"],
+        "waiting",
+        "{}",
+        overall.text
+    );
+    agent_saw.push(overall.text);
 
     // The approver is shown the scope and what backs it.
     let pending = call(&s.base, "GET", "/api/pending", None).await.json();
@@ -530,6 +553,15 @@ async fn a_recipe_goes_from_request_to_ran_and_the_declared_field_arrives() {
         (409, "already_claimed")
     );
     assert_eq!(status(&s.base, id).await["state"], "claimed");
+    let overall = call(&s.base, "GET", "/api/status", None).await;
+    assert_eq!(
+        overall.json()["job"]["state"],
+        "claimed",
+        "{}",
+        overall.text
+    );
+    assert_eq!(overall.json()["job"]["id"], id);
+    agent_saw.push(overall.text);
 
     rig.ok(
         "/api/runner/finish",
@@ -593,8 +625,11 @@ async fn a_recipe_goes_from_request_to_ran_and_the_declared_field_arrives() {
         assert!(!body.contains("PARAMVALUE123"), "{body}");
         assert!(!body.contains("dns-zone-token"), "{body}");
     }
-    let overall = call(&s.base, "GET", "/api/status", None).await.text;
-    assert!(!overall.contains("PARAMVALUE123"), "{overall}");
+    assert_eq!(
+        agent_saw.len(),
+        7,
+        "four job statuses and three overall ones"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -896,6 +931,17 @@ async fn a_failed_recipe_reports_its_status_and_no_fields() {
             "recipe_failed without a failure",
             json!({ "id": id, "result": "recipe_failed" }),
         ),
+        (
+            "a failure with what the command printed",
+            json!({ "id": id, "result": "recipe_failed",
+                    "failure": { "category": "exit_status", "addresses": [],
+                                 "detail": "error: token SECRETVALUE9 rejected" } }),
+        ),
+        (
+            "a failure that names addresses",
+            json!({ "id": id, "result": "recipe_failed",
+                    "failure": { "category": "exit_status", "addresses": ["old-host"], "detail": "3" } }),
+        ),
     ] {
         let reply = rig.post("/api/runner/finish", body, Some(id)).await;
         assert_eq!(
@@ -1085,11 +1131,11 @@ async fn a_waiting_recipe_blocks_other_requests_and_a_decline_costs_a_cooldown()
     rig.upload(json!([entry(RECIPE, 2)])).await;
 
     let id = file_run(&s.base, RECIPE, "name=old-host\ntype=A").await;
-    // An empty reason is refused before the job exists; this one has one.
-    let mut no_reason = run_body(RECIPE, "");
-    no_reason["reason"] = json!("  ");
-    let reply = call(&s.base, "POST", "/api/run", Some(no_reason)).await;
-    // The first job holds the slot, so `busy` comes first.
+    // A second request while the first holds the slot is `busy`, whatever
+    // else is wrong with it (here, a blank reason).
+    let mut blank_reason = run_body(RECIPE, "");
+    blank_reason["reason"] = json!("  ");
+    let reply = call(&s.base, "POST", "/api/run", Some(blank_reason)).await;
     assert_eq!(reply.code(), "busy");
 
     rig.poll().await;
@@ -1146,7 +1192,7 @@ async fn a_request_body_is_bounded_and_needs_a_reason() {
         (413, "params_too_large")
     );
     // Far past the limit, the body itself is refused before it is parsed.
-    let huge = "x".repeat(MAX_PARAMS_BYTES * 4);
+    let huge = "x".repeat(MAX_PARAMS_BYTES * 8);
     let reply = call(&s.base, "POST", "/api/run", Some(run_body(RECIPE, &huge))).await;
     assert_eq!(reply.http, 413);
     let mut no_reason = run_body(RECIPE, "");
@@ -1164,6 +1210,23 @@ async fn a_request_body_is_bounded_and_needs_a_reason() {
     let polled = rig.poll().await;
     assert_eq!(polled["id"], id);
     assert_eq!(polled["params"].as_str().unwrap().len(), MAX_PARAMS_BYTES);
+    rig.ok(
+        "/api/runner/refuse",
+        json!({ "id": id, "result": "refused",
+                "failure": { "category": "params_malformed", "addresses": [], "detail": null } }),
+        Some(id),
+    )
+    .await;
+
+    // A text within the limit is accepted however its sender escaped it:
+    // every byte here takes six in the JSON body.
+    let escaped = "\u{1}".repeat(MAX_PARAMS_BYTES);
+    let body = serde_json::to_string(&run_body(RECIPE, &escaped)).unwrap();
+    assert!(body.len() > MAX_PARAMS_BYTES * 6, "{}", body.len());
+    let id = file_run(&s.base, RECIPE, &escaped).await;
+    let polled = rig.poll().await;
+    assert_eq!(polled["id"], id);
+    assert_eq!(polled["params"], escaped);
 }
 
 // ---------------------------------------------------------------------
@@ -1421,8 +1484,43 @@ async fn a_recipe_job_its_runner_refuses_ends_cleanly_with_no_cooldown() {
     assert_eq!(status(&s.base, next).await["state"], "queued");
 
     // The same for a parameter the runner will not accept, in a newer
-    // runner's own words.
+    // runner's own words. A refusal names the parameter and nothing else:
+    // one that carries free text, or a value where a name belongs, is
+    // turned away and the job stays where it was.
     rig.poll().await;
+    for (what, failure) in [
+        (
+            "free text",
+            json!({ "category": "param_constraint", "addresses": ["name"],
+                    "detail": "value PARAMVALUE123 does not match" }),
+        ),
+        (
+            "a value as an address",
+            json!({ "category": "param_constraint", "addresses": ["PARAMVALUE123"], "detail": null }),
+        ),
+        (
+            "a resource address",
+            json!({ "category": "plan_error", "addresses": ["aws_instance.web"], "detail": null }),
+        ),
+    ] {
+        for result in ["refused", "plan_failed"] {
+            let reply = rig
+                .post(
+                    "/api/runner/refuse",
+                    json!({ "id": next, "result": result, "failure": failure }),
+                    Some(next),
+                )
+                .await;
+            assert_eq!(
+                (reply.http, reply.code().as_str()),
+                (400, "bad_request"),
+                "{what}"
+            );
+        }
+    }
+    let unmoved = call(&s.base, "GET", &format!("/api/job/{next}"), None).await;
+    assert_eq!(unmoved.json()["state"], "working");
+    assert!(!unmoved.text.contains("PARAMVALUE123"), "{}", unmoved.text);
     rig.ok(
         "/api/runner/refuse",
         json!({

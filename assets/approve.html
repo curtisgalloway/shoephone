@@ -30,6 +30,7 @@
   input { font: inherit; padding: .7rem; border-radius: 10px; border: 1px solid rgba(127,127,127,.4); width: 100%; box-sizing: border-box; text-transform: uppercase; letter-spacing: .1em; }
   .band { border-radius: 8px; padding: .5rem .8rem; margin: 0 0 .8rem; font-weight: 650; color: white; }
   .band.trust { background: #6d28d9; } .band.apply { background: #0b6bcb; }
+  .band.unknown { background: #444; }
   .warn { border: 2px solid var(--no); color: var(--no); border-radius: 8px; padding: .5rem .8rem; margin: 0 0 .8rem; font-weight: 600; }
   .obligation { border-left: 4px solid #6d28d9; padding: .2rem .8rem; margin: 0 0 .8rem; font-size: .95rem; }
   pre.block .dfile { font-weight: 700; display: inline-block; border-top: 2px solid currentColor; margin-top: .4rem; padding-top: .2rem; }
@@ -601,35 +602,52 @@ let renderGen = 0;
 // current render and no approval or decline is in flight.
 let releasedGen = -1;
 function releaseJobButtons() {
-  if (releasedGen === renderGen && !busy) $('jobapprove').disabled = $('jobdecline').disabled = false;
+  if (releasedGen === renderGen && !busy) {
+    $('jobdecline').disabled = false;
+    $('jobapprove').disabled = !!(shownJob && shownJob.unknown);
+  }
 }
 function jobToSign() { return shownJob ? shownJob.job : null; }
+
+// What the page calls a job of this kind, or null for a kind it does not
+// know. A daemon newer than this page can send one; it is never shown under
+// another kind's name and never approved here.
+function jobLabels(kind) {
+  if (kind === 'trust') return {band: 'TRUST NEW CODE', cls: 'trust', heading: 'Trust new code for ', approve: 'Trust this code', button: 'trust'};
+  if (kind === 'apply') return {band: 'APPLY', cls: 'apply', heading: 'Apply to ', approve: 'Apply', button: 'ok'};
+  return null;
+}
+const UNKNOWN_KIND = 'This page does not know this kind of request and cannot approve it. Decline it, or let it expire.';
 
 function showJob(j) {
   $('job').classList.toggle('hidden', !j);
   if (!j) { shownJob = null; renderGen += 1; return; }
   const key = JSON.stringify(j);
   if (shownJob && shownJob.key === key) return;
-  shownJob = {key, job: j};
-  const gen = ++renderGen;
   const s = j.scope || {};
+  const labels = jobLabels(s.kind);
+  shownJob = {key, job: j, unknown: !labels};
+  const gen = ++renderGen;
   const trust = s.kind === 'trust';
   const band = $('jobband');
-  band.textContent = trust ? 'TRUST NEW CODE' : 'APPLY';
-  band.className = 'band ' + (trust ? 'trust' : 'apply');
-  $('jobheading').textContent = visible((trust ? 'Trust new code for ' : 'Apply to ') + s.project);
+  band.textContent = labels ? labels.band : 'UNKNOWN REQUEST';
+  band.className = 'band ' + (labels ? labels.cls : 'unknown');
+  $('jobheading').textContent = visible(labels ? labels.heading + s.project : 'A request of kind ' + String(j.kind));
   $('jobreason').textContent = visible(j.reason);
   $('jobmatch').textContent = visible(j.match_code);
   setLink($('jobcontext'), j.context);
   $('jobrequester').textContent = visible(j.requester || '(unnamed)');
   $('jobexpires').textContent = `request expires ${when(j.expires)}`;
   $('jobstatus').textContent = '';
-  $('jobapprove').textContent = trust ? 'Trust this code' : 'Apply';
-  $('jobapprove').className = trust ? 'trust' : 'ok';
+  $('jobapprove').textContent = labels ? labels.approve : 'Cannot approve here';
+  $('jobapprove').className = labels ? labels.button : 'ok';
   const body = [];
-  if (j.kind !== s.kind || j.project !== s.project) body.push(el('p', 'The request header disagrees with the signed scope. Do not approve.', 'warn'));
-  try { body.push(...(trust ? renderTrust(j) : renderApply(j))); }
-  catch (e) { body.push(el('p', 'This request cannot be displayed. Do not approve.', 'warn')); }
+  if (!labels) body.push(el('p', UNKNOWN_KIND, 'warn'));
+  else {
+    if (j.kind !== s.kind || j.project !== s.project) body.push(el('p', 'The request header disagrees with the signed scope. Do not approve.', 'warn'));
+    try { body.push(...(trust ? renderTrust(j) : renderApply(j))); }
+    catch (e) { body.push(el('p', 'This request cannot be displayed. Do not approve.', 'warn')); }
+  }
   $('jobbody').replaceChildren(...body);
   $('jobapprove').disabled = $('jobdecline').disabled = true;
   setTimeout(() => {
@@ -641,7 +659,7 @@ function showJob(j) {
 
 $('jobapprove').onclick = async () => {
   const j = jobToSign();
-  if (!j) return;
+  if (!j || shownJob.unknown) return;
   busy = true; $('jobapprove').disabled = $('jobdecline').disabled = true; $('jobstatus').textContent = 'Touch your security key…';
   try {
     const opts = await api('/api/approve/start', {id: j.id});

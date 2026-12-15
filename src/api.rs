@@ -244,7 +244,7 @@ pub struct PendingView {
     pub expires: u64,
 }
 
-/// A Terraform trust or apply waiting on the approver, inside
+/// A trust, apply or recipe job waiting on the approver, inside
 /// [`ApproverState`]. Built only from a job that is `Waiting`.
 ///
 /// `nonce`, `scope` and `display` are exposed for the same reason as in
@@ -559,6 +559,14 @@ pub struct JobStatus {
 }
 
 /// Why a job did not complete, in the runner's words.
+///
+/// For a recipe job the daemon takes a closed form only, because
+/// `GET /api/job/{id}` serves this without authentication and nothing a
+/// command printed, and no parameter value, may reach it. A refusal before
+/// the approver was asked (`refused`, `plan_failed`) may name parameters in
+/// `addresses`, each `^[a-z_][a-z0-9_]{0,63}$` and at most 32, and carries
+/// no `detail`. A `recipe_failed` carries no `addresses`, and its `detail`
+/// is absent or an exit status in decimal (`^-?[0-9]{1,11}$`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FailureView {
     /// `[a-z0-9_]{1,64}`; the daemon refuses anything else.
@@ -664,6 +672,11 @@ pub const MAX_DISPLAY_SECRETS: usize = 64;
 /// description and the secret names are covered only through the
 /// definition digest, which the approver cannot recompute, so the daemon
 /// holds them to the rules for text a person reads.
+///
+/// Every argument and every secret name is printable ASCII only (U+0020 to
+/// U+007E): no character the approver could fail to see, or read as a
+/// space, gets through. The description may hold other letters, but no
+/// control, format, blank or non-ASCII space character.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RecipeDisplay {
     #[serde(default)]

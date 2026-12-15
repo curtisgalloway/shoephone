@@ -89,7 +89,7 @@ struct Inner {
     /// The push token of each open window's Live Activity, by window id.
     /// Saved with the windows, so a restart keeps both together.
     activities: HashMap<u64, ActivityToken>,
-    /// Terraform trust and apply jobs.
+    /// Terraform trust and apply jobs, and recipe jobs.
     jobs: Jobs,
     /// The decoded archive of each trust job, by job id, for the runner to
     /// fetch. Dropped once the job leaves `Queued` and `Working`.
@@ -815,9 +815,11 @@ const TRUST_BODY_LIMIT: usize = MAX_ARCHIVE_BYTES / 3 * 4 + 4 * 1024 + 4;
 /// once JSON-escaped, so leave room for that and the other fields.
 const APPLY_BODY_LIMIT: usize = MAX_MANIFEST_BYTES * 2 + 16 * 1024;
 
-/// Request body limit for `run`: the parameters text can double in size
-/// once JSON-escaped, plus the other fields.
-const RUN_BODY_LIMIT: usize = MAX_PARAMS_BYTES * 2 + 16 * 1024;
+/// Request body limit for `run`: one byte of parameters text can take six
+/// in JSON (a control character written `\u0001`), plus the other fields.
+/// So a parameters text within [`MAX_PARAMS_BYTES`] is never refused for
+/// how its sender escaped it.
+const RUN_BODY_LIMIT: usize = MAX_PARAMS_BYTES * 6 + 16 * 1024;
 
 /// Request body limit for a runner's catalog upload.
 const CATALOG_BODY_LIMIT: usize = 1024 * 1024;
@@ -893,8 +895,13 @@ fn push_for_job(event: &JobEvent) -> Push {
     match event {
         JobEvent::Requested { .. } => Push::JobRequested,
         JobEvent::Started { kind, .. } => match *kind {
+            "trust" | "apply" => Push::PlanStarted,
             "recipe" => Push::RecipeStarted,
-            _ => Push::PlanStarted,
+            other => {
+                // `JobKind::name` returns only the three above.
+                debug_assert!(false, "unknown job kind {other:?}");
+                Push::PlanStarted
+            }
         },
         JobEvent::Waiting { kind, .. } => match *kind {
             "trust" => Push::TrustWaiting,
@@ -1250,7 +1257,9 @@ fn too_large(code: &str, what: &str) -> Fail {
 
 /// File a job and keep what goes beside it. `archive` is the decoded trust
 /// archive, if any. The id is taken only once the job is accepted, so a
-/// refusal does not burn one.
+/// refusal does not burn one. `check` runs first, under the lock the job is
+/// filed under; a refusal from it files nothing.
+#[allow(clippy::too_many_arguments)]
 fn file_job(
     d: &Daemon,
     project: &str,
@@ -1259,6 +1268,7 @@ fn file_job(
     reason: &str,
     requester: &str,
     context: Option<&str>,
+    check: impl FnOnce(&Inner, &Policy) -> Result<(), Fail>,
 ) -> Result<(Job, u64), Fail> {
     let now = now();
     let policy = d.config.policy();
@@ -1267,6 +1277,9 @@ fn file_job(
         context: clean_context(context),
     };
     d.audited(|inner| {
+        // Under the same lock as the filing, so what `check` saw cannot
+        // change before the job exists.
+        check(inner, &policy)?;
         inner.jobs.tick(now, inner.grants.gate_mut(), &policy);
         prune_jobs(inner, now);
         let id = inner.grants.next_id();
@@ -1424,6 +1437,7 @@ async fn trust(State(d): App, Json(body): Json<TrustBody>) -> Reply<JobReply> {
         &body.reason,
         &body.requester,
         body.context.as_deref(),
+        |_, _| Ok(()),
     )?;
     Ok(Json(JobReply {
         id: job.id,
@@ -1448,6 +1462,7 @@ async fn apply(State(d): App, Json(body): Json<ApplyBody>) -> Reply<JobReply> {
         &body.reason,
         &body.requester,
         body.context.as_deref(),
+        |_, _| Ok(()),
     )?;
     Ok(Json(JobReply {
         id: job.id,
@@ -1516,6 +1531,7 @@ async fn run(State(d): App, Json(body): Json<RunBody>) -> Reply<JobReply> {
     if body.params.len() > MAX_PARAMS_BYTES {
         return Err(too_large("params_too_large", "the parameters text"));
     }
+    let recipe = body.recipe.clone();
     let (job, expires) = file_job(
         &d,
         &body.recipe,
@@ -1526,6 +1542,9 @@ async fn run(State(d): App, Json(body): Json<RunBody>) -> Reply<JobReply> {
         &body.reason,
         &body.requester,
         body.context.as_deref(),
+        // Checked again where the job is filed: a catalog upload between
+        // the check above and here may have unlisted the recipe.
+        |inner, policy| recipe_entry(&d, inner, policy, &recipe).map(|_| ()),
     )?;
     Ok(Json(JobReply {
         id: job.id,
@@ -2849,11 +2868,74 @@ fn check_consistency(scope: &JobScopeWire, display: &DisplayWire) -> Result<(), 
     Ok(())
 }
 
-/// True for one line of text a person can read safely: no control,
-/// invisible or text-direction character, and at most `max` characters.
-/// Empty is allowed.
+/// True for a character a reader may not see, may take for a space, or
+/// that changes how its neighbors are laid out: every control character,
+/// every white-space character but the plain space (which takes in the
+/// space separators and the line and paragraph separators), the Unicode
+/// format characters (category Cf, listed by range), the combining
+/// grapheme joiner, and the letters that render blank.
+fn unseen(c: char) -> bool {
+    c.is_control()
+        || (c.is_whitespace() && c != ' ')
+        || matches!(c,
+            '\u{ad}' | '\u{34f}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}'
+            | '\u{890}'..='\u{891}' | '\u{8e2}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0000}'..='\u{e0fff}')
+}
+
+/// True for one line of text a person can read safely: nothing [`unseen`],
+/// and at most `max` characters. Empty is allowed. Used only for what a
+/// recipe job shows (a catalog, a display's description, a run report); the
+/// Terraform display keeps its own rules.
 fn readable(text: &str, max: usize) -> bool {
-    text.chars().count() <= max && !text.chars().any(crate::runner::tree::is_hostile_char)
+    text.chars().count() <= max && !text.chars().any(unseen)
+}
+
+/// True for text of printable ASCII only (U+0020 to U+007E), at most `max`
+/// bytes. The rule for what the approver reads and the daemon cannot clean
+/// up or tie to a digest character by character: a recipe's arguments and
+/// its secret names. An allowed set, not a list of what to refuse, so no
+/// look-alike or invisible character can be missing from it.
+fn plain_ascii(text: &str, max: usize) -> bool {
+    text.len() <= max && text.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
+
+/// Hold a recipe job's failure to a closed form before it is kept: it is
+/// served without authentication by `GET /api/job/{id}`, and nothing a
+/// command printed, and no parameter value, may reach it, whatever the
+/// runner sent. A refusal before the approver was asked (`ended` false)
+/// may name parameters, as the runner's own checks do, and carries no
+/// detail. A failed run (`ended` true) names nothing, and its detail is
+/// absent or an exit status in decimal.
+fn check_recipe_failure(f: &Failure, ended: bool) -> Result<(), Fail> {
+    if ended {
+        if !f.addresses.is_empty() {
+            return Err(bad_request("a failed recipe run names no addresses"));
+        }
+        let status = |d: &str| {
+            let digits = d.strip_prefix('-').unwrap_or(d);
+            (1..=11).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit())
+        };
+        if f.detail.as_deref().is_some_and(|d| !status(d)) {
+            return Err(bad_request(
+                "a failed recipe run's detail is an exit status or absent",
+            ));
+        }
+    } else {
+        if f.addresses.len() > 32 || !f.addresses.iter().all(|a| plain_name(a)) {
+            return Err(bad_request(
+                "a recipe refusal names only parameters, by plain name",
+            ));
+        }
+        if f.detail.is_some() {
+            return Err(bad_request("a recipe refusal carries no detail"));
+        }
+    }
+    Ok(())
 }
 
 /// `^[a-z_][a-z0-9_]{0,63}$`: the runner's rule for a parameter or result
@@ -2868,9 +2950,9 @@ fn plain_name(name: &str) -> bool {
 
 /// Check what the approver will read for a recipe. The arguments are tied to
 /// the signed scope by their digest, so they cannot be cleaned up here; an
-/// argument that could mislead a reader is refused instead. The description
-/// and the secret names are signed over only through the definition digest,
-/// so they are held to the same rule.
+/// argument that is not printable ASCII is refused instead, and so is such
+/// a secret name. The description is the operator's own text and may hold
+/// other letters, but nothing [`unseen`].
 fn check_recipe_display(shown: &RecipeDisplay) -> Result<(), Fail> {
     if !readable(&shown.description, 200) {
         return Err(inconsistent("a recipe display has an unusable description"));
@@ -2881,7 +2963,7 @@ fn check_recipe_display(shown: &RecipeDisplay) -> Result<(), Fail> {
     if shown
         .args
         .iter()
-        .any(|a| a.len() > MAX_DISPLAY_ARG_BYTES || !readable(a, MAX_DISPLAY_ARG_BYTES))
+        .any(|a| !plain_ascii(a, MAX_DISPLAY_ARG_BYTES))
     {
         return Err(inconsistent("a recipe display has an unusable argument"));
     }
@@ -2893,7 +2975,7 @@ fn check_recipe_display(shown: &RecipeDisplay) -> Result<(), Fail> {
     if shown
         .secrets
         .iter()
-        .any(|s| s.is_empty() || !readable(s, 256))
+        .any(|s| s.is_empty() || !plain_ascii(s, 256))
     {
         return Err(inconsistent("a recipe display has an unusable secret name"));
     }
@@ -3196,6 +3278,14 @@ async fn runner_refuse(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<
     };
     let now = now();
     d.with(|inner| {
+        if inner
+            .jobs
+            .job(now, req.id)
+            .is_some_and(|j| matches!(j.kind, JobKind::Recipe { .. }))
+            && let JobResult::Refused(f) | JobResult::PlanFailed(f) = &result
+        {
+            check_recipe_failure(f, false)?;
+        }
         inner
             .jobs
             .refuse(now, inner.grants.gate_mut(), &runner, req.id, result)?;
@@ -3243,7 +3333,11 @@ async fn runner_finish(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<
         ("apply_failed", Some(f)) => JobResult::ApplyFailed(failure_from_view(f)?),
         ("apply_failed", None) => return Err(bad_request("apply_failed needs a failure")),
         ("ran", _) => JobResult::Ran,
-        ("recipe_failed", Some(f)) => JobResult::RecipeFailed(failure_from_view(f)?),
+        ("recipe_failed", Some(f)) => {
+            let failure = failure_from_view(f)?;
+            check_recipe_failure(&failure, true)?;
+            JobResult::RecipeFailed(failure)
+        }
         ("recipe_failed", None) => return Err(bad_request("recipe_failed needs a failure")),
         (other, _) => return Err(bad_request(format!("unknown result {other:?}"))),
     };
@@ -4018,6 +4112,80 @@ mod tests {
         assert!(!with(&|s| s.args = vec!["x".into(); MAX_DISPLAY_ARGS]));
         // An empty argument is a real argument and is allowed.
         assert!(!with(&|s| s.args.push(String::new())));
+    }
+
+    #[test]
+    fn an_argument_or_secret_name_is_printable_ascii_only() {
+        let ok = recipe_shown(&["--name", "old-host", "a b~!", ""]);
+        check_recipe_display(&ok).unwrap();
+        // Characters a reader cannot see or would take for a space, none of
+        // them a control character: a no-break space, an invisible
+        // operator, a deprecated format character, the Mongolian vowel
+        // separator, the grapheme joiner, three blank letters, the braille
+        // blank, an annotation anchor, an ideographic space. And a plain
+        // accented letter: an argument has no need of one that outweighs
+        // telling it from its look-alikes.
+        for c in [
+            '\u{a0}', '\u{2061}', '\u{206a}', '\u{180e}', '\u{34f}', '\u{115f}', '\u{3164}',
+            '\u{ffa0}', '\u{2800}', '\u{fff9}', '\u{3000}', '\u{e9}', '\u{7f}',
+        ] {
+            let text = format!("old{c}host");
+            let mut shown = ok.clone();
+            shown.args.push(text.clone());
+            assert!(check_recipe_display(&shown).is_err(), "argument {c:?}");
+            let mut shown = ok.clone();
+            shown.secrets.push(text.clone());
+            assert!(check_recipe_display(&shown).is_err(), "secret {c:?}");
+            // The description may hold a letter, and nothing unseen.
+            let mut shown = ok.clone();
+            shown.description = text;
+            assert_eq!(
+                check_recipe_display(&shown).is_ok(),
+                c == '\u{e9}',
+                "description {c:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_recipe_failure_is_held_to_a_closed_form() {
+        let failure = |addresses: &[&str], detail: Option<&str>| Failure {
+            category: "exit_status".into(),
+            addresses: addresses.iter().map(|a| (*a).to_owned()).collect(),
+            detail: detail.map(str::to_owned),
+        };
+        // A failed run: no addresses; an exit status or nothing.
+        for detail in [None, Some("3"), Some("0"), Some("-1"), Some("2147483647")] {
+            check_recipe_failure(&failure(&[], detail), true).unwrap();
+        }
+        for detail in [
+            "error: token abc123 rejected",
+            "3 ",
+            "",
+            "-",
+            "+3",
+            "0x3",
+            "123456789012",
+            "timeout",
+        ] {
+            assert!(
+                check_recipe_failure(&failure(&[], Some(detail)), true).is_err(),
+                "{detail:?}"
+            );
+        }
+        assert!(check_recipe_failure(&failure(&["name"], None), true).is_err());
+        // A refusal before the approver was asked: parameter names only.
+        check_recipe_failure(&failure(&[], None), false).unwrap();
+        check_recipe_failure(&failure(&["name", "record_type"], None), false).unwrap();
+        for address in ["old-host.example", "Name", "a b", "", "9lives"] {
+            assert!(
+                check_recipe_failure(&failure(&[address], None), false).is_err(),
+                "{address:?}"
+            );
+        }
+        assert!(check_recipe_failure(&failure(&["name"], Some("3")), false).is_err());
+        assert!(check_recipe_failure(&failure(&["p"; 33], None), false).is_err());
+        check_recipe_failure(&failure(&["p"; 32], None), false).unwrap();
     }
 
     #[test]
