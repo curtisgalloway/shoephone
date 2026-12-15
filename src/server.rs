@@ -52,6 +52,7 @@ use crate::notify::{Apns, Delivery, Notifier, Push};
 use crate::runner_auth::{self, Verifier};
 use crate::scope::{self, Action, ApplyScope, BaselineStatus, Counts, RecipeScope, TrustScope};
 use crate::store::{self, Device, EnrollCode, LedgerEntry, Store, TrustRecord};
+use crate::text::{plain_ascii, readable};
 
 pub const PAGE: &str = include_str!("../assets/approve.html");
 
@@ -2868,42 +2869,6 @@ fn check_consistency(scope: &JobScopeWire, display: &DisplayWire) -> Result<(), 
     Ok(())
 }
 
-/// True for a character a reader may not see, may take for a space, or
-/// that changes how its neighbors are laid out: every control character,
-/// every white-space character but the plain space (which takes in the
-/// space separators and the line and paragraph separators), the Unicode
-/// format characters (category Cf, listed by range), the combining
-/// grapheme joiner, and the letters that render blank.
-fn unseen(c: char) -> bool {
-    c.is_control()
-        || (c.is_whitespace() && c != ' ')
-        || matches!(c,
-            '\u{ad}' | '\u{34f}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}'
-            | '\u{890}'..='\u{891}' | '\u{8e2}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
-            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
-            | '\u{feff}' | '\u{ffa0}' | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
-            | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
-            | '\u{e0000}'..='\u{e0fff}')
-}
-
-/// True for one line of text a person can read safely: nothing [`unseen`],
-/// and at most `max` characters. Empty is allowed. Used only for what a
-/// recipe job shows (a catalog, a display's description, a run report); the
-/// Terraform display keeps its own rules.
-fn readable(text: &str, max: usize) -> bool {
-    text.chars().count() <= max && !text.chars().any(unseen)
-}
-
-/// True for text of printable ASCII only (U+0020 to U+007E), at most `max`
-/// bytes. The rule for what the approver reads and the daemon cannot clean
-/// up or tie to a digest character by character: a recipe's arguments and
-/// its secret names. An allowed set, not a list of what to refuse, so no
-/// look-alike or invisible character can be missing from it.
-fn plain_ascii(text: &str, max: usize) -> bool {
-    text.len() <= max && text.bytes().all(|b| (0x20..=0x7e).contains(&b))
-}
-
 /// Hold a recipe job's failure to a closed form before it is kept: it is
 /// served without authentication by `GET /api/job/{id}`, and nothing a
 /// command printed, and no parameter value, may reach it, whatever the
@@ -2952,7 +2917,7 @@ fn plain_name(name: &str) -> bool {
 /// the signed scope by their digest, so they cannot be cleaned up here; an
 /// argument that is not printable ASCII is refused instead, and so is such
 /// a secret name. The description is the operator's own text and may hold
-/// other letters, but nothing [`unseen`].
+/// other letters, but nothing [`crate::text::unseen`] lists.
 fn check_recipe_display(shown: &RecipeDisplay) -> Result<(), Fail> {
     if !readable(&shown.description, 200) {
         return Err(inconsistent("a recipe display has an unusable description"));

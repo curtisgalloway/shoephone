@@ -7,6 +7,7 @@
 //! What the runner sends is digests, scopes, display text and failure
 //! categories. Nothing it sends carries a resolved secret.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -19,7 +20,8 @@ use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig};
 
 use crate::api::{
-    ById, FinishBody, JobScopeWire, JobStatus, MAX_ARCHIVE_BYTES, RefuseBody, RunnerJob, SubmitBody,
+    ById, CATALOG_HEADER, CATALOG_WANTED, CatalogBody, CatalogReply, FinishBody, JobScopeWire,
+    JobStatus, MAX_ARCHIVE_BYTES, RefuseBody, RunnerJob, SubmitBody,
 };
 use crate::client::{Error, decode};
 use crate::runner_auth;
@@ -46,6 +48,9 @@ pub struct RunnerClient {
     base: String,
     name: String,
     key: PrivateKey,
+    /// Whether the last poll's answer asked for this runner's recipe
+    /// catalog (see [`RunnerClient::take_catalog_wanted`]).
+    catalog_wanted: AtomicBool,
     #[cfg(any(test, feature = "test-hooks"))]
     faults: Mutex<Vec<(String, Fault)>>,
 }
@@ -92,6 +97,7 @@ impl RunnerClient {
             base: base.trim_end_matches('/').to_owned(),
             name: name.to_owned(),
             key,
+            catalog_wanted: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-hooks"))]
             faults: Mutex::new(Vec::new()),
         })
@@ -161,6 +167,18 @@ impl RunnerClient {
         body: &impl serde::Serialize,
         job: Option<u64>,
     ) -> Result<T, Error> {
+        self.post_seeing(path, body, job, |_| {})
+    }
+
+    /// [`RunnerClient::post`], handing the answer's headers to `seen` before
+    /// its body is read.
+    fn post_seeing<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &impl serde::Serialize,
+        job: Option<u64>,
+        seen: impl FnOnce(&ureq::http::HeaderMap),
+    ) -> Result<T, Error> {
         let bytes = serde_json::to_vec(body).map_err(|e| Error::Protocol(e.to_string()))?;
         let mut req = self
             .agent
@@ -169,12 +187,41 @@ impl RunnerClient {
         for (k, v) in self.headers("POST", path, &bytes, job)? {
             req = req.header(k, v);
         }
-        self.faulted(path, || decode(req.send(&bytes[..])?))
+        self.faulted(path, || {
+            let resp = req.send(&bytes[..])?;
+            seen(resp.headers());
+            decode(resp)
+        })
     }
 
-    /// `POST /api/runner/poll`: the next job for this runner, if any.
+    /// `POST /api/runner/poll`: the next job for this runner, if any. Also
+    /// notes whether the answer asked for this runner's recipe catalog; a
+    /// daemon from before recipes never sends that header.
     pub fn poll(&self) -> Result<Option<RunnerJob>, Error> {
-        self.post("/api/runner/poll", &serde_json::json!({}), None)
+        self.post_seeing(
+            "/api/runner/poll",
+            &serde_json::json!({}),
+            None,
+            |headers| {
+                let wanted = headers
+                    .get(CATALOG_HEADER)
+                    .is_some_and(|v| v.as_bytes() == CATALOG_WANTED.as_bytes());
+                self.catalog_wanted.store(wanted, Ordering::SeqCst);
+            },
+        )
+    }
+
+    /// True once after a poll whose answer carried
+    /// `shoephone-recipe-catalog: wanted`: the daemon has recipes configured
+    /// for this runner and holds no catalog from it.
+    pub fn take_catalog_wanted(&self) -> bool {
+        self.catalog_wanted.swap(false, Ordering::SeqCst)
+    }
+
+    /// `POST /api/runner/recipes`: everything this runner can run, replacing
+    /// what it sent before. A daemon from before recipes answers 404.
+    pub fn upload_catalog(&self, body: &CatalogBody) -> Result<CatalogReply, Error> {
+        self.post("/api/runner/recipes", body, None)
     }
 
     /// `GET /api/runner/archive/{id}`: a trust job's archive, at most

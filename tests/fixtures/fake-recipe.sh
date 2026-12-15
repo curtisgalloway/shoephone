@@ -21,6 +21,9 @@
 #                    and standard error
 #   flood <bytes>    writes that many bytes of "a" to descriptor 3
 #   fail <status>    writes "id=abc123" to descriptor 3, exits with <status>
+#   chatter <bytes>  writes that many bytes of "o" to standard output and as
+#                    many of "e" to standard error, then "id=abc123" to
+#                    descriptor 3
 #   hang             starts a background sleep, records its pid ("child:") and
 #                    its own ("pid:"), then waits for it (30 s)
 #
@@ -66,6 +69,11 @@ case "$mode" in
     fail)
         printf 'id=abc123\n' >&3
         exit "$3"
+        ;;
+    chatter)
+        /usr/bin/head -c "$3" /dev/zero | /usr/bin/tr '\0' o
+        /usr/bin/head -c "$3" /dev/zero | /usr/bin/tr '\0' e >&2
+        printf 'id=abc123\n' >&3
         ;;
     hang)
         /bin/sleep 30 &

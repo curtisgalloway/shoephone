@@ -26,11 +26,13 @@ use serde::Serialize;
 use ssh_key::rand_core::{OsRng, RngCore};
 use ssh_key::sha2::{Digest, Sha256};
 
+use crate::api::{CatalogRecipe, MAX_DISPLAY_ARG_BYTES, ParamView};
 use crate::job::Failure;
 use crate::runner::config::{ParamConfig, RecipeConfig, Source, valid_project_name};
 use crate::runner::exec::{hash_reader, open_regular, recipe_env_name_allowed};
 use crate::runner::schema::{self, Kind, RawVariable, Val};
 use crate::scope::{RecipeScope, clean};
+use crate::text::{plain_ascii, readable};
 
 /// Largest parameters text accepted, checked before parsing.
 pub const MAX_PARAMS_BYTES: usize = 16 * 1024;
@@ -41,6 +43,12 @@ const MAX_ENV: usize = 64;
 const MAX_RESULT_FIELDS: usize = 16;
 const MAX_DESCRIPTION_CHARS: usize = 200;
 const MAX_TEXT_CHARS: usize = 1024;
+/// Longest secret reference, in bytes: the daemon's limit on a secret name
+/// it shows the approver.
+const MAX_SECRET_NAME_BYTES: usize = 256;
+/// Most values a string parameter's `one_of` may list: the daemon's limit on
+/// a catalog entry.
+const MAX_CHOICES: usize = 64;
 /// Longest text read as a number. A safe number never needs more.
 const MAX_NUMBER_CHARS: usize = 32;
 
@@ -190,6 +198,18 @@ fn build_param(recipe: &str, name: &str, raw: &ParamConfig) -> Result<Param, Str
     if !matches!(raw.ty.as_str(), "string" | "number" | "bool") {
         return Err(bad("type must be string, number or bool"));
     }
+    // The daemon shows a parameter's pattern and choices to agents and holds
+    // them to these rules; one that broke them would have the daemon refuse
+    // this runner's whole catalog.
+    let shown = raw.pattern.iter().chain(raw.one_of.iter().flatten());
+    if raw.one_of.as_ref().is_some_and(|o| o.len() > MAX_CHOICES)
+        || shown.into_iter().any(|t| !readable(t, MAX_TEXT_CHARS))
+    {
+        return Err(bad(
+            "pattern and one_of hold at most 64 choices, each one line of at most 1024 \
+             characters with no control, invisible or blank look-alike character",
+        ));
+    }
     let variable = schema::build_variable(
         name,
         &RawVariable {
@@ -279,6 +299,15 @@ impl Param {
         if rendered.starts_with('-') && !self.allow_leading_dash {
             return Err(fail("param_leading_dash", name));
         }
+        // The approver reads every argument, and the daemon refuses a
+        // display with anything but printable ASCII in one. Refused here,
+        // by name, so the agent learns which parameter it was.
+        if !rendered.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+            return Err(fail("param_not_ascii", name));
+        }
+        if !plain_ascii(&rendered, MAX_DISPLAY_ARG_BYTES) {
+            return Err(fail("param_constraint", name));
+        }
         Ok(rendered)
     }
 }
@@ -287,9 +316,10 @@ impl Param {
 /// brace is refused, so a placeholder can never be part of an argument.
 fn template_arg(recipe: &str, element: &str) -> Result<Arg, String> {
     if !element.contains(['{', '}']) {
-        if !text_ok(element, MAX_TEXT_CHARS) {
+        if !text_ok(element, MAX_TEXT_CHARS) || !plain_ascii(element, MAX_DISPLAY_ARG_BYTES) {
             return Err(format!(
-                "recipe {recipe}: an argument is empty, too long or holds a control character"
+                "recipe {recipe}: an argument is empty, too long or holds a character that is \
+                 not printable ASCII"
             ));
         }
         return Ok(Arg::Literal(element.to_string()));
@@ -315,10 +345,16 @@ impl Recipe {
                 "recipe name {name:?} must match ^[A-Za-z0-9._-]{{1,64}}$"
             ));
         }
-        if !text_ok(&raw.description, MAX_DESCRIPTION_CHARS) {
+        // The daemon's own rule for a description (`crate::text::readable`),
+        // applied here first: it would otherwise refuse this runner's whole
+        // catalog, and every scope submitted for this recipe.
+        if !text_ok(&raw.description, MAX_DESCRIPTION_CHARS)
+            || !readable(&raw.description, MAX_DESCRIPTION_CHARS)
+        {
             return Err(format!(
                 "recipe {name}: description must be 1 to {MAX_DESCRIPTION_CHARS} characters \
-                 with no control character"
+                 with no control, invisible or blank look-alike character (a no-break space \
+                 and a variation selector are two)"
             ));
         }
         if !absolute_and_plain(&raw.program) || !text_ok(&raw.program, MAX_TEXT_CHARS) {
@@ -384,10 +420,17 @@ impl Recipe {
             }
             let ok = match source {
                 Source::Value(v) => !v.contains('\0'),
-                Source::Secret(reference) => text_ok(reference, MAX_TEXT_CHARS),
+                // The approver is shown the reference as the secret's name.
+                Source::Secret(reference) => {
+                    text_ok(reference, MAX_TEXT_CHARS)
+                        && plain_ascii(reference, MAX_SECRET_NAME_BYTES)
+                }
             };
             if !ok {
-                return Err(format!("recipe {name}: env {var} has an unusable value"));
+                return Err(format!(
+                    "recipe {name}: env {var} has an unusable value (a secret reference is at \
+                     most {MAX_SECRET_NAME_BYTES} characters of printable ASCII)"
+                ));
             }
         }
         if raw.result.len() > MAX_RESULT_FIELDS {
@@ -489,13 +532,58 @@ impl Recipe {
         self.params.keys().map(String::as_str)
     }
 
+    /// The names of the secrets the command receives, as the approver is
+    /// shown them: each distinct secret reference in `env`, sorted. Never a
+    /// value; nothing here resolves one.
+    pub fn secret_names(&self) -> Vec<String> {
+        let names: std::collections::BTreeSet<&str> = self
+            .env
+            .values()
+            .filter_map(|source| match source {
+                Source::Secret(reference) => Some(reference.as_str()),
+                Source::Value(_) => None,
+            })
+            .collect();
+        names.into_iter().map(str::to_string).collect()
+    }
+
+    /// This recipe as the runner's catalog describes it to the daemon: the
+    /// name, the description, the parameter declarations, the timeout and
+    /// the definition digest as it is now. No program path, no environment,
+    /// no secret reference. Fails as [`Recipe::definition_digest`] does.
+    pub fn catalog_entry(&self) -> Result<CatalogRecipe, Failure> {
+        Ok(CatalogRecipe {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            definition: self.definition_digest()?,
+            timeout_minutes: self.timeout_minutes,
+            params: self
+                .params
+                .iter()
+                .map(|(name, p)| ParamView {
+                    name: name.clone(),
+                    ty: p.declared.ty.clone(),
+                    pattern: p.declared.pattern.clone(),
+                    one_of: p.declared.one_of.clone(),
+                    max_len: p.declared.max_len.map(|n| n as u64),
+                    min: p.declared.min,
+                    max: p.declared.max,
+                    integer: p.declared.integer,
+                    allow_leading_dash: p.declared.allow_leading_dash,
+                })
+                .collect(),
+        })
+    }
+
     /// Checks the agent's `(name, value)` pairs against the declarations
     /// and returns the argument list. Every declared parameter must be given
     /// exactly once and nothing else may be given.
     ///
     /// Refusal categories: `param_unknown`, `param_duplicate`,
-    /// `param_missing`, `param_type`, `param_constraint` and
-    /// `param_leading_dash`. Each names the parameter and never the value.
+    /// `param_missing`, `param_type`, `param_constraint`,
+    /// `param_leading_dash` and `param_not_ascii` (an argument the approver
+    /// could not be shown safely). Each names the parameter and never the
+    /// value.
     pub fn render(&self, given: &[(String, String)]) -> Result<Vec<String>, Failure> {
         let mut values: BTreeMap<&str, &str> = BTreeMap::new();
         for (name, value) in given {
@@ -925,6 +1013,164 @@ ratio = { type = "number", allow_leading_dash = true }
             ("ratio", "1"),
         ]);
         assert_eq!(r.render(&given).unwrap_err().category, "param_constraint");
+    }
+
+    #[test]
+    fn an_argument_that_is_not_printable_ascii_is_refused_by_name() {
+        // The daemon refuses a display with such an argument, so the runner
+        // refuses the value first, with a category of its own that names
+        // the parameter and never the value.
+        let r = recipe(TYPES);
+        for bad in [
+            "caf\u{e9}",
+            "a\u{a0}b",
+            "\u{3b1}\u{3b2}",
+            "\u{4e2d}\u{6587}",
+            "\u{1f600}",
+        ] {
+            let f = r.render(&pairs(&with("free", bad))).unwrap_err();
+            assert_eq!(f.category, "param_not_ascii", "{bad:?}");
+            assert_eq!(f.addresses, ["free"], "{bad:?}");
+            assert_eq!(f.detail, None);
+        }
+        // Every printable ASCII character is allowed.
+        let all: String = (0x20u8..=0x7e).map(char::from).collect();
+        let args = r.render(&pairs(&with("free", "PLACEHOLDER"))).unwrap();
+        assert_eq!(args[0], "PLACEHOLDER");
+        let given = pairs(&[
+            ("free", &all),
+            ("count", "3"),
+            ("flag", "true"),
+            ("ratio", "0.5"),
+        ]);
+        assert_eq!(r.render(&given).unwrap()[0], all);
+    }
+
+    /// A recipe with no parameters, environment or result fields.
+    const PLAIN: &str = "description = \"A test recipe\"\nprogram = \"/opt/example/tool\"\n\
+                         args = []\nuser = \"recipe-example\"\n";
+
+    #[test]
+    fn a_definition_the_daemon_would_refuse_is_refused_at_load() {
+        // The daemon's rule for a description: nothing a reader cannot see.
+        // A no-break space and a variation selector pass the older rule
+        // (`clean`) and would have had the daemon refuse the whole catalog.
+        for bad in [
+            "Delete\u{a0}one record",
+            "Rotate logs\u{fe0f}",
+            "a\u{3000}b",
+            "a\u{2800}b",
+        ] {
+            let text = PLAIN.replace("A test recipe", bad);
+            assert!(
+                refused(&text).contains("description"),
+                "{bad:?}: {}",
+                refused(&text)
+            );
+        }
+        // Other letters are still allowed in a description.
+        Recipe::new(
+            "r",
+            &config(&PLAIN.replace("A test recipe", "Supprime un enregistrement \u{e9}")),
+        )
+        .unwrap();
+        // A literal argument and a secret reference are shown to the
+        // approver, who is shown printable ASCII only.
+        let text = PLAIN.replace("args = []", "args = [\"--caf\u{e9}\"]");
+        assert!(
+            refused(&text).contains("printable ASCII"),
+            "{}",
+            refused(&text)
+        );
+        let text = format!("{PLAIN}[env]\nTOKEN = {{ secret = \"cl\u{e9}\" }}\n");
+        assert!(
+            refused(&text).contains("secret reference"),
+            "{}",
+            refused(&text)
+        );
+        let text = format!(
+            "{PLAIN}[env]\nTOKEN = {{ secret = \"{}\" }}\n",
+            "k".repeat(257)
+        );
+        assert!(
+            refused(&text).contains("secret reference"),
+            "{}",
+            refused(&text)
+        );
+        Recipe::new(
+            "r",
+            &config(&format!(
+                "{PLAIN}[env]\nTOKEN = {{ secret = \"{}\" }}\n",
+                "k".repeat(256)
+            )),
+        )
+        .unwrap();
+        // A pattern or a choice the catalog could not carry.
+        let param = |decl: &str| {
+            PLAIN.replace("args = []", "args = [\"{p}\"]") + &format!("[params]\np = {decl}\n")
+        };
+        Recipe::new(
+            "r",
+            &config(&param("{ type = \"string\", one_of = [\"a\", \"b\"] }")),
+        )
+        .unwrap();
+        let many: Vec<String> = (0..65).map(|i| format!("\"c{i}\"")).collect();
+        let text = param(&format!(
+            "{{ type = \"string\", one_of = [{}] }}",
+            many.join(", ")
+        ));
+        assert!(refused(&text).contains("64 choices"), "{}", refused(&text));
+        let text = param("{ type = \"string\", one_of = [\"a\u{200b}b\"] }");
+        assert!(refused(&text).contains("64 choices"), "{}", refused(&text));
+        let text = param("{ type = \"string\", pattern = \"^a\u{a0}b$\" }");
+        assert!(refused(&text).contains("64 choices"), "{}", refused(&text));
+    }
+
+    #[test]
+    fn the_catalog_entry_describes_the_recipe_and_holds_no_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("tool");
+        std::fs::write(&program, b"#!/bin/sh\n").unwrap();
+        let text = DNS.replace(
+            "/usr/local/lib/shoephone-recipes/dns-record-delete",
+            &program.display().to_string(),
+        );
+        let r = recipe(&text);
+        let entry = r.catalog_entry().unwrap();
+        assert_eq!(entry.name, "dns-record-delete");
+        assert_eq!(
+            entry.description,
+            "Delete one DNS record in the example zone"
+        );
+        assert_eq!(entry.definition, r.definition_digest().unwrap());
+        assert_eq!(entry.timeout_minutes, 2);
+        let json = serde_json::to_value(&entry.params).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!([
+                { "name": "name", "type": "string", "pattern": "^[a-z0-9-]{1,40}$",
+                  "max_len": 256, "integer": false, "allow_leading_dash": false },
+                { "name": "type", "type": "string", "one_of": ["A", "AAAA", "CNAME", "TXT"],
+                  "max_len": 256, "integer": false, "allow_leading_dash": false },
+            ])
+        );
+        // No program path, no environment name, no secret reference.
+        let whole = serde_json::to_string(&entry).unwrap();
+        for absent in ["tool", "DNS_TOKEN", "dns-zone-token", "recipe-dns"] {
+            assert!(!whole.contains(absent), "{absent} in {whole}");
+        }
+        // The approver is shown the secret's name, once, sorted.
+        assert_eq!(r.secret_names(), ["dns-zone-token"]);
+        let two = recipe(&format!(
+            "{text}SECOND = {{ secret = \"dns-zone-token\" }}\nPLAIN = {{ value = \"v\" }}\nA = {{ secret = \"a-key\" }}\n"
+        ));
+        assert_eq!(two.secret_names(), ["a-key", "dns-zone-token"]);
+        // A program that cannot be read has no entry.
+        std::fs::remove_file(&program).unwrap();
+        assert_eq!(
+            r.catalog_entry().unwrap_err().category,
+            "recipe_program_unreadable"
+        );
     }
 
     #[test]

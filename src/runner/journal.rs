@@ -8,12 +8,19 @@
 //! startup: a claim or an apply with no result is reported as an unknown
 //! outcome (a trust as `runner_restarted`), and a result not yet delivered
 //! is sent again.
+//!
+//! A recipe has a journal of its own, under `state_dir/recipes/<name>/`,
+//! with the same phases: `claim` before the claim is sent, `begin_recipe`
+//! before the command starts, `report_run` with the result and its run
+//! report. A recipe claimed and never started is reported as a failed run
+//! that ran nothing; one started and never finished as an unknown outcome.
 
 use std::fs::DirBuilder;
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 
+use crate::api::RunView;
 use crate::job::Failure;
 use crate::runner::state::{self, JournalFailure, Phase, ProjectPaths, write_atomic};
 
@@ -24,10 +31,10 @@ fn invalid(what: &str) -> io::Error {
 /// What the journal says is still open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unfinished {
-    /// Claimed (or being claimed), nothing done yet. `kind` is `trust` or
-    /// `apply`.
+    /// Claimed (or being claimed), nothing done yet. `kind` is `trust`,
+    /// `apply` or `recipe`.
     Claimed { job: u64, kind: String },
-    /// Terraform apply started and never returned.
+    /// Terraform apply, or a recipe's command, started and never returned.
     Applying { job: u64 },
     /// The result is known and the daemon may not have it.
     Reporting {
@@ -122,36 +129,72 @@ impl Journal {
         }
     }
 
-    /// Records `job` (`kind` is `trust` or `apply`) as claimed. Call it
-    /// before the claim is sent.
+    /// Records `job` (`kind` is `trust`, `apply` or `recipe`) as claimed.
+    /// Call it before the claim is sent.
     pub fn claim(&self, job: u64, kind: &str) -> io::Result<()> {
         self.only(job)?;
-        self.write(job, Phase::Claimed, None, Some(kind), None)
+        self.write(job, Phase::Claimed, None, Some(kind), None, None)
     }
 
     /// Records `job` as `applying`. Call it before Terraform starts.
     pub fn begin(&self, job: u64) -> io::Result<()> {
         self.only(job)?;
-        self.write(job, Phase::Applying, None, Some("apply"), None)
+        self.write(job, Phase::Applying, None, Some("apply"), None, None)
+    }
+
+    /// Records that a recipe's command is about to start for `job`. From
+    /// here until a result is recorded, a restart cannot tell whether the
+    /// command ran, and reports an unknown outcome.
+    pub fn begin_recipe(&self, job: u64) -> io::Result<()> {
+        self.only(job)?;
+        self.write(job, Phase::Applying, None, Some("recipe"), None, None)
     }
 
     /// Records that Terraform returned for `job`, with `result` (`applied`
     /// or a failure category).
     pub fn end(&self, job: u64, result: &str) -> io::Result<()> {
         self.only(job)?;
-        self.write(job, Phase::Done, Some(result), Some("apply"), None)
+        self.write(job, Phase::Done, Some(result), Some("apply"), None, None)
     }
 
     /// Records the result to report for `job` (a finish result name) before
     /// it is sent.
     pub fn report(&self, job: u64, result: &str, failure: Option<&Failure>) -> io::Result<()> {
+        self.report_run(job, result, failure, None)
+    }
+
+    /// The run report recorded with the result that is waiting to be
+    /// delivered, if there is one. Only a recipe's result has one.
+    pub fn reported_run(&self) -> io::Result<Option<RunView>> {
+        Ok(self
+            .read()?
+            .filter(|entry| entry.phase == Phase::Reporting)
+            .and_then(|entry| entry.run))
+    }
+
+    /// [`Journal::report`], with a recipe's run report to send along. With
+    /// `run` absent the entry is exactly what `report` always wrote.
+    pub fn report_run(
+        &self,
+        job: u64,
+        result: &str,
+        failure: Option<&Failure>,
+        run: Option<&RunView>,
+    ) -> io::Result<()> {
         self.only(job)?;
         let failure = failure.map(|f| JournalFailure {
             category: f.category.clone(),
             addresses: f.addresses.clone(),
             detail: f.detail.clone(),
         });
-        self.write(job, Phase::Reporting, Some(result), None, failure)
+        self.write(
+            job,
+            Phase::Reporting,
+            Some(result),
+            None,
+            failure,
+            run.cloned(),
+        )
     }
 
     /// Closes `job`'s entry: its result was delivered or permanently
@@ -169,6 +212,7 @@ impl Journal {
             entry.result.as_deref(),
             entry.kind.as_deref(),
             None,
+            None,
         )
     }
 
@@ -179,6 +223,7 @@ impl Journal {
         result: Option<&str>,
         kind: Option<&str>,
         failure: Option<JournalFailure>,
+        run: Option<RunView>,
     ) -> io::Result<()> {
         if let Some(dir) = self.path.parent() {
             DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
@@ -189,6 +234,7 @@ impl Journal {
             result: result.map(str::to_string),
             kind: kind.map(str::to_string),
             failure,
+            run,
         };
         let bytes = serde_json::to_vec(&entry).map_err(io::Error::other)?;
         write_atomic(&self.path, &bytes)
@@ -274,6 +320,138 @@ mod tests {
         assert_eq!(j.unfinished().unwrap(), None);
         // A new job may now claim.
         j.claim(4, "apply").unwrap();
+    }
+
+    fn report_of(fields: &[(&str, &str)]) -> RunView {
+        RunView {
+            exit_status: Some(0),
+            duration_ms: 1500,
+            fields: fields
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_recipe_claim_run_and_report_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProjectPaths::for_recipe(dir.path(), "dns-record-delete").unwrap();
+        assert_eq!(
+            paths.journal_json(),
+            dir.path().join("recipes/dns-record-delete/journal.json"),
+            "a recipe's journal is not under projects/"
+        );
+        let j = Journal::new(&paths);
+        j.claim(5, "recipe").unwrap();
+        assert_eq!(
+            j.unfinished().unwrap(),
+            Some(Unfinished::Claimed {
+                job: 5,
+                kind: "recipe".into()
+            })
+        );
+        assert_eq!(j.reported_run().unwrap(), None);
+        j.begin_recipe(5).unwrap();
+        assert_eq!(
+            j.unfinished().unwrap(),
+            Some(Unfinished::Applying { job: 5 })
+        );
+        assert_eq!(read(&j).kind.as_deref(), Some("recipe"));
+        let run = report_of(&[("record_id", "abc123")]);
+        j.report_run(5, "ran", None, Some(&run)).unwrap();
+        // A restart reads the result and the run report back.
+        let again = Journal::new(&paths);
+        assert_eq!(
+            again.unfinished().unwrap(),
+            Some(Unfinished::Reporting {
+                job: 5,
+                result: "ran".into(),
+                failure: None,
+            })
+        );
+        assert_eq!(again.reported_run().unwrap(), Some(run));
+        j.close(5).unwrap();
+        assert_eq!(j.unfinished().unwrap(), None);
+        assert_eq!(j.reported_run().unwrap(), None, "gone once delivered");
+        // Another job's entry is refused while one is open.
+        j.claim(6, "recipe").unwrap();
+        assert!(j.begin_recipe(7).is_err());
+    }
+
+    /// The journal as a runner from before recipes reads it: the same
+    /// fields, without `run`.
+    #[derive(serde::Deserialize)]
+    struct OlderJournal {
+        job: String,
+        phase: state::Phase,
+        result: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        failure: Option<state::JournalFailure>,
+    }
+
+    #[test]
+    fn a_terraform_entry_is_the_bytes_it_was_and_an_older_runner_reads_a_recipe_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = ProjectPaths::new(dir.path(), "web").unwrap();
+        let j = Journal::new(&project);
+        // Each Terraform phase, byte for byte as before recipes existed.
+        j.claim(3, "apply").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&j.path).unwrap(),
+            r#"{"job":"3","phase":"claimed","result":null,"kind":"apply"}"#
+        );
+        j.begin(3).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&j.path).unwrap(),
+            r#"{"job":"3","phase":"applying","result":null,"kind":"apply"}"#
+        );
+        j.end(3, "applied").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&j.path).unwrap(),
+            r#"{"job":"3","phase":"done","result":"applied","kind":"apply"}"#
+        );
+        j.report(3, "applied", None).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&j.path).unwrap(),
+            r#"{"job":"3","phase":"reporting","result":"applied"}"#
+        );
+        let f = Failure {
+            category: "terraform_failed".into(),
+            addresses: Vec::new(),
+            detail: None,
+        };
+        j.report(3, "apply_failed", Some(&f)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&j.path).unwrap(),
+            r#"{"job":"3","phase":"reporting","result":"apply_failed","failure":{"category":"terraform_failed","addresses":[],"detail":null}}"#
+        );
+        j.close(3).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&j.path).unwrap(),
+            r#"{"job":"3","phase":"done","result":"apply_failed"}"#
+        );
+
+        // A recipe's entry, with its run report, parses as the older shape:
+        // the field that runner does not know is passed over.
+        let recipe = Journal::new(&ProjectPaths::for_recipe(dir.path(), "rotate-logs").unwrap());
+        recipe.claim(9, "recipe").unwrap();
+        recipe
+            .report_run(9, "ran", None, Some(&report_of(&[("id", "x1")])))
+            .unwrap();
+        let text = std::fs::read_to_string(&recipe.path).unwrap();
+        assert!(
+            text.contains(r#""run":{"exit_status":0,"duration_ms":1500,"fields":{"id":"x1"}}"#)
+        );
+        let older: OlderJournal = serde_json::from_str(&text).unwrap();
+        assert_eq!(older.job, "9");
+        assert_eq!(older.phase, state::Phase::Reporting);
+        assert_eq!(older.result.as_deref(), Some("ran"));
+        assert!(older.kind.is_none() && older.failure.is_none());
+        // And it is nowhere a project's journal is looked for.
+        assert!(!dir.path().join("projects/rotate-logs").exists());
     }
 
     #[test]

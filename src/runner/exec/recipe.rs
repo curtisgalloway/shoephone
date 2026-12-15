@@ -34,8 +34,8 @@ use ssh_key::sha2::{Digest, Sha256};
 
 use super::log::open_log;
 use super::sandbox::{
-    RecipeFds, hold_result_fd, launch_recipe, recipe_command, recipe_sandbox_supported,
-    run_streaming,
+    RecipeFds, Streaming, hold_result_fd, launch_recipe, recipe_command, recipe_sandbox_supported,
+    run_streaming_with,
 };
 use super::secret::{MIN_MASK_CHARS, recipe_env_name_allowed};
 use super::{
@@ -46,6 +46,7 @@ use crate::runner::POLICY_VERSION;
 use crate::runner::config::{ProjectConfig, RunnerConfig};
 use crate::runner::recipe::Recipe;
 use crate::runner::schema::{self, Kind, Val};
+use crate::text::readable;
 
 /// Largest program file a recipe may name.
 const MAX_PROGRAM_BYTES: u64 = 512 * 1024 * 1024;
@@ -60,6 +61,12 @@ pub(super) const MAX_RESULT_VALUE_CHARS: usize = 256;
 /// exited (a process it left behind can hold it) before the fields are
 /// given up.
 const RESULT_GRACE: Duration = Duration::from_secs(2);
+/// Most bytes of one run's standard output and standard error that the log keeps.
+/// A recipe's output has no known size, and a command that loops could
+/// otherwise fill the log disk for as long as its timeout. Past the limit
+/// the log gets one line saying so and the rest is read and thrown away, so
+/// the command is never held up by it.
+pub(super) const MAX_RECIPE_LOG_BYTES: u64 = 8 * 1024 * 1024;
 /// The name of the program copy in the job directory when the tests run
 /// without the sandbox.
 #[cfg(any(test, feature = "test-hooks"))]
@@ -247,8 +254,9 @@ fn secret_lines(resolved: &Resolved) -> Vec<&str> {
 /// - it is UTF-8 and reads `name=value`, split at the first `=`;
 /// - `name` is a declared result field;
 /// - `value` is at most [`MAX_RESULT_VALUE_CHARS`] characters, holds no
-///   control or text-direction character, and matches the field's whole
-///   pattern;
+///   control, invisible, blank look-alike or text-direction character (the
+///   rule the daemon holds a reported value to, [`readable`]), and matches
+///   the field's whole pattern;
 /// - `value` does not contain a resolved secret of 8 or more characters,
 ///   nor any one line of 8 or more characters of a secret that has several
 ///   lines;
@@ -299,7 +307,13 @@ pub(super) fn filter_results(
             }
             continue;
         }
-        let fits = schema::check(name, kind, &Val::Str(value.to_string())).is_ok();
+        // The second half is the daemon's own rule for a reported value
+        // (`crate::text::readable`). A value that broke it would have the
+        // daemon refuse the whole finish, and a run that succeeded would end
+        // `outcome_unknown`; it is dropped here like any value that does not
+        // fit.
+        let fits = schema::check(name, kind, &Val::Str(value.to_string())).is_ok()
+            && readable(value, MAX_RESULT_VALUE_CHARS);
         if !fits || resolved.reveals(value) || secret_lines.iter().any(|l| value.contains(l)) {
             dropped += 1;
             continue;
@@ -334,7 +348,8 @@ fn recipe_env(resolved: &Resolved) -> Vec<(String, String)> {
 /// `Err` means nothing was started. `Ok` means the command was started; its
 /// end is in the [`RecipeRun`]. A timeout kills the command's whole process
 /// group. The log is `log_dir/<recipe>/<job>.log`, root-only, and holds
-/// everything the command wrote to standard output and standard error.
+/// what the command wrote to standard output and standard error, up to
+/// [`MAX_RECIPE_LOG_BYTES`] of it.
 pub fn run_recipe(
     cfg: &RunnerConfig,
     recipe: &Recipe,
@@ -344,9 +359,19 @@ pub fn run_recipe(
     resolved: &Resolved,
 ) -> Result<RecipeRun, Failure> {
     let timeout = Duration::from_secs(u64::from(recipe.timeout_minutes()) * 60);
-    run_recipe_within(cfg, recipe, job, args, signed_definition, resolved, timeout)
+    run_recipe_capped(
+        cfg,
+        recipe,
+        job,
+        args,
+        signed_definition,
+        resolved,
+        timeout,
+        MAX_RECIPE_LOG_BYTES,
+    )
 }
 
+#[cfg(test)]
 fn run_recipe_within(
     cfg: &RunnerConfig,
     recipe: &Recipe,
@@ -355,6 +380,31 @@ fn run_recipe_within(
     signed_definition: &str,
     resolved: &Resolved,
     timeout: Duration,
+) -> Result<RecipeRun, Failure> {
+    run_recipe_capped(
+        cfg,
+        recipe,
+        job,
+        args,
+        signed_definition,
+        resolved,
+        timeout,
+        MAX_RECIPE_LOG_BYTES,
+    )
+}
+
+/// [`run_recipe`] with its two limits given: how long the command may run,
+/// and how many bytes of its output the log keeps.
+#[allow(clippy::too_many_arguments)]
+fn run_recipe_capped(
+    cfg: &RunnerConfig,
+    recipe: &Recipe,
+    job: &RecipeJob,
+    args: &[String],
+    signed_definition: &str,
+    resolved: &Resolved,
+    timeout: Duration,
+    log_cap: u64,
 ) -> Result<RecipeRun, Failure> {
     let launch = launch_recipe(recipe.user())?;
     if launch.uses_bwrap() {
@@ -422,6 +472,7 @@ fn run_recipe_within(
     });
 
     let argv: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let limits = Streaming::recipe(log_cap);
     let started = Instant::now();
     #[cfg(any(test, feature = "test-hooks"))]
     let mut spawn_tries = 0;
@@ -440,7 +491,7 @@ fn run_recipe_within(
             },
         );
         drop(env);
-        let ended = run_streaming(cmd, &mut log, timeout);
+        let ended = run_streaming_with(cmd, &mut log, timeout, &limits);
         // A file written a moment ago can fail to start with "text file
         // busy" while another thread's child still holds it open. Only the
         // run without bwrap starts a file this process wrote.
