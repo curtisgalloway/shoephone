@@ -240,3 +240,31 @@ plan's backlog, not here.
   again, before changing anything else.
 - Fix belongs in: the agent's own practice; the review's correctness arm
   already asks it.
+
+## 2026-12-14T19:55-08:00 — The plan called a file a copy, and it is not
+
+- Chapter: M6.
+- What happened: the plan's M6 scope lists "the `skills/shoephone/SKILL.md`
+  copy". The file is a separate document with a different purpose, and
+  nothing in the repository keeps the two in step. The brief had asked for
+  this to be checked before copying anything, so no time was lost.
+- Cost: about two minutes, to `diff` the two and search for anything that
+  names the path.
+- Would have prevented it: the plan naming what each file is for, not only
+  its path, when a milestone's scope lists a document.
+- Fix belongs in: the `project-plan` skill's milestone template could ask,
+  for each document in scope, whether it is written by hand or produced
+  from another file.
+
+## 2026-12-14T20:08-08:00 — A filtered test run reported a survivor that was not one
+
+- Chapter: M6.
+- What happened: to save time, the temporary-change run chose tests by a
+  list of name fragments. One test's name matched none of them, so the
+  change it guards against looked as if it had survived.
+- Cost: one extra run, about three minutes.
+- Would have prevented it: running the whole test file for each temporary
+  change (six seconds here), or checking first that the filter selects
+  every new test.
+- Fix belongs in: the agent's own practice. A survivor is checked against
+  the list of tests that ran before it is believed.

@@ -1055,10 +1055,11 @@ fn run_maps_each_outcome_to_its_exit_code() {
             103,
         ),
         ("novel", json!({ "result": "something_new" }), 22),
-        // A job of another kind where a recipe was filed is not believed.
+        // A job of another kind where a recipe was filed is not believed,
+        // even when its result is one a recipe can have.
         (
             "wrong-kind",
-            json!({ "result": "applied", "kind": "apply" }),
+            json!({ "result": "ran", "kind": "apply" }),
             22,
         ),
     ] {

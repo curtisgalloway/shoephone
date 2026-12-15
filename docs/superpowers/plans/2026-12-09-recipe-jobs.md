@@ -96,7 +96,7 @@ every milestone, and each milestone's evidence file says how it met them.
 | M4a | The daemon knows recipe jobs: its configuration, the agent's and the runner's routes, the catalog, ledger lines and pushes | M1 | complete ([evidence](../../evidence/M4a.md)) |
 | M4b | A recipe runs end to end through the real runner, and the approve page shows and signs one | M4a, M3 | complete ([evidence](../../evidence/M4b.md)) |
 | M5 | The runner verifies the approver's signature itself | M4b | pending |
-| M6 | `shoephone run` and `shoephone recipes`, exit code 103, and the agent-facing docs | M4a | pending |
+| M6 | `shoephone run` and `shoephone recipes`, exit code 103, and the agent-facing docs | M4a | implementation complete, review pending ([evidence](../../evidence/M6.md)) |
 | M7 | Several approved recipes run at once on the runner | M4b | pending |
 | M8 | Recipes that run from a source tree pinned by commit | M5, M7 | pending |
 | M9 | Final verification on Linux, and the operator-facing docs | M5, M6, M7, M8 | pending |
@@ -349,8 +349,10 @@ Small. Could share a session with M7 only if the operator says so.
 
 ### Evidence and findings
 
-Status: pending. Evidence: `docs/evidence/M6.md`. Notebook:
-`docs/notebook/M6.md`.
+Status: implementation complete, review pending (2026-12-14). The
+orchestrating session runs the closing review; the checkpoint commit and
+the limitations snapshot come after it. Evidence: [M6](../../evidence/M6.md).
+Notebook: [M6](../../notebook/M6.md).
 
 ## M7 — Several recipes at once on the runner
 
@@ -511,6 +513,9 @@ The current obligations list.
 | B23 | The Terraform path's `orphan` in `src/runner/run.rs` journals a claim for an approval it has no plan for and, when the claim's answer is lost, returns with nothing pending and the entry open. If the claim did arrive, that project's journal stays `claimed` until the runner restarts and refuses every later claim for the project. M4b's review found this shape in the new recipe copy (S-F3) and fixed it there (`settle_orphans`); the Terraform path was left alone because rollout rule 5 forbids changing how a Terraform job moves through the loop in this milestone. It needs a restart between a submit and its approval, then a lost claim reply. Decide whether to give `orphan` the same settling step, with M7's loop change or M9's verification. | M4b review S-F3; orchestrator 2026-12-14 | optional: the operator decides |
 | B24 | The approver is shown each secret's reference as the secret's name, and the daemon's pending view carries it without a credential while a request waits, so an agent can read which references a recipe uses. Kept by the orchestrating session's decision (2026-12-14): a reference is not a credential, and it tells the approver which secret a run will use, which an environment variable's name does not. `RUNNER.md` and `AGENTS.md` say a reference is not private. The alternative is to show the environment variable's name. For the operator's review; M9's "Changes during the build" must record whichever stands. | M4b builder's call; orchestrator 2026-12-14 | open, operator's decision, not blocking |
 | B22 | On the approve page, a recipe's name and arguments are tied to the signed bytes, but its description and secret names are not: the definition digest covers them only on the runner, and the page cannot recompute it because it includes the program's hash. The page labels them as the daemon's word (M4b, by the orchestrating session's decision after a security review). Decide whether a later scope version should carry a digest of the display text (description and secret names) so an approver's device can check them. It would change the signed format, which M1's vectors and the approved design fix, so it is a design change. M9's "Changes during the build" must record the labeling and this open question. After M5 the runner checks the approval against its own definition digest, so a daemon that lies about a description cannot change what runs. | M4b security review; orchestrator 2026-12-14 | open, operator's decision, not blocking |
+| B40 | `AGENTS.md`'s "Recipe jobs" row still ends "Not built yet: the runner's own check of the approver's signature, the CLI verbs, ...", and its "Build status" row still counts "the five CLI verbs plus `trust` and `apply`". M6 built the verbs and left both rows alone, because M5 was editing the "Recipe jobs" row in another branch at the same time and the row is one line. Whoever merges M5 and M6 takes "the CLI verbs" out of that sentence; the "Build status" row is M9's (its step 3). | M6 | open, to settle when M5 and M6 are both merged |
+| B41 | Exit codes M6 chose where the plan was silent, for the operator's review: `recipe_unavailable`, `recipe_timeout_too_long` and a daemon with no recipe routes exit 3 (a missing precondition), not 30 or 23; `shoephone recipes` with nothing listed exits 1; and `recipe_failed` exits 103 whether the command started and failed or the runner stopped the run before the command started (the category and a `null` exit status tell them apart). Changing any of them later changes a shipped contract, so look before the first release that has the verbs. See the M6 evidence file's builder's calls. | M6 builder's calls | open, operator's decision, not blocking |
+| B42 | `shoephone doctor` says nothing about recipes: whether the daemon serves them and how many are listed. | M6 | optional |
 
 ## Next session
 
