@@ -142,3 +142,31 @@ plan's backlog, not here.
   moment to ask what else differs.
 - Fix belongs in: the agent's own practice, and the `project-plan` skill's
   verification step (a test of "nothing leaks" must plant the leak).
+
+## 2026-12-14T18:39-08:00 — A check that tests can fail was read before its log
+
+- Chapter: M4a.
+- What happened: the script that ran fifteen temporary code changes printed
+  only the names of the failing tests. For two changes the only names were
+  executor tests with no path to the changed code, and for four more only a
+  unit test, because `cargo test` stops at the first failing binary and the
+  HTTP-level tests never ran. Both were nearly recorded as coverage.
+- Cost: one more run of six changes, and about ten minutes measuring the
+  unrelated failures (which turned out to be a real finding, backlog B18).
+- Would have prevented it: running such a script with `--no-fail-fast`, and
+  having it print each failing assertion beside the test's name.
+- Fix belongs in: the agent's own practice; the M3 entry about temporary
+  changes that prove nothing is the same lesson from the other side.
+
+## 2026-12-14T18:43-08:00 — The split into M4a and M4b was decided before the session
+
+- Chapter: M4a.
+- What happened: the orchestrating session chose the plan's safe split
+  before launching the implementer and wrote the divided criteria and
+  rollout tests into the brief. The implementing session opened the
+  notebook before its first edit this time and wrote each entry when the
+  thing happened.
+- Cost: none; this records that both changes worked. The daemon half alone
+  came to about 3,000 changed lines.
+- Would have prevented it: not applicable.
+- Fix belongs in: nowhere.

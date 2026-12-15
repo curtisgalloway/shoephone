@@ -8,6 +8,11 @@
 Plan: [recipe jobs](../superpowers/plans/2026-12-09-recipe-jobs.md#m4a--the-daemon-knows-recipe-jobs).
 Evidence: [M4a](../evidence/M4a.md).
 
+The opening and the three decisions were written at 18:23, before the
+first edit. The entries after them were written together at 18:43; each
+carries the time the thing happened, taken from the commit log and from
+the times on the run logs.
+
 ## 2026-12-14T18:23-08:00 — Opening
 
 Goal: the daemon half of M4, the plan's steps 1 to 4. The daemon reads
@@ -74,3 +79,70 @@ have changed M1's state machine and most of its tests for no gain the
 approver can see. So that a shared line is never ambiguous, the daemon now
 refuses a configuration in which a recipe and a project share a name, as
 the runner has since M3.
+
+## 2026-12-14T18:29-08:00 — Result
+
+The daemon's code compiles and the first commit is made (`f90ba76`). Three
+lines changed in the runner, which this milestone was not meant to touch:
+`FinishBody` gained a `run` field, and the runner builds that struct field
+by field in three places. Each got `run: None`. The field is left out of
+the JSON when unset, so the runner's requests and its journal are the same
+bytes as before. Two test harnesses that build a `Config` field by field
+needed one line each for the same reason.
+
+Every new field on an existing wire type (`RunnerJob.params`,
+`DisplayWire.recipe`, `JobStatus.run`, `FinishBody.run`) is skipped when
+unset. That is what lets the rule 2 test compare bodies: a Terraform job's
+messages carry no trace of recipes.
+
+## 2026-12-14T18:33-08:00 — Surprise
+
+A `trusted` result sent for a recipe job is refused `wrong_runner` (403),
+not `scope_mismatch` (400) as the test first expected. `finish_trusted`
+looks the name up as a project before it looks at the job's kind, and a
+recipe's name is no project. Read through: nothing is written before that
+refusal, so a recipe job cannot reach the trust registry. The test now
+expects 403 and also reads the registry to see it is empty. No code
+changed.
+
+## 2026-12-14T18:38-08:00 — Surprise
+
+Two of the fifteen runs failed a test in `src/runner/exec/recipe/tests.rs`,
+M3's executor, which the temporary change could not have touched. Running
+the same subset of the library tests on the unchanged tree: 3 failures in
+16 runs, a different test each time. To learn whether this milestone
+caused it, the starting revision was exported with `git archive` into a
+private directory and the same subset run there: 9 failures in 24 runs. So
+it was there before. The whole library suite passed 12 of 12 here and the
+project checks have not failed on it. Not investigated further: it is the
+runner's test code, and M4b works there. Recorded as backlog B18.
+
+Dead end avoided: the first reading of the script's output was that two
+temporary changes had been caught by executor tests, which would have been
+written down as coverage. The log showed the failing assertion was
+`run.success()` in a test with no path to the changed line.
+
+## 2026-12-14T18:39-08:00 — Result
+
+Fifteen temporary code changes, each run against the tests and reverted by
+a script that restores the file whatever happens (begun at 18:34, finished
+with the second pass at 18:39). All fifteen made a test fail. Six were first caught only by a unit test, because `cargo test` stops
+at the first failing binary, which left open whether the HTTP-level tests
+would have caught them; those six were run again against
+`tests/recipe_jobs.rs` alone and each failed there too.
+
+## 2026-12-14T18:43-08:00 — Checkpoint
+
+Implementation complete, review pending. The four project checks pass at
+`2ee835d`: 544 tests passed, none failed, one ignored. The plan shows M4
+split into M4a and M4b, the design records `parallel` and the catalog's
+two extra duties, `AGENTS.md` has a "Recipe jobs" row, and the evidence
+file has a stub where the review goes.
+
+What stands open is in the plan's backlog: B7's last placeholder (the page
+test), B9's claim-time check, B16 and the new B18 for M4b; B19, a decision
+for the operator; three more items under B1 for the approver app.
+
+Next: the orchestrating session runs the review over `2cb5d98..` this
+branch's head and returns its decisions. The checkpoint commit comes after
+that.

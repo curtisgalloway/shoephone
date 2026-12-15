@@ -262,7 +262,13 @@ as it does for projects **(builder's call)**:
 ```toml
 [recipes.dns-record-delete]
 runner = "runner-a"
+parallel = false
 ```
+
+`parallel` (recorded 2026-12-14, a builder's call made in M1) is the
+daemon's copy of the recipe's "runs may overlap" flag, off by default. The
+daemon's admission rules use this copy; the runner's definition has the
+same flag and the definition digest covers it.
 
 A request for a recipe the daemon does not list is refused before it is
 queued. The definition itself stays on the runner. So that an agent can see
@@ -271,6 +277,16 @@ each recipe's name, description and parameter declarations, with the
 definition digest. The catalog is display data. The runner alone decides
 what a recipe does, and it validates every request against its own
 definition, never the daemon's copy.
+
+Added 2026-12-14 while building the daemon's side (M4a; orchestrator's
+decisions, made in the operator's place): the catalog also carries each
+recipe's `timeout_minutes`, and it doubles as the sign that a runner can
+run the recipe at all. A recipe the daemon lists but whose runner has not
+put it in a catalog is refused before it is queued, so a runner that does
+not know recipes leaves them unavailable instead of leaving requests to
+time out. A recipe whose timeout is not below the daemon's claim lifetime
+is not listed and is refused too, because the daemon would report such a
+run `outcome_unknown` while it was still going.
 
 ### What comes back to the agent
 
