@@ -12,6 +12,7 @@ use ureq::tls::{RootCerts, TlsConfig};
 
 use crate::api::*;
 use crate::exit::Status;
+use crate::text::printable;
 
 #[derive(Debug)]
 pub enum Error {
@@ -36,8 +37,17 @@ impl fmt::Display for Error {
                 f,
                 "the daemon may have acted on this request; the outcome is unknown: {e}; check `shoephone status` before retrying"
             ),
-            Error::Daemon { reply, .. } => write!(f, "{} ({})", reply.error, reply.code),
-            Error::Protocol(e) => write!(f, "unexpected reply from daemon: {e}"),
+            // What the daemon wrote goes to a terminal: nothing in it may
+            // move the cursor or hide what is beside it.
+            Error::Daemon { reply, .. } => write!(
+                f,
+                "{} ({})",
+                printable(&reply.error),
+                printable(&reply.code)
+            ),
+            Error::Protocol(e) => {
+                write!(f, "unexpected reply from daemon: {}", printable(e))
+            }
         }
     }
 }
@@ -73,7 +83,10 @@ impl Error {
                 // The daemon knows the recipe and nothing can run it now:
                 // its runner has not listed it, or lists it with a timeout
                 // the daemon will not wait for. Neither is the request's
-                // fault, and neither clears by asking again.
+                // fault. A timeout that is too long never clears by asking
+                // again. An unlisted recipe clears only when its runner
+                // uploads a catalog that names it, which after a daemon
+                // restart happens by itself within about a minute.
                 "recipe_unavailable" | "recipe_timeout_too_long" => Status::Precondition,
                 "busy" => Status::RetryClean,
                 "cooldown" | "rate_capped" => Status::RetryLater,
@@ -332,6 +345,27 @@ mod tests {
         assert!(!daemon("unknown_host", 404).is_missing_route());
         assert!(!daemon("http_502", 502).is_missing_route());
         assert!(!Error::Unreachable("x".into()).is_missing_route());
+    }
+
+    #[test]
+    fn what_the_daemon_wrote_is_made_safe_before_it_is_shown() {
+        let refusal = Error::Daemon {
+            http: 400,
+            reply: ErrorReply {
+                code: "bad\u{1b}[2J".into(),
+                error: "gone\u{1b}[1Aand\u{202e}back\nnext".into(),
+                until: None,
+            },
+        };
+        assert_eq!(refusal.to_string(), "gone?[1Aand?back?next (bad?[2J)");
+        let nonsense = Error::Protocol("EOF: <html>\u{7}\r\n".into());
+        assert_eq!(
+            nonsense.to_string(),
+            "unexpected reply from daemon: EOF: <html>???"
+        );
+        // Plain text is left as it was.
+        let plain = daemon("busy", 409);
+        assert_eq!(plain.to_string(), " (busy)");
     }
 
     #[test]

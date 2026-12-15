@@ -18,6 +18,7 @@ use shoephone::api::{
 use shoephone::client::{Client, Error};
 use shoephone::exit::{SKILL, Status, VERSION};
 use shoephone::session::Session;
+use shoephone::text::printable;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -99,7 +100,14 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                         .map_err(|_| format!("--window {v:?}: not a number"))?,
                 );
             }
-            s if s.starts_with("--") => return Err(format!("unknown flag {s}")),
+            // `--param=name=value` is `--param name=value`.
+            s if s.starts_with("--param=") => opts.params.push(s["--param=".len()..].to_owned()),
+            // Only the flag's name is repeated: what follows an `=` may be
+            // a value the caller must not see echoed.
+            s if s.starts_with("--") => {
+                let name = s.split_once('=').map_or(s, |(name, _)| name);
+                return Err(format!("unknown flag {}", printable(name)));
+            }
             _ => opts.positional.push(a.clone()),
         }
     }
@@ -477,10 +485,10 @@ fn request(opts: &Opts, host: &str) -> Status {
     );
     eprintln!(
         "shoephone: match code {}  <- the person compares this with their phone",
-        reply.match_code
+        printable(&reply.match_code)
     );
     if !opts.json {
-        println!("match code: {}", reply.match_code);
+        println!("match code: {}", printable(&reply.match_code));
     }
     eprintln!(
         "shoephone: waiting for a verdict (up to {} min)",
@@ -592,10 +600,10 @@ fn attest(opts: &Opts, service: &str) -> Status {
     };
     eprintln!(
         "shoephone: match code {}  <- the person compares this with their phone",
-        reply.match_code
+        printable(&reply.match_code)
     );
     if !opts.json {
-        println!("match code: {}", reply.match_code);
+        println!("match code: {}", printable(&reply.match_code));
     }
     eprintln!(
         "shoephone: waiting for a verdict (up to {} min)",
@@ -1006,10 +1014,10 @@ fn apply(opts: &Opts, project: &str) -> Status {
 fn wait_for_job(opts: &Opts, client: &Client, reply: &JobReply, kind: &str) -> Status {
     eprintln!(
         "shoephone: match code {}  <- the person compares this with their phone",
-        reply.match_code
+        printable(&reply.match_code)
     );
     if !opts.json {
-        println!("match code: {}", reply.match_code);
+        println!("match code: {}", printable(&reply.match_code));
     }
     if kind == "recipe" {
         eprintln!(
@@ -1186,14 +1194,6 @@ fn param_name_ok(name: &str) -> bool {
         && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_'))
 }
 
-/// Text from the daemon, safe to put on a terminal line: every character a
-/// reader may not see becomes `?`.
-fn printable(text: &str) -> String {
-    text.chars()
-        .map(|c| if shoephone::text::unseen(c) { '?' } else { c })
-        .collect()
-}
-
 /// The parameters text `POST /api/run` carries: one `name=value` line per
 /// `--param`, in the order given. A message from here names a parameter or
 /// its position and never repeats a value, or anything that might be one.
@@ -1338,7 +1338,7 @@ fn report_recipe(opts: &Opts, job: &JobStatus) -> Status {
     let fields = job.run.as_ref().map(|r| &r.fields).unwrap_or(&no_fields);
 
     if let Some(c) = &category {
-        eprintln!("shoephone: {outcome}: {c}");
+        eprintln!("shoephone: {}: {c}", printable(outcome));
     }
     for p in &parameters {
         eprintln!("shoephone:   parameter {p}");

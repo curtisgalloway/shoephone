@@ -1487,3 +1487,142 @@ fn skill_shows_the_recipe_verbs_and_exit_103() {
         assert!(skill.contains(needle), "SKILL.md lacks {needle:?}");
     }
 }
+
+#[test]
+fn param_with_an_equals_sign_is_the_same_as_param_with_a_space() {
+    let (base, seen) = stub_daemon(|line| match line {
+        "POST /api/run" => (
+            409,
+            json!({ "code": "busy", "error": "another request is pending" }).to_string(),
+        ),
+        _ => (500, String::new()),
+    });
+    let out = shoephone(
+        &[
+            "run",
+            RECIPE,
+            "--param=name=PARAMVALUE123",
+            "--param",
+            "type=A",
+            "--param=note=",
+            "--reason",
+            "r",
+            "--daemon",
+            &base,
+        ],
+        &scratch("run-param-equals"),
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(20), "stderr: {}", text(&out.stderr));
+    assert_no_value(&out);
+    let seen = seen.lock().unwrap();
+    let body: serde_json::Value = serde_json::from_str(&seen[0].1).unwrap();
+    assert_eq!(body["params"], "name=PARAMVALUE123\ntype=A\nnote=\n");
+}
+
+#[test]
+fn a_malformed_param_written_with_an_equals_sign_repeats_no_value() {
+    let (base, seen) = stub_daemon(|_| (500, String::new()));
+    let dir = scratch("run-param-equals-bad");
+    for param in [
+        "--param=PARAMVALUE123",
+        "--param=",
+        "--param==PARAMVALUE123",
+    ] {
+        let out = shoephone(
+            &["run", RECIPE, "--reason", "r", "--daemon", &base, param],
+            &dir,
+        )
+        .output()
+        .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{param}: {}", text(&out.stderr));
+        assert!(text(&out.stderr).contains("--param number 1"), "{param}");
+        assert_no_value(&out);
+    }
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn an_unknown_flag_is_named_without_what_follows_its_equals_sign() {
+    let dir = scratch("unknown-flag");
+    for flag in [
+        "--params=name=PARAMVALUE123",
+        "--token=PARAMVALUE123",
+        "--bogus=\u{1b}[2JPARAMVALUE123",
+    ] {
+        let out = shoephone(&["status", flag], &dir).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{flag}");
+        let err = text(&out.stderr);
+        let name = flag.split('=').next().unwrap();
+        assert_eq!(
+            err,
+            format!("shoephone: unknown flag {name}; try --skill\n")
+        );
+        assert_no_value(&out);
+    }
+    // A flag with no `=` is named whole, as before.
+    let out = shoephone(&["status", "--bogus"], &dir).output().unwrap();
+    assert_eq!(
+        text(&out.stderr),
+        "shoephone: unknown flag --bogus; try --skill\n"
+    );
+}
+
+#[test]
+fn a_refusal_and_a_match_code_from_the_daemon_cannot_move_the_cursor() {
+    // The refusal's text and code, on the path every verb's failure takes.
+    let (base, _seen) = stub_daemon(|_| {
+        (
+            400,
+            json!({ "code": "bad\u{1b}[2J", "error": "gone\u{1b}[1Aand\u{202e}back" }).to_string(),
+        )
+    });
+    for args in [run_args(&base, &[]), vec!["status", "--daemon", &base]] {
+        let out = shoephone(&args, &scratch("hostile-refusal"))
+            .output()
+            .unwrap();
+        let err = text(&out.stderr);
+        assert!(
+            err.contains("gone?[1Aand?back (bad?[2J)"),
+            "{args:?}: {err}"
+        );
+        assert!(
+            !err.contains('\u{1b}') && !err.contains('\u{202e}'),
+            "{err}"
+        );
+    }
+    // The match code, on stderr and on stdout, and an outcome the CLI does
+    // not know, printed beside a failure's category.
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let filed = AtomicBool::new(false);
+    let (base, _seen) = stub_daemon(move |line| {
+        if line == "POST /api/run" && !filed.swap(true, Ordering::SeqCst) {
+            return (
+                200,
+                json!({ "id": 7, "match_code": "AB\u{1b}[2J-CD", "expires": 0 }).to_string(),
+            );
+        }
+        (
+            200,
+            json!({
+                "id": 7, "project": RECIPE, "kind": "recipe", "state": "done",
+                "result": "ran\u{1b}[2J\u{202e}",
+                "failure": { "category": "exit_status", "addresses": [], "detail": "1" },
+            })
+            .to_string(),
+        )
+    });
+    let out = shoephone(&run_args(&base, &[]), &scratch("hostile-job"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(22), "stderr: {}", text(&out.stderr));
+    let (stdout, err) = (text(&out.stdout), text(&out.stderr));
+    assert_eq!(stdout, "match code: AB?[2J-CD\n");
+    assert!(err.contains("match code AB?[2J-CD"), "{err}");
+    assert!(err.contains("shoephone: ran?[2J?: exit_status"), "{err}");
+    for raw in ['\u{1b}', '\u{202e}'] {
+        assert!(!stdout.contains(raw) && !err.contains(raw), "{err}");
+    }
+    assert_no_value(&out);
+}

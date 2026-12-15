@@ -142,7 +142,8 @@ fits, because admin on a host is the wider grant.
   exits 1.
 - `shoephone run <recipe> [--param name=value ...] --reason "..."` files one
   run. Give every declared parameter exactly once; there are no defaults and
-  no positional parameters. The value is everything after the first `=`, may
+  no positional parameters. `--param=name=value` is the same as
+  `--param name=value`. The value is everything after the first `=`, may
   be empty, and may not hold a line break. A `string` must fit its `pattern`
   or be `one_of` the listed values, a `number` must fit `min`, `max` and
   `integer`, a `bool` is `true` or `false`. Every value must be printable
