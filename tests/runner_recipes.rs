@@ -34,7 +34,7 @@ use shoephone::runner::config::{
     ApprovalConfig, ApproverConfig, ProjectConfig, RecipeConfig, RunnerConfig, Source,
 };
 use shoephone::runner::exec;
-use shoephone::runner::journal::{Journal, Unfinished};
+use shoephone::runner::journal::{Journal, Unfinished, recipe_job_ids};
 use shoephone::runner::run::Runner;
 use shoephone::runner::state::ProjectPaths;
 use shoephone::runner_auth;
@@ -97,6 +97,7 @@ fn approval_table() -> ApprovalConfig {
         origins: vec!["http://localhost".into()],
         allow_synced_credentials: false,
         max_age_minutes: 15,
+        max_running_recipes: 4,
     }
 }
 
@@ -361,8 +362,28 @@ impl Fx {
         std::fs::read_to_string(self.root.join("secret-calls")).unwrap_or_default()
     }
 
-    fn recipe_journal(&self) -> Journal {
-        Journal::new(&ProjectPaths::for_recipe(&self.cfg.state_dir, RECIPE).unwrap())
+    /// The recipe's journals: one per job since several recipes run at
+    /// once (M7), and the single one a runner from before that kept.
+    fn recipe_journal(&self) -> RecipeJournals {
+        RecipeJournals {
+            recipe: ProjectPaths::for_recipe(&self.cfg.state_dir, RECIPE).unwrap(),
+            state_dir: self.cfg.state_dir.clone(),
+        }
+    }
+
+    /// The jobs of the recipe that have a state directory now.
+    fn recipe_jobs(&self) -> Vec<u64> {
+        let recipe = ProjectPaths::for_recipe(&self.cfg.state_dir, RECIPE).unwrap();
+        let (ids, stray) = recipe_job_ids(&recipe).unwrap();
+        assert!(stray.is_empty(), "{stray:?}");
+        ids
+    }
+
+    /// The state directory of the one job of the recipe that has one now.
+    fn recipe_job(&self) -> ProjectPaths {
+        let ids = self.recipe_jobs();
+        assert_eq!(ids.len(), 1, "one job has state: {ids:?}");
+        ProjectPaths::for_recipe_job(&self.cfg.state_dir, RECIPE, ids[0]).unwrap()
     }
 
     fn recipe_log(&self, id: u64) -> String {
@@ -470,6 +491,54 @@ impl Fx {
     }
 }
 
+/// What the tests read of the recipe's journals. An entry is looked for in
+/// every job's journal and in the one a runner from before M7 kept; the
+/// tests that write an entry by hand write that older one, as such a runner
+/// would have left it, so they also show that it is still recovered.
+struct RecipeJournals {
+    recipe: ProjectPaths,
+    state_dir: PathBuf,
+}
+
+impl RecipeJournals {
+    fn all(&self) -> Vec<Journal> {
+        let (ids, _) = recipe_job_ids(&self.recipe).unwrap();
+        let mut all = vec![Journal::new(&self.recipe)];
+        for id in ids {
+            let job = ProjectPaths::for_recipe_job(&self.state_dir, RECIPE, id).unwrap();
+            all.push(Journal::new(&job));
+        }
+        all
+    }
+
+    /// The first open entry in any of them.
+    fn unfinished(&self) -> std::io::Result<Option<Unfinished>> {
+        for journal in self.all() {
+            if let Some(open) = journal.unfinished()? {
+                return Ok(Some(open));
+            }
+        }
+        Ok(None)
+    }
+
+    fn reported_run(&self) -> std::io::Result<Option<shoephone::api::RunView>> {
+        for journal in self.all() {
+            if let Some(run) = journal.reported_run()? {
+                return Ok(Some(run));
+            }
+        }
+        Ok(None)
+    }
+
+    fn claim(&self, job: u64, kind: &str) -> std::io::Result<()> {
+        Journal::new(&self.recipe).claim(job, kind)
+    }
+
+    fn begin_recipe(&self, job: u64) -> std::io::Result<()> {
+        Journal::new(&self.recipe).begin_recipe(job)
+    }
+}
+
 fn write_tool(root: &Path, text: &str) {
     use std::os::unix::fs::PermissionsExt;
     let tool = root.join("tool");
@@ -477,20 +546,35 @@ fn write_tool(root: &Path, text: &str) {
     std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// One pass of the loop.
+/// One pass of the loop, and then the end of whatever recipe that pass
+/// started: since M7 a claimed recipe runs on a worker thread and its
+/// result is sent at the start of the next pass. `test_hooks_settle` waits
+/// for the worker and does that sending, without polling again.
 async fn step(mut runner: Runner) -> Runner {
     blocking(move || {
         runner.step().unwrap();
+        runner.test_hooks_settle().unwrap();
         runner
     })
     .await
 }
 
-/// One pass of the loop, returning what it returned.
+/// [`step`], returning what the pass returned, or what sending the results
+/// of the recipes it started returned.
 async fn try_step(mut runner: Runner) -> (Runner, Result<(), String>) {
     blocking(move || {
-        let r = runner.step();
+        let r = runner.step().and_then(|()| runner.test_hooks_settle());
         (runner, r)
+    })
+    .await
+}
+
+/// One pass of the loop and nothing more: a recipe it started is left
+/// running on its worker.
+async fn pass(mut runner: Runner) -> Runner {
+    blocking(move || {
+        runner.step().unwrap();
+        runner
     })
     .await
 }
@@ -625,10 +709,11 @@ async fn a_recipe_runs_from_request_to_ran_and_the_declared_field_arrives() {
             .state_dir
             .join("recipes")
             .join(RECIPE)
-            .join("journal.json")
-            .is_file(),
-        "the recipe's journal is its own"
+            .join("jobs")
+            .is_dir(),
+        "the recipe's journals are its own, one directory per job"
     );
+    assert!(fx.recipe_jobs().is_empty(), "and the job's is gone with it");
     assert!(!fx.cfg.state_dir.join("projects").join(RECIPE).exists());
     fx.assert_no_job_dirs();
 }
@@ -1243,25 +1328,20 @@ async fn the_start_is_journaled_before_the_command_runs() {
     // already say the command started, so that a runner that dies now
     // reports an unknown outcome and not "nothing ran".
     let mut fx = Fx::new("begin", true, true).await;
-    let journal = fx
-        .cfg
-        .state_dir
-        .join("recipes")
-        .join(RECIPE)
-        .join("journal.json");
+    // The job's journal is in a directory named for the job, as the job
+    // directory the command runs in is.
+    let jobs = fx.cfg.state_dir.join("recipes").join(RECIPE).join("jobs");
     fx.cfg.recipes.insert(
         RECIPE.to_string(),
         recipe_table(
             &fx.root,
-            &format!(
-                "JOURNAL = {{ value = {:?} }}\n",
-                journal.display().to_string()
-            ),
+            &format!("JOBS = {{ value = {:?} }}\n", jobs.display().to_string()),
         ),
     );
     write_tool(
         &fx.root,
-        "#!/bin/sh\nprintf 'journal:' >> \"$RECORD\"\n/bin/cat \"$JOURNAL\" >> \"$RECORD\"\n",
+        "#!/bin/sh\nprintf 'journal:' >> \"$RECORD\"\n\
+         /bin/cat \"$JOBS/${PWD##*/}/journal.json\" >> \"$RECORD\"\n",
     );
     let runner = fx.runner().await;
     let id = fx.filed(PARAMS).await;
@@ -1317,13 +1397,62 @@ async fn a_lost_reply_to_an_orphans_claim_does_not_block_the_recipe() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_job_whose_kind_does_not_fit_its_name_is_not_claimed() {
-    // Review finding S-F2. The stand-in hands out jobs under the wrong
-    // kind, as a daemon under someone else's control could.
+async fn a_job_whose_kind_does_not_fit_its_name_is_claimed_and_does_not_hold_the_loop() {
+    // M4b review finding S-F2 and its recheck N1; backlog B8. Such an
+    // approval was left unclaimed (M4b), and the daemon then handed it out
+    // on every poll until it lapsed, so the runner served nothing else. It
+    // is claimed and failed in one pass now, recorded by its kind from the
+    // claim to the result.
     let mut fx = Fx::new("mislabeled", true, true).await;
     let (b, url) = between(&fx.base, false).await;
     fx.cfg.daemon = url;
-    // An approved recipe, the runner restarted, handed out as an apply.
+
+    // A new job under the wrong kind is refused before anything runs.
+    let runner = fx.runner().await;
+    *b.poll_kind.lock().unwrap() = Some("trust");
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    let st = fx.status(id).await;
+    assert_eq!(st["result"], "refused", "{st}");
+    assert_eq!(st["failure"]["category"], "unknown_project");
+    *b.poll_kind.lock().unwrap() = None;
+
+    // An approval, as it can happen with nobody lying: the daemon has the
+    // project `web` on this runner, a trust of it is approved, and the
+    // runner comes back with a configuration in which `web` is a recipe.
+    let id = fx.trust().await;
+    let runner = step(runner).await;
+    fx.approve(id).await;
+    drop(runner);
+    let mut renamed = fx.cfg.clone();
+    renamed.projects.clear();
+    renamed
+        .recipes
+        .insert("web".to_string(), recipe_table(&fx.root, ""));
+    let mut runner = blocking(move || {
+        let mut r = Runner::new(renamed).unwrap();
+        r.startup().unwrap();
+        r
+    })
+    .await;
+    runner = step(runner).await;
+    let st = fx.status(id).await;
+    assert_eq!(st["result"], "apply_failed", "ended at once: {st}");
+    assert_eq!(st["failure"]["category"], "plan_lost", "{st}");
+    // Recorded as what it is, a trust: in a project's journal, and closed.
+    let by_kind = Journal::new(&ProjectPaths::new(&fx.cfg.state_dir, "web").unwrap());
+    assert_eq!(by_kind.unfinished().unwrap(), None);
+    assert!(fx.cfg.state_dir.join("projects/web/journal.json").is_file());
+    assert!(
+        !fx.cfg.state_dir.join("recipes/web").exists(),
+        "none of it is in a recipe's state"
+    );
+    assert!(!fx.cfg.state_dir.join("projects/web/trusted").exists());
+    drop(runner);
+
+    // Then with the stand-in handing a job out under the wrong kind, as a
+    // daemon under someone else's control could: an approved recipe, the
+    // runner restarted, handed out as an apply.
     let runner = fx.runner().await;
     let id = fx.filed(PARAMS).await;
     let runner = step(runner).await;
@@ -1332,43 +1461,42 @@ async fn a_job_whose_kind_does_not_fit_its_name_is_not_claimed() {
     let runner = fx.runner().await;
     *b.poll_kind.lock().unwrap() = Some("apply");
     let runner = step(runner).await;
-    assert_eq!(fx.status(id).await["state"], "approved", "not claimed");
+    // Claimed, so it is not handed out again. The daemon itself knows the
+    // job as a recipe and does not take an apply's result for it, so there
+    // it ends by its claim's lifetime; the runner is done with it.
+    assert_eq!(fx.status(id).await["state"], "claimed");
+    assert_eq!(fx.recipe_record(), "", "nothing ran");
+    assert_eq!(fx.secret_calls(), "", "no secret was resolved");
     assert_eq!(fx.recipe_journal().unfinished().unwrap(), None);
-    assert!(
-        !fx.cfg.state_dir.join("projects").join(RECIPE).exists(),
-        "no project state is made for a recipe's name"
+    let by_kind = Journal::new(&ProjectPaths::new(&fx.cfg.state_dir, RECIPE).unwrap());
+    assert_eq!(
+        by_kind.unfinished().unwrap(),
+        None,
+        "closed where it was opened"
     );
-    // Handed out truthfully, it is claimed and failed as any orphan is, so
-    // the recipe's journal was never left open.
+    assert!(fx.recipe_jobs().is_empty());
+    // The loop is not held: other work is served by the very next pass.
     *b.poll_kind.lock().unwrap() = None;
+    let next = fx.trust().await;
     let runner = step(runner).await;
-    assert_eq!(fx.status(id).await["failure"]["category"], "plan_lost");
-    assert_eq!(fx.recipe_journal().unfinished().unwrap(), None);
+    assert_eq!(fx.status(next).await["state"], "waiting");
+    fx.approve(next).await;
     drop(runner);
 
-    // The other way round: an approved trust of the project, the runner
-    // restarted, handed out as a recipe.
-    let runner = fx.runner().await;
-    let id = fx.trust().await;
-    let runner = step(runner).await;
-    fx.approve(id).await;
-    drop(runner);
+    // The other way round: that approved trust, the runner restarted,
+    // handed out as a recipe.
     let runner = fx.runner().await;
     *b.poll_kind.lock().unwrap() = Some("recipe");
     let runner = step(runner).await;
-    assert_eq!(fx.status(id).await["state"], "approved", "not claimed");
-    assert!(!fx.cfg.state_dir.join("recipes/web").exists());
-    // And a new job under the wrong kind is refused before anything runs.
-    *b.poll_kind.lock().unwrap() = None;
-    let runner = step(runner).await;
-    assert_eq!(fx.status(id).await["failure"]["category"], "plan_lost");
-    *b.poll_kind.lock().unwrap() = Some("trust");
-    let id = fx.filed(PARAMS).await;
-    let _runner = step(runner).await;
-    let st = fx.status(id).await;
-    assert_eq!(st["result"], "refused", "{st}");
-    assert_eq!(st["failure"]["category"], "unknown_project");
+    assert_eq!(fx.status(next).await["state"], "claimed");
+    let as_recipe = ProjectPaths::for_recipe(&fx.cfg.state_dir, "web").unwrap();
+    assert_eq!(recipe_job_ids(&as_recipe).unwrap().0, Vec::<u64>::new());
+    assert!(
+        !fx.cfg.state_dir.join("projects/web/trusted").exists(),
+        "nothing was installed"
+    );
     assert_eq!(fx.recipe_record(), "", "nothing ran");
+    drop(runner);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1409,10 +1537,9 @@ async fn assert_unverified(fx: &Fx, id: u64) {
     fx.assert_no_job_dirs();
 }
 
-/// The recipe's `nonce.json`.
+/// The `nonce.json` of the one job of the recipe that has state now.
 fn nonce_record(fx: &Fx) -> Value {
-    let paths = ProjectPaths::for_recipe(&fx.cfg.state_dir, RECIPE).unwrap();
-    serde_json::from_slice(&std::fs::read(paths.nonce_json()).unwrap()).unwrap()
+    serde_json::from_slice(&std::fs::read(fx.recipe_job().nonce_json()).unwrap()).unwrap()
 }
 
 /// The scope and nonce of the recipe job now waiting on the approver, as
@@ -1475,7 +1602,10 @@ async fn the_claim_carries_the_approval_for_a_recipe_and_nothing_new_for_terrafo
     fx.approve(id).await;
     let runner = step(runner).await;
     assert_eq!(fx.status(id).await["result"], "ran");
-    assert_eq!(nonce_record(&fx)["used"], true, "spent before the run");
+    // That it was spent before the run is shown by the test in which the
+    // command reads the record. Once the job is over its record is gone, so
+    // nothing can spend that nonce again.
+    assert!(fx.recipe_jobs().is_empty(), "the record goes with the job");
 
     let claim = b.claims.lock().unwrap()[0].clone();
     assert_eq!(claim["kind"], "recipe");
@@ -1529,7 +1659,10 @@ async fn a_job_the_daemon_marks_approved_with_no_signature_runs_nothing() {
     assert_eq!(fx.status(id).await["state"], "approved");
     let runner = step(runner).await;
     assert_unverified(&fx, id).await;
-    assert_eq!(nonce_record(&fx)["used"], false, "the nonce was not spent");
+    assert!(
+        fx.recipe_jobs().is_empty(),
+        "the job's nonce record went with it, never spent"
+    );
     assert_eq!(
         fx.ledger_kinds(id).await,
         [
@@ -1663,14 +1796,9 @@ async fn an_approval_replayed_for_a_second_job_runs_nothing() {
         1,
         "only the first job's command ran"
     );
-    assert_eq!(
-        nonce_record(&fx),
-        json!({
-            "job": second.to_string(),
-            "runner_nonce": b.claims.lock().unwrap()[1]["runner_nonce"],
-            "used": false
-        }),
-        "the second job's nonce was not spent"
+    assert!(
+        fx.recipe_jobs().is_empty(),
+        "the second job's record went with it; nothing is left to spend"
     );
 }
 
@@ -1684,8 +1812,7 @@ async fn a_runner_nonce_already_spent_is_not_accepted_again() {
     let runner = step(runner).await;
     let mut record = nonce_record(&fx);
     record["used"] = json!(true);
-    let paths = ProjectPaths::for_recipe(&fx.cfg.state_dir, RECIPE).unwrap();
-    std::fs::write(paths.nonce_json(), record.to_string()).unwrap();
+    std::fs::write(fx.recipe_job().nonce_json(), record.to_string()).unwrap();
     fx.approve(id).await;
     let runner = step(runner).await;
     assert_unverified(&fx, id).await;
@@ -1695,7 +1822,7 @@ async fn a_runner_nonce_already_spent_is_not_accepted_again() {
     let runner = step(runner).await;
     let mut record = nonce_record(&fx);
     record["job"] = json!((id + 100).to_string());
-    std::fs::write(paths.nonce_json(), record.to_string()).unwrap();
+    std::fs::write(fx.recipe_job().nonce_json(), record.to_string()).unwrap();
     fx.approve(id).await;
     let _runner = step(runner).await;
     assert_unverified(&fx, id).await;
@@ -1725,13 +1852,7 @@ async fn with_recipes_and_no_approver_keys_every_recipe_is_refused_and_terraform
     }
     assert_eq!(fx.recipe_record(), "", "nothing ran");
     assert_eq!(fx.secret_calls(), "", "no secret was resolved");
-    assert!(
-        !ProjectPaths::for_recipe(&fx.cfg.state_dir, RECIPE)
-            .unwrap()
-            .nonce_json()
-            .exists(),
-        "no nonce was drawn"
-    );
+    assert!(fx.recipe_jobs().is_empty(), "no nonce was drawn");
     // A trust and an apply need no approver key.
     let _runner = fx.trust_then_apply(runner).await;
 }
@@ -1875,19 +1996,20 @@ async fn the_nonce_is_marked_used_on_disk_before_the_command_starts() {
     // runs: it must already say the nonce was used, so that the same
     // approval could not start a second command even while this one runs.
     let mut fx = Fx::new("spendorder", true, true).await;
-    let record = ProjectPaths::for_recipe(&fx.cfg.state_dir, RECIPE)
-        .unwrap()
-        .nonce_json();
+    // The job's record is in a directory named for the job, as the job
+    // directory the command runs in is.
+    let jobs = fx.cfg.state_dir.join("recipes").join(RECIPE).join("jobs");
     fx.cfg.recipes.insert(
         RECIPE.to_string(),
         recipe_table(
             &fx.root,
-            &format!("NONCE = {{ value = {:?} }}\n", record.display().to_string()),
+            &format!("JOBS = {{ value = {:?} }}\n", jobs.display().to_string()),
         ),
     );
     write_tool(
         &fx.root,
-        "#!/bin/sh\nprintf 'nonce:' >> \"$RECORD\"\n/bin/cat \"$NONCE\" >> \"$RECORD\"\n",
+        "#!/bin/sh\nprintf 'nonce:' >> \"$RECORD\"\n\
+         /bin/cat \"$JOBS/${PWD##*/}/nonce.json\" >> \"$RECORD\"\n",
     );
     let runner = fx.runner().await;
     let id = fx.filed(PARAMS).await;
@@ -1979,7 +2101,10 @@ async fn an_approval_that_arrives_after_the_runners_own_limit_runs_nothing() {
             1,
             "{what}: only the first job's command ran"
         );
-        assert_eq!(nonce_record(&fx)["used"], false, "{what}: nonce unspent");
+        assert!(
+            fx.recipe_jobs().is_empty(),
+            "{what}: the record went with the job, unspent"
+        );
         fx.assert_no_job_dirs();
     }
 }
@@ -1993,8 +2118,7 @@ async fn a_nonce_record_that_cannot_be_read_runs_nothing_and_is_not_called_a_rep
     let runner = fx.runner().await;
     let id = fx.filed(PARAMS).await;
     let runner = step(runner).await;
-    let paths = ProjectPaths::for_recipe(&fx.cfg.state_dir, RECIPE).unwrap();
-    std::fs::write(paths.nonce_json(), b"{").unwrap();
+    std::fs::write(fx.recipe_job().nonce_json(), b"{").unwrap();
     fx.approve(id).await;
     let _runner = step(runner).await;
     let st = fx.status(id).await;

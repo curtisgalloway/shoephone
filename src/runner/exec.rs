@@ -53,7 +53,7 @@ use crate::runner::state::{ProjectPaths, write_atomic};
 pub use log::prune_logs;
 pub use recipe::{
     RecipeJob, RecipeRun, check_recipe_context, recipe_context_digest, recipe_finish_result,
-    recipe_owner, resolve_recipe, run_recipe,
+    recipe_owner, reserve_result_descriptor, resolve_recipe, run_recipe,
 };
 pub use sandbox::preflight;
 #[cfg(any(test, feature = "test-hooks"))]

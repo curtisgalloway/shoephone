@@ -9,16 +9,31 @@
 //! outcome (a trust as `runner_restarted`), and a result not yet delivered
 //! is sent again.
 //!
-//! A recipe has a journal of its own, under `state_dir/recipes/<name>/`,
-//! with the same phases: `claim` before the claim is sent, `begin_recipe`
-//! before the command starts, `report_run` with the result and its run
-//! report. A recipe claimed and never started is reported as a failed run
-//! that ran nothing; one started and never finished as an unknown outcome.
+//! A recipe job has a journal of its own, in the job's directory
+//! `state_dir/recipes/<name>/jobs/<job>/`, with the same phases: `claim`
+//! before the claim is sent, `begin_recipe` before the command starts,
+//! `report_run` with the result and its run report. A recipe claimed and
+//! never started is reported as a failed run that ran nothing; one started
+//! and never finished as an unknown outcome. Several recipes run at once,
+//! two runs of one recipe among them, so the record is keyed by job: one
+//! file holds one job, as a project's does, and no two jobs share a file.
+//! The directory is removed when the job is over ([`forget_recipe_job`]),
+//! so what is under `jobs/` is what is still open.
 //!
-//! A recipe also has a [`NonceRecord`], `nonce.json` beside its journal: the
-//! runner nonce of the scope it last submitted, written before the submit
-//! and marked used before the command runs, so one approval starts one
-//! command.
+//! A recipe job also has a [`NonceRecord`], `nonce.json` beside its
+//! journal: the runner nonce of the scope submitted for it, written before
+//! the submit and marked used before the command runs, so one approval
+//! starts one command.
+//!
+//! A runner from before several recipes ran at once kept one journal and
+//! one nonce record per recipe, in `state_dir/recipes/<name>/` itself. That
+//! journal is still read at startup, so a claim such a runner left open is
+//! reported; nothing new is written there.
+//!
+//! Who writes a file: each file has one writer at a time. The polling
+//! thread writes a job's `claim` before a worker thread exists for it; the
+//! worker writes that job's nonce mark and `begin_recipe`; the polling
+//! thread writes the result after the worker has ended.
 
 use std::fs::DirBuilder;
 use std::io;
@@ -31,6 +46,49 @@ use crate::runner::state::{self, JournalFailure, Phase, ProjectPaths, write_atom
 
 fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what.to_string())
+}
+
+/// The jobs that have a directory under a recipe's `jobs/`, in order.
+/// `recipe` is what [`ProjectPaths::for_recipe`] returned. Empty when the
+/// directory does not exist. An entry that is not a directory named by a
+/// job id is passed over and returned in the second list, by name, for the
+/// caller to report: it must not stop a runner that also serves Terraform.
+pub fn recipe_job_ids(recipe: &ProjectPaths) -> io::Result<(Vec<u64>, Vec<String>)> {
+    let entries = match std::fs::read_dir(recipe.recipe_jobs_dir()) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
+        Err(e) => return Err(e),
+    };
+    let (mut ids, mut stray) = (Vec::new(), Vec::new());
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        // Exactly the name `for_recipe_job` gives a job: no sign, no
+        // leading zero.
+        let id = name
+            .to_str()
+            .and_then(|n| n.parse::<u64>().ok().filter(|id| id.to_string() == n))
+            .filter(|_| entry.file_type().is_ok_and(|t| t.is_dir()));
+        match id {
+            Some(id) => ids.push(id),
+            None => stray.push(name.to_string_lossy().into_owned()),
+        }
+    }
+    ids.sort_unstable();
+    stray.sort();
+    Ok((ids, stray))
+}
+
+/// Removes a recipe job's directory, journal and nonce record together:
+/// the job is over, or never came to a claim. `job` is what
+/// [`ProjectPaths::for_recipe_job`] returned. Nothing to remove is not an
+/// error. With the record gone its nonce can never be spent, so an approval
+/// handed over again for the job runs nothing.
+pub fn forget_recipe_job(job: &ProjectPaths) -> io::Result<()> {
+    match std::fs::remove_dir_all(job.dir()) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// What the journal says is still open.
@@ -49,7 +107,7 @@ pub enum Unfinished {
     },
 }
 
-/// One project's `journal.json`.
+/// One `journal.json`: a project's, or one recipe job's.
 #[derive(Debug, Clone)]
 pub struct Journal {
     path: PathBuf,
@@ -248,9 +306,9 @@ impl Journal {
     }
 }
 
-/// What `nonce.json` holds: the job a recipe scope was last submitted for,
-/// the runner nonce drawn for it, and whether an approval over that nonce
-/// was already acted on.
+/// What `nonce.json` holds: the job a recipe scope was submitted for, the
+/// runner nonce drawn for it, and whether an approval over that nonce was
+/// already acted on.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Submitted {
     job: String,
@@ -258,7 +316,7 @@ struct Submitted {
     used: bool,
 }
 
-/// One recipe's `nonce.json`: the runner's own record that binds an
+/// One recipe job's `nonce.json`: the runner's own record that binds an
 /// approval to one job, once.
 ///
 /// The approver signs the runner nonce with the scope. The runner records
@@ -269,9 +327,10 @@ struct Submitted {
 /// So an approval is acted on for the job it was drawn for and no other,
 /// and at most once, whatever the daemon hands over and however often.
 ///
-/// The file holds one job, like the recipe's journal. It is written whole
-/// and synced before either call returns. A runner from before this record
-/// never opens it.
+/// The file holds one job and lives in that job's directory, like the
+/// job's journal, so the records of two jobs of one recipe never meet. It
+/// is written whole and synced before either call returns, and removed
+/// with the directory when the job is over.
 #[derive(Debug, Clone)]
 pub struct NonceRecord {
     path: PathBuf,

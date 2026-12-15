@@ -30,6 +30,10 @@ fn default_approval_max_age_minutes() -> u32 {
     15
 }
 
+fn default_max_running_recipes() -> u32 {
+    4
+}
+
 /// Where a value comes from: written in the config, or resolved at run time
 /// by `secret_command`. This holds config values and secret *references*,
 /// never a resolved secret; resolved values live elsewhere (Task 15).
@@ -152,6 +156,13 @@ pub struct ApprovalConfig {
     /// Default 15; 0 is refused.
     #[serde(default = "default_approval_max_age_minutes")]
     pub max_age_minutes: u32,
+    /// How many approved recipes this runner runs at once, whatever the
+    /// daemon hands it. An approval over the limit is left unclaimed until
+    /// a running recipe ends. The runner's own limit: it matches the
+    /// default of the daemon's `[policy] max_running_recipes` and does not
+    /// depend on it. Default 4; 0 is refused.
+    #[serde(default = "default_max_running_recipes")]
+    pub max_running_recipes: u32,
 }
 
 /// One `[approvers.<handle>]` table: a device whose approval of a recipe
@@ -550,6 +561,12 @@ record_id = { pattern = "^[0-9a-f]{8}$" }
             30
         );
         assert_eq!(cfg.approvers["1a2b3c4d"].credential_id, "AQIDBAUGBwg");
+        assert_eq!(approval.max_running_recipes, 4, "the default");
+        let fewer = with_approver().replace("[approval]", "[approval]\nmax_running_recipes = 2");
+        assert_eq!(
+            parse(&fewer).unwrap().approval.unwrap().max_running_recipes,
+            2
+        );
     }
 
     #[test]
@@ -569,6 +586,10 @@ record_id = { pattern = "^[0-9a-f]{8}$" }
             (
                 "no age limit",
                 good.replace("[approval]", "[approval]\nmax_age_minutes = 0"),
+            ),
+            (
+                "no recipe may run",
+                good.replace("[approval]", "[approval]\nmax_running_recipes = 0"),
             ),
             (
                 "an empty rp_id",
