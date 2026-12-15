@@ -382,9 +382,8 @@ fn a_recipe_with_no_result_fields_reports_none() {
 #[test]
 fn several_recipes_at_once_each_get_their_own_fields() {
     let fx = fixture();
-    // One run first, so the log directories exist: creating them from two
-    // threads at once is a separate matter (plan backlog B13).
-    run(&fx, &fx.recipe("ok", &[], ""), LONG).unwrap();
+    // Nothing is run first: the six threads make the log directories
+    // between them (plan backlog B13).
     let handles: Vec<_> = (0..6u64)
         .map(|n| {
             let cfg = fx.cfg.clone();
