@@ -1908,40 +1908,80 @@ async fn the_nonce_is_marked_used_on_disk_before_the_command_starts() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_approval_that_arrives_after_the_runners_own_limit_runs_nothing() {
-    // Review findings S-F1 and X-F2. The daemon decides when the runner
-    // hears of an approval; a real one held back past the runner's limit
-    // (15 minutes here, measured by the runner from its submit) is refused.
-    // The test hook adds to a pending job's age; it cannot take any away.
+    // Review findings S-F1 and X-F2, and the check of their fix. The daemon
+    // decides when the runner hears of an approval; a real one held back
+    // past the runner's limit (15 minutes here, measured by the runner from
+    // its submit) is refused. The age is read from two clocks, because the
+    // monotonic one may stand still while the machine is suspended, and
+    // either saying "too old" is enough. The test hook adds to a pending
+    // job's age on either clock; it cannot take any away.
+    use shoephone::runner::run::TestClocks;
+    use std::time::Duration;
+    let minutes = |m: u64| Duration::from_secs(m * 60);
     let fx = Fx::new("held", true, true).await;
     let mut runner = fx.runner().await;
 
-    // Inside the limit: one minute to spare.
+    // Inside the limit on both clocks: one minute to spare.
     let id = fx.filed(PARAMS).await;
     runner = step(runner).await;
     fx.approve(id).await;
-    runner.test_hooks_age_pending(std::time::Duration::from_secs(14 * 60));
+    runner.test_hooks_clocks(TestClocks {
+        monotonic: minutes(14),
+        wall: minutes(14),
+        wall_back: Duration::ZERO,
+    });
     runner = step(runner).await;
     let st = fx.status(id).await;
     assert_eq!(st["result"], "ran", "{st}");
     assert_eq!(fx.recipe_record().matches("call\n").count(), 1);
 
-    // Past it: the same device, the same real approval, one minute late.
-    let id = fx.filed(PARAMS).await;
-    runner.test_hooks_age_pending(std::time::Duration::ZERO);
-    runner = step(runner).await;
-    fx.approve(id).await;
-    runner.test_hooks_age_pending(std::time::Duration::from_secs(16 * 60));
-    let _runner = step(runner).await;
-    let st = fx.status(id).await;
-    assert_eq!(st["result"], "recipe_failed", "{st}");
-    assert_eq!(st["failure"]["category"], "approval_unverified", "{st}");
-    assert_eq!(
-        fx.recipe_record().matches("call\n").count(),
-        1,
-        "only the first job's command ran"
-    );
-    assert_eq!(nonce_record(&fx)["used"], false, "the nonce was not spent");
-    fx.assert_no_job_dirs();
+    // The same device and a real approval each time, refused when: the
+    // monotonic clock says a minute late; the wall clock does while the
+    // monotonic one stood still (the machine was suspended); the wall
+    // clock went backwards, so the age cannot be known.
+    for (what, clocks) in [
+        (
+            "late by the monotonic clock",
+            TestClocks {
+                monotonic: minutes(16),
+                ..TestClocks::default()
+            },
+        ),
+        (
+            "late by the wall clock only",
+            TestClocks {
+                wall: minutes(16),
+                ..TestClocks::default()
+            },
+        ),
+        (
+            "the wall clock went backwards",
+            TestClocks {
+                wall_back: minutes(60),
+                ..TestClocks::default()
+            },
+        ),
+    ] {
+        runner.test_hooks_clocks(TestClocks::default());
+        let id = fx.filed(PARAMS).await;
+        runner = step(runner).await;
+        fx.approve(id).await;
+        runner.test_hooks_clocks(clocks);
+        runner = step(runner).await;
+        let st = fx.status(id).await;
+        assert_eq!(st["result"], "recipe_failed", "{what}: {st}");
+        assert_eq!(
+            st["failure"]["category"], "approval_unverified",
+            "{what}: {st}"
+        );
+        assert_eq!(
+            fx.recipe_record().matches("call\n").count(),
+            1,
+            "{what}: only the first job's command ran"
+        );
+        assert_eq!(nonce_record(&fx)["used"], false, "{what}: nonce unspent");
+        fx.assert_no_job_dirs();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

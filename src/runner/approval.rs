@@ -44,8 +44,9 @@
 //!    origin, not cross-origin, over the challenge computed here.
 //!
 //! Before any of that the runner checks the approval's age on its own
-//! clock ([`Approvers::too_old`]): a daemon cannot hold a real approval and
-//! release it hours later.
+//! clocks ([`Approvers::too_old`]): a daemon cannot hold a real approval
+//! and release it hours later, across a suspend of the runner's machine
+//! included.
 //!
 //! Not checked, and why:
 //!
@@ -121,7 +122,8 @@ pub enum Unverified {
     /// already spent.
     NonceSpent,
     /// The claim's answer came later after the submit than the runner's
-    /// own limit allows.
+    /// own limit allows, by its monotonic clock or its wall clock, or the
+    /// wall clock went backwards in between.
     TooOld,
 }
 
@@ -146,7 +148,8 @@ impl fmt::Display for Unverified {
             }
             Unverified::WrongChallenge => "the approval is for another scope or another job",
             Unverified::TooOld => {
-                "the approval arrived later after the submit than max_age_minutes allows"
+                "the approval arrived later after the submit than max_age_minutes allows, or \
+                 the clock went backwards since the submit"
             }
             Unverified::NonceSpent => {
                 "the runner nonce is not the one recorded for this job, or was already used"
@@ -335,11 +338,19 @@ impl Approvers {
         })
     }
 
-    /// True when an approval that arrives `age` after the runner submitted
-    /// its scope is too old to act on: more than `max_age_minutes`. The
-    /// caller measures `age` on its own monotonic clock.
-    pub fn too_old(&self, age: Duration) -> bool {
-        age > self.max_age
+    /// True when an approval is too old to act on. The caller measures how
+    /// long ago it submitted the scope on two clocks of its own, and either
+    /// one saying more than `max_age_minutes` is enough. `monotonic` cannot
+    /// be set back, but on some systems it stands still while the machine
+    /// is suspended or a virtual machine is paused; `wall` counts that time
+    /// but can be stepped. `wall` is `None` when the wall clock now reads
+    /// earlier than it did at the submit: the age cannot be known then, so
+    /// the approval is too old.
+    pub fn too_old(&self, monotonic: Duration, wall: Option<Duration>) -> bool {
+        match wall {
+            Some(wall) => monotonic > self.max_age || wall > self.max_age,
+            None => true,
+        }
     }
 
     /// True when no device is listed, so no recipe can ever be verified.
@@ -533,16 +544,27 @@ mod tests {
         let mut config = approval_config();
         config.max_age_minutes = 2;
         let a = Approvers::from_config(Some(&config), &table).unwrap();
-        assert!(!a.too_old(Duration::ZERO));
-        assert!(!a.too_old(Duration::from_secs(120)), "at the limit");
-        assert!(a.too_old(Duration::from_secs(120) + Duration::from_nanos(1)));
-        assert!(a.too_old(Duration::from_secs(3600)));
+        let (limit, zero) = (Duration::from_secs(120), Duration::ZERO);
+        let past = limit + Duration::from_nanos(1);
+        assert!(!a.too_old(zero, Some(zero)));
+        assert!(!a.too_old(limit, Some(limit)), "at the limit on both");
+        // Either clock past the limit is enough.
+        assert!(a.too_old(past, Some(zero)));
+        assert!(a.too_old(Duration::from_secs(3600), Some(limit)));
+        // The machine was suspended: the monotonic clock stood still and
+        // the wall clock did not.
+        assert!(a.too_old(zero, Some(past)));
+        assert!(a.too_old(limit, Some(Duration::from_secs(3600))));
+        // The wall clock went backwards: the age cannot be known.
+        assert!(a.too_old(zero, None));
         // The default, and the limit with no [approval] table at all.
         let default = Approvers::from_config(Some(&approval_config()), &table).unwrap();
-        assert!(!default.too_old(Duration::from_secs(15 * 60)));
-        assert!(default.too_old(Duration::from_secs(15 * 60 + 1)));
+        let quarter = Duration::from_secs(15 * 60);
+        assert!(!default.too_old(quarter, Some(quarter)));
+        assert!(default.too_old(quarter + Duration::from_secs(1), Some(zero)));
+        assert!(default.too_old(zero, Some(quarter + Duration::from_secs(1))));
         let none = Approvers::from_config(None, &BTreeMap::new()).unwrap();
-        assert!(none.too_old(Duration::from_secs(15 * 60 + 1)));
+        assert!(none.too_old(quarter + Duration::from_secs(1), Some(zero)));
         // No limit is not a setting.
         config.max_age_minutes = 0;
         assert!(Approvers::from_config(Some(&config), &table).is_err());

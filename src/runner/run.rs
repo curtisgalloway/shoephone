@@ -51,7 +51,7 @@ use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use ssh_key::PrivateKey;
@@ -188,9 +188,12 @@ struct Pending {
     scope: JobScopeWire,
     work: Work,
     /// When the scope was handed to the daemon, on this runner's own
-    /// monotonic clock. Read only for a recipe job, whose approval is
-    /// refused when it arrives too long after this.
+    /// monotonic clock and on its wall clock. Read only for a recipe job,
+    /// whose approval is refused when it arrives too long after this by
+    /// either clock. Two clocks because the monotonic one may not advance
+    /// while the machine is suspended, and the wall clock can be stepped.
     submitted: Instant,
+    submitted_wall: SystemTime,
 }
 
 /// A result journaled and not yet acknowledged by the daemon.
@@ -277,11 +280,25 @@ pub struct Runner {
     /// and the job. Each is settled on a later pass (see
     /// [`Runner::settle_orphans`]).
     unsettled: Vec<(String, u64)>,
-    /// For integration tests only: time added to every pending job's age,
-    /// as if its scope had been submitted that much earlier. It can only
-    /// make an approval older.
+    /// For integration tests only: what to add to every pending job's age
+    /// on each clock, as if its scope had been submitted that much earlier.
+    /// It can only make an approval older.
     #[cfg(any(test, feature = "test-hooks"))]
-    test_extra_age: Duration,
+    test_clocks: TestClocks,
+}
+
+/// For integration tests only: how the two clocks a pending job's age is
+/// read from are made to look. Exists only with `test-hooks`.
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TestClocks {
+    /// Added to the age by the monotonic clock.
+    pub monotonic: Duration,
+    /// The wall clock reads this much later than it really does.
+    pub wall: Duration,
+    /// The wall clock reads this much earlier than it really does: it was
+    /// stepped back.
+    pub wall_back: Duration,
 }
 
 impl fmt::Debug for Runner {
@@ -638,23 +655,30 @@ impl Runner {
             catalog_refused: false,
             unsettled: Vec::new(),
             #[cfg(any(test, feature = "test-hooks"))]
-            test_extra_age: Duration::ZERO,
+            test_clocks: TestClocks::default(),
         })
     }
 
-    /// For integration tests only: treat every pending job as submitted
-    /// `by` earlier than it was. There is no way to make one younger.
+    /// For integration tests only: make every pending job look older on
+    /// either clock, or make the wall clock look stepped back. There is no
+    /// way to make a job look younger.
     #[cfg(any(test, feature = "test-hooks"))]
-    pub fn test_hooks_age_pending(&mut self, by: Duration) {
-        self.test_extra_age = by;
+    pub fn test_hooks_clocks(&mut self, clocks: TestClocks) {
+        self.test_clocks = clocks;
     }
 
-    /// How long ago `p`'s scope was submitted, on this runner's clock.
-    fn age(&self, p: &Pending) -> Duration {
-        let age = p.submitted.elapsed();
+    /// How long ago `p`'s scope was submitted: by the monotonic clock, and
+    /// by the wall clock, which is `None` when it now reads earlier than
+    /// it did at the submit.
+    fn age(&self, p: &Pending) -> (Duration, Option<Duration>) {
+        let monotonic = p.submitted.elapsed();
+        let now = SystemTime::now();
         #[cfg(any(test, feature = "test-hooks"))]
-        let age = age + self.test_extra_age;
-        age
+        let (monotonic, now) = (
+            monotonic + self.test_clocks.monotonic,
+            now + self.test_clocks.wall - self.test_clocks.wall_back,
+        );
+        (monotonic, now.duration_since(p.submitted_wall).ok())
     }
 
     /// For integration tests only: make the next request to `path` fail.
@@ -1474,6 +1498,7 @@ impl Runner {
             scope: body.scope.clone(),
             work,
             submitted: Instant::now(),
+            submitted_wall: SystemTime::now(),
         };
         match self.client.submit(&body) {
             Ok(()) => {
@@ -2002,7 +2027,8 @@ impl Runner {
     /// The runner's own check that a listed device approved exactly the
     /// scope this runner submitted for job `id`, that the approval arrived
     /// within the runner's own time limit (`age` is how long ago the scope
-    /// was submitted), and that it has not been acted on before. The
+    /// was submitted, by the monotonic clock and by the wall clock; see
+    /// [`Runner::age`]), and that it has not been acted on before. The
     /// daemon's word that the job is approved counts for nothing here.
     /// Every refusal is `approval_unverified`, with the reason in the
     /// runner's own log and not sent to the daemon; a nonce record that
@@ -2011,7 +2037,7 @@ impl Runner {
     fn verify_approval(
         &self,
         id: u64,
-        age: Duration,
+        age: (Duration, Option<Duration>),
         submitted: &RecipeScopeWire,
         approval: Option<&ApprovalWire>,
     ) -> Result<(), Failure> {
@@ -2021,10 +2047,16 @@ impl Runner {
         };
         // The daemon decides when a claim's answer arrives; the runner
         // decides how late is too late, on its own clock.
-        if self.approvers.too_old(age) {
+        let (monotonic, wall) = age;
+        if self.approvers.too_old(monotonic, wall) {
             eprintln!(
-                "shoephone-runner: job {id}: the scope was submitted {} s ago",
-                age.as_secs()
+                "shoephone-runner: job {id}: the scope was submitted {} s ago by the monotonic \
+                 clock and {} by the wall clock",
+                monotonic.as_secs(),
+                wall.map_or_else(
+                    || "before now could be measured (it went backwards)".to_string(),
+                    |w| format!("{} s ago", w.as_secs())
+                )
             );
             return Err(refuse(Unverified::TooOld));
         }

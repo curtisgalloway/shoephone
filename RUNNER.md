@@ -366,8 +366,15 @@ nonce it drew for that job, and the daemon's nonce; and the runner's nonce
 has not been used before (`nonce.json`, under [State](#state)). Before
 all of that it checks the approval's age: the claim's answer must arrive
 within `max_age_minutes` (in `[approval]`, default 15, at least 1) of the
-moment the runner submitted the scope, measured on the runner's own
-monotonic clock. The daemon's own timeouts are shorter (a request waits 5
+moment the runner submitted the scope. The runner measures that on two
+clocks of its own and refuses if either says too old: its monotonic clock,
+which cannot be set back but may stand still while the machine is suspended
+or a virtual machine is paused, and its wall clock, which counts that time.
+If the wall clock reads earlier at the claim than it did at the submit, the
+age cannot be known and the approval is refused too: **a clock stepped
+backward while an approval is pending costs that approval**, and one
+stepped forward by more than the limit does as well. The request has to be
+made and approved again. The daemon's own timeouts are shorter (a request waits 5
 minutes for its verdict by default), but the runner does not rely on them:
 without its own limit a daemon could hold a real approval and hand it over
 hours later, at a time of its choosing. A runner restart drops every
