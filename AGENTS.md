@@ -42,8 +42,10 @@ A two-tier access model for an agent that operates machines:
   is not a TTY.
 - **Tool-specific exit codes (100-124):** `100` plan failed (`plan_failed`),
   `101` apply failed (`apply_failed`), `102` outcome unknown
-  (`outcome_unknown`: check the real state before anything else). Every other
-  outcome fits the portable bands (see `SKILL.md`). Record any new code here
+  (`outcome_unknown`: check the real state before anything else), `103`
+  recipe failed (`recipe_failed`: an approved recipe run did not end with
+  exit status 0). Every other outcome fits the portable bands (see
+  `SKILL.md`). Record any new code here
   so the next session extends the list instead of renumbering.
 - **Generic by construction.** No real hostnames, vault names, addresses or
   secrets in this repo, ever. The estate-specific deployment lives in the

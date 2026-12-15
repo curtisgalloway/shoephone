@@ -55,6 +55,8 @@ impl Error {
             Error::Daemon { http, reply } => match reply.code.as_str() {
                 "unknown_host"
                 | "unknown_project"
+                | "unknown_recipe"
+                | "params_too_large"
                 | "unknown_service"
                 | "malformed_statement"
                 | "bad_key"
@@ -68,6 +70,11 @@ impl Error {
                 | "inconsistent_scope"
                 | "stale_baseline" => Status::Permanent,
                 code if code.starts_with("manifest_") => Status::Permanent,
+                // The daemon knows the recipe and nothing can run it now:
+                // its runner has not listed it, or lists it with a timeout
+                // the daemon will not wait for. Neither is the request's
+                // fault, and neither clears by asking again.
+                "recipe_unavailable" | "recipe_timeout_too_long" => Status::Precondition,
                 "busy" => Status::RetryClean,
                 "cooldown" | "rate_capped" => Status::RetryLater,
                 "no_window" | "no_such_request" => Status::AuthNeedsHuman,
@@ -76,6 +83,15 @@ impl Error {
                 _ => Status::Permanent,
             },
         }
+    }
+}
+
+impl Error {
+    /// True when the daemon has no such route: a 404 whose body is not an
+    /// error document. A refusal the daemon wrote itself (`unknown_host`,
+    /// `no_such_job`) carries its own code and is not this.
+    pub fn is_missing_route(&self) -> bool {
+        matches!(self, Error::Daemon { http: 404, reply } if reply.code == "http_404")
     }
 }
 
@@ -203,6 +219,16 @@ impl Client {
         self.post("/api/apply", body)
     }
 
+    /// File a recipe request; see `POST /api/run`.
+    pub fn run(&self, body: &RunBody) -> Result<JobReply, Error> {
+        self.post("/api/run", body)
+    }
+
+    /// The recipes that can be asked for now; see `GET /api/recipes`.
+    pub fn recipes(&self) -> Result<RecipesReply, Error> {
+        self.get("/api/recipes")
+    }
+
     pub fn attest(&self, body: &AttestBody) -> Result<AttestReply, Error> {
         self.post("/api/attest", body)
     }
@@ -281,6 +307,31 @@ mod tests {
         ] {
             assert_eq!(daemon(code, 400).status(), Status::Permanent, "{code}");
         }
+    }
+
+    #[test]
+    fn recipe_refusals_map_to_the_documented_exit_codes() {
+        for (code, http, want) in [
+            ("unknown_recipe", 400, Status::Permanent),
+            ("params_too_large", 413, Status::Permanent),
+            ("reason_required", 400, Status::Permanent),
+            ("recipe_unavailable", 409, Status::Precondition),
+            ("recipe_timeout_too_long", 409, Status::Precondition),
+            ("busy", 409, Status::RetryClean),
+            ("cooldown", 429, Status::RetryLater),
+            ("rate_capped", 429, Status::RetryLater),
+        ] {
+            assert_eq!(daemon(code, http).status(), want, "{code}");
+        }
+    }
+
+    #[test]
+    fn only_a_404_with_no_error_document_is_a_missing_route() {
+        assert!(daemon("http_404", 404).is_missing_route());
+        assert!(!daemon("no_such_job", 404).is_missing_route());
+        assert!(!daemon("unknown_host", 404).is_missing_route());
+        assert!(!daemon("http_502", 502).is_missing_route());
+        assert!(!Error::Unreachable("x".into()).is_missing_route());
     }
 
     #[test]

@@ -107,6 +107,20 @@ the JSON shapes, and the full exit-code table. It is compiled into the binary
 from the repo root's `SKILL.md`, so it matches the build. Read it before
 parsing output.
 
+An agent can also ask for something narrower than admin on a host. The
+daemon has two more kinds of request, approved on the same phone and counted
+against the same limits, and done by a **runner**, a separate program that
+holds the credentials so the agent never does: a Terraform change
+(`shoephone trust`, `shoephone apply`), and one run of a **recipe**, a named
+command the operator set up ahead of time (`shoephone recipes` lists them,
+`shoephone run <recipe> --param name=value --reason "..."` asks for one).
+The approver is shown the recipe's name and the exact arguments. The agent
+gets back the outcome, the exit status and the result fields the recipe
+declares, never the command's output or a secret. When a recipe does the
+job, prefer it to a window. `shoephone --skill` has the parameters, the JSON
+shapes and what each exit code means, including `103` for an approved
+command that failed.
+
 Five things that trip agents, in the order they come up:
 
 1. **`--reason` is for a person.** One or two sentences: the task, why it
