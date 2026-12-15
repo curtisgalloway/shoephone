@@ -367,17 +367,18 @@ fn several_recipes_at_once_each_get_their_own_fields() {
 // ---------------------------------------------------------------------
 // The result filter
 
+/// The checks the executor itself builds for a recipe that declares these
+/// result fields, so the filter tests judge values the way a run does.
 fn kinds(declared: &[(&str, &str)]) -> BTreeMap<String, Kind> {
-    declared
-        .iter()
-        .map(|(name, pattern)| {
-            let kind = Kind::Str {
-                allowed: schema::compile(name, pattern).unwrap(),
-                max_len: MAX_RESULT_VALUE_CHARS,
-            };
-            (name.to_string(), kind)
-        })
-        .collect()
+    let mut text = String::from(
+        "description = \"A test recipe\"\nprogram = \"/opt/example/tool\"\n\
+         user = \"recipe-example\"\n[result]\n",
+    );
+    for (name, pattern) in declared {
+        text.push_str(&format!("{name} = {{ pattern = '{pattern}' }}\n"));
+    }
+    let raw: RecipeConfig = toml::from_str(&text).unwrap();
+    result_kinds(&Recipe::new("example", &raw).unwrap()).unwrap()
 }
 
 fn masked(secrets: &[&str]) -> Resolved {
