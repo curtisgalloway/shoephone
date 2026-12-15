@@ -99,11 +99,16 @@ fn check_config_verb(config: &str, json: bool) -> Status {
     if failed {
         return Status::Precondition;
     }
-    if !recipes.is_empty() && cfg.approvers.is_empty() {
+    let no_approver = !recipes.is_empty() && cfg.approvers.is_empty();
+    if no_approver {
         eprintln!(
-            "shoephone-runner: warning: recipes are configured and no [approvers]; every recipe \
-             request will be refused until a device key is listed (see `shoephoned devices \
-             --export-keys`)"
+            "shoephone-runner: WARNING: {} recipes are configured and no [approvers] table lists \
+             a device.\n\
+             shoephone-runner: WARNING: EVERY RECIPE REQUEST WILL BE REFUSED (no_approver_keys). \
+             Terraform projects are served as usual.\n\
+             shoephone-runner: WARNING: add [approval] and the [approvers.<handle>] tables that \
+             `shoephoned devices --export-keys` prints before starting this runner.",
+            recipes.len()
         );
     }
     if json {
@@ -116,6 +121,11 @@ fn check_config_verb(config: &str, json: bool) -> Status {
                     .map(|(name, d)| serde_json::json!({"name": name, "definition": d}))
                     .collect::<Vec<_>>(),
                 "approvers": cfg.approvers.keys().collect::<Vec<_>>(),
+                "warnings": if no_approver {
+                    vec!["no_approver_keys"]
+                } else {
+                    Vec::new()
+                },
             })
         );
     } else {

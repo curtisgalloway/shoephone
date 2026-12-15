@@ -70,7 +70,7 @@ use crate::runner::approval::{Approvers, Unverified};
 use crate::runner::client::RunnerClient;
 use crate::runner::config::{ProjectConfig, RunnerConfig};
 use crate::runner::exec;
-use crate::runner::journal::{Journal, NonceRecord, Unfinished};
+use crate::runner::journal::{Journal, NonceRecord, SpendError, Unfinished};
 use crate::runner::recipe::{Recipe, args_digest, fresh_runner_nonce, parse_params};
 use crate::runner::review::{self, Modes, Review, Warning};
 use crate::runner::schema;
@@ -187,6 +187,10 @@ struct Pending {
     /// Exactly what was submitted; the claim must hand back the same.
     scope: JobScopeWire,
     work: Work,
+    /// When the scope was handed to the daemon, on this runner's own
+    /// monotonic clock. Read only for a recipe job, whose approval is
+    /// refused when it arrives too long after this.
+    submitted: Instant,
 }
 
 /// A result journaled and not yet acknowledged by the daemon.
@@ -273,6 +277,11 @@ pub struct Runner {
     /// and the job. Each is settled on a later pass (see
     /// [`Runner::settle_orphans`]).
     unsettled: Vec<(String, u64)>,
+    /// For integration tests only: time added to every pending job's age,
+    /// as if its scope had been submitted that much earlier. It can only
+    /// make an approval older.
+    #[cfg(any(test, feature = "test-hooks"))]
+    test_extra_age: Duration,
 }
 
 impl fmt::Debug for Runner {
@@ -628,7 +637,24 @@ impl Runner {
             catalog_due: false,
             catalog_refused: false,
             unsettled: Vec::new(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            test_extra_age: Duration::ZERO,
         })
+    }
+
+    /// For integration tests only: treat every pending job as submitted
+    /// `by` earlier than it was. There is no way to make one younger.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn test_hooks_age_pending(&mut self, by: Duration) {
+        self.test_extra_age = by;
+    }
+
+    /// How long ago `p`'s scope was submitted, on this runner's clock.
+    fn age(&self, p: &Pending) -> Duration {
+        let age = p.submitted.elapsed();
+        #[cfg(any(test, feature = "test-hooks"))]
+        let age = age + self.test_extra_age;
+        age
     }
 
     /// For integration tests only: make the next request to `path` fail.
@@ -1447,6 +1473,7 @@ impl Runner {
             job_dir,
             scope: body.scope.clone(),
             work,
+            submitted: Instant::now(),
         };
         match self.client.submit(&body) {
             Ok(()) => {
@@ -1973,13 +2000,18 @@ impl Runner {
     }
 
     /// The runner's own check that a listed device approved exactly the
-    /// scope this runner submitted for job `id`, and that this approval has
-    /// not been acted on before. The daemon's word that the job is approved
-    /// counts for nothing here. Every refusal is `approval_unverified`; the
-    /// reason goes to the runner's own log, not to the daemon.
+    /// scope this runner submitted for job `id`, that the approval arrived
+    /// within the runner's own time limit (`age` is how long ago the scope
+    /// was submitted), and that it has not been acted on before. The
+    /// daemon's word that the job is approved counts for nothing here.
+    /// Every refusal is `approval_unverified`, with the reason in the
+    /// runner's own log and not sent to the daemon; a nonce record that
+    /// cannot be read or written is `journal_unavailable`. Nothing runs
+    /// after either.
     fn verify_approval(
         &self,
         id: u64,
+        age: Duration,
         submitted: &RecipeScopeWire,
         approval: Option<&ApprovalWire>,
     ) -> Result<(), Failure> {
@@ -1987,6 +2019,15 @@ impl Runner {
             eprintln!("shoephone-runner: job {id}: not run: {why}");
             failure("approval_unverified")
         };
+        // The daemon decides when a claim's answer arrives; the runner
+        // decides how late is too late, on its own clock.
+        if self.approvers.too_old(age) {
+            eprintln!(
+                "shoephone-runner: job {id}: the scope was submitted {} s ago",
+                age.as_secs()
+            );
+            return Err(refuse(Unverified::TooOld));
+        }
         let scope = RecipeScope {
             recipe: submitted.recipe.clone(),
             definition: submitted.definition.clone(),
@@ -1997,16 +2038,22 @@ impl Runner {
         let device = self.approvers.verify(&scope, approval).map_err(refuse)?;
         // Spent on disk before anything starts: the same approval handed
         // over again, for this job or another, finds the nonce used.
-        self.nonce_record(&submitted.recipe)
-            .and_then(|record| {
-                record
-                    .spend(id, &submitted.runner_nonce)
-                    .map_err(|e| e.to_string())
-            })
-            .map_err(|e| {
-                eprintln!("shoephone-runner: nonce record for job {id}: {e}");
-                refuse(Unverified::NonceSpent)
-            })?;
+        let unavailable = |e: &dyn fmt::Display| {
+            eprintln!("shoephone-runner: job {id}: not run: nonce record: {e}");
+            failure("journal_unavailable")
+        };
+        let record = self
+            .nonce_record(&submitted.recipe)
+            .map_err(|e| unavailable(&e))?;
+        match record.spend(id, &submitted.runner_nonce) {
+            Ok(()) => {}
+            Err(SpendError::Refused(why)) => {
+                eprintln!("shoephone-runner: nonce record for job {id}: {why}");
+                return Err(refuse(Unverified::NonceSpent));
+            }
+            // A fault of this runner's own storage, not of the approval.
+            Err(e @ SpendError::Io(_)) => return Err(unavailable(&e)),
+        }
         eprintln!("shoephone-runner: job {id}: approval by device {device:?} verified");
         Ok(())
     }
@@ -2028,7 +2075,7 @@ impl Runner {
         else {
             return Err(failure("scope_mismatch"));
         };
-        self.verify_approval(p.id, approved, approval)?;
+        self.verify_approval(p.id, self.age(p), approved, approval)?;
         let recipe = self
             .recipes
             .get(&p.project)

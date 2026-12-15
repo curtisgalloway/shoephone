@@ -124,12 +124,20 @@ fn check_config_says_when_recipes_have_no_approver_and_lists_the_ones_there_are(
     let out = runner(&["--config", path, "--json", "check-config"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        err.lines()
+            .filter(|l| l.starts_with("shoephone-runner: WARNING: "))
+            .count(),
+        3,
+        "{err}"
+    );
     assert!(
-        err.contains("no [approvers]") && err.contains("every recipe"),
+        err.contains("no [approvers]") && err.contains("EVERY RECIPE REQUEST WILL BE REFUSED"),
         "{err}"
     );
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["approvers"], serde_json::json!([]));
+    assert_eq!(v["warnings"], serde_json::json!(["no_approver_keys"]));
 
     // With a device listed there is nothing to say. The key is nobody's:
     // the P-256 base point, a well-known constant.
@@ -144,6 +152,7 @@ fn check_config_says_when_recipes_have_no_approver_and_lists_the_ones_there_are(
     assert!(out.stderr.is_empty(), "{out:?}");
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["approvers"], serde_json::json!(["1a2b3c4d"]));
+    assert_eq!(v["warnings"], serde_json::json!([]));
 
     // A mistyped key is not a point on the curve, and stops the config
     // from loading at all.

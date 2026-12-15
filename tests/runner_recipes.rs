@@ -96,6 +96,7 @@ fn approval_table() -> ApprovalConfig {
         rp_id: "localhost".into(),
         origins: vec!["http://localhost".into()],
         allow_synced_credentials: false,
+        max_age_minutes: 15,
     }
 }
 
@@ -1841,4 +1842,126 @@ async fn an_apply_claim_that_hands_back_another_scope_applies_nothing() {
     assert_eq!(st["result"], "apply_failed", "{st}");
     assert_eq!(st["failure"]["category"], "scope_mismatch", "{st}");
     assert_eq!(applies(&fx), 1, "the second apply did not run");
+}
+
+// ---------------------------------------------------------------------
+// From the M5 review.
+// ---------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_made_here_with_nothing_changed_runs() {
+    // Review finding T-F1, the control for the four tests that hand the
+    // runner an approval built by `crafted` with one thing wrong: built
+    // with nothing wrong, it is accepted. So each of those tests is refused
+    // for the one thing it changed.
+    let (fx, b, runner, id) = waiting_behind_a_stand_in("control").await;
+    let (scope, nonce) = waiting_scope(&fx).await;
+    let good = crafted(&fx.device.lock().unwrap().key, &scope, &nonce, 0x05);
+    *b.claim_approval.lock().unwrap() = Some(good.clone());
+    fx.approve(id).await;
+    let _runner = step(runner).await;
+    let st = fx.status(id).await;
+    assert_eq!(st["result"], "ran", "{st}");
+    assert_ne!(
+        b.claims.lock().unwrap()[0]["approval"],
+        good,
+        "the runner was handed the one made here, not the daemon's"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_nonce_is_marked_used_on_disk_before_the_command_starts() {
+    // Review finding T-F2. The command reads the nonce record while it
+    // runs: it must already say the nonce was used, so that the same
+    // approval could not start a second command even while this one runs.
+    let mut fx = Fx::new("spendorder", true, true).await;
+    let record = ProjectPaths::for_recipe(&fx.cfg.state_dir, RECIPE)
+        .unwrap()
+        .nonce_json();
+    fx.cfg.recipes.insert(
+        RECIPE.to_string(),
+        recipe_table(
+            &fx.root,
+            &format!("NONCE = {{ value = {:?} }}\n", record.display().to_string()),
+        ),
+    );
+    write_tool(
+        &fx.root,
+        "#!/bin/sh\nprintf 'nonce:' >> \"$RECORD\"\n/bin/cat \"$NONCE\" >> \"$RECORD\"\n",
+    );
+    let runner = fx.runner().await;
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    let before = nonce_record(&fx);
+    assert_eq!(before["used"], false, "not used while the request waits");
+    fx.approve(id).await;
+    let _runner = step(runner).await;
+    assert_eq!(fx.status(id).await["result"], "ran");
+    assert_eq!(
+        fx.recipe_record(),
+        format!(
+            r#"nonce:{{"job":"{id}","runner_nonce":{},"used":true}}"#,
+            before["runner_nonce"]
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approval_that_arrives_after_the_runners_own_limit_runs_nothing() {
+    // Review findings S-F1 and X-F2. The daemon decides when the runner
+    // hears of an approval; a real one held back past the runner's limit
+    // (15 minutes here, measured by the runner from its submit) is refused.
+    // The test hook adds to a pending job's age; it cannot take any away.
+    let fx = Fx::new("held", true, true).await;
+    let mut runner = fx.runner().await;
+
+    // Inside the limit: one minute to spare.
+    let id = fx.filed(PARAMS).await;
+    runner = step(runner).await;
+    fx.approve(id).await;
+    runner.test_hooks_age_pending(std::time::Duration::from_secs(14 * 60));
+    runner = step(runner).await;
+    let st = fx.status(id).await;
+    assert_eq!(st["result"], "ran", "{st}");
+    assert_eq!(fx.recipe_record().matches("call\n").count(), 1);
+
+    // Past it: the same device, the same real approval, one minute late.
+    let id = fx.filed(PARAMS).await;
+    runner.test_hooks_age_pending(std::time::Duration::ZERO);
+    runner = step(runner).await;
+    fx.approve(id).await;
+    runner.test_hooks_age_pending(std::time::Duration::from_secs(16 * 60));
+    let _runner = step(runner).await;
+    let st = fx.status(id).await;
+    assert_eq!(st["result"], "recipe_failed", "{st}");
+    assert_eq!(st["failure"]["category"], "approval_unverified", "{st}");
+    assert_eq!(
+        fx.recipe_record().matches("call\n").count(),
+        1,
+        "only the first job's command ran"
+    );
+    assert_eq!(nonce_record(&fx)["used"], false, "the nonce was not spent");
+    fx.assert_no_job_dirs();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_nonce_record_that_cannot_be_read_runs_nothing_and_is_not_called_a_replay() {
+    // Review finding S-F2. A good approval, and the runner's own record is
+    // damaged: nothing runs, and the failure is the runner's storage, not
+    // an approval that failed its check.
+    let fx = Fx::new("recordio", true, true).await;
+    let runner = fx.runner().await;
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    let paths = ProjectPaths::for_recipe(&fx.cfg.state_dir, RECIPE).unwrap();
+    std::fs::write(paths.nonce_json(), b"{").unwrap();
+    fx.approve(id).await;
+    let _runner = step(runner).await;
+    let st = fx.status(id).await;
+    assert_eq!(st["result"], "recipe_failed", "{st}");
+    assert_eq!(st["failure"]["category"], "journal_unavailable", "{st}");
+    assert_eq!(st["run"], Value::Null, "{st}");
+    assert_eq!(fx.recipe_record(), "", "nothing ran");
+    assert_eq!(fx.secret_calls(), "", "no secret was resolved");
+    fx.assert_no_job_dirs();
 }

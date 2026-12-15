@@ -26,6 +26,10 @@ fn default_recipe_timeout_minutes() -> u32 {
     10
 }
 
+fn default_approval_max_age_minutes() -> u32 {
+    15
+}
+
 /// Where a value comes from: written in the config, or resolved at run time
 /// by `secret_command`. This holds config values and secret *references*,
 /// never a resolved secret; resolved values live elsewhere (Task 15).
@@ -140,6 +144,12 @@ pub struct ApprovalConfig {
     /// devices. Off by default, as it is in the daemon.
     #[serde(default)]
     pub allow_synced_credentials: bool,
+    /// How long after the runner submitted a scope an approval of it is
+    /// still acted on. The runner measures this itself, on its own
+    /// monotonic clock, from the submit to the claim's answer; it does not
+    /// depend on the daemon's timeouts. Default 15; 0 is refused.
+    #[serde(default = "default_approval_max_age_minutes")]
+    pub max_age_minutes: u32,
 }
 
 /// One `[approvers.<handle>]` table: a device whose approval of a recipe
@@ -531,6 +541,12 @@ record_id = { pattern = "^[0-9a-f]{8}$" }
         assert_eq!(approval.rp_id, "approve.example.internal");
         assert_eq!(approval.origins, ["https://approve.example.internal"]);
         assert!(!approval.allow_synced_credentials);
+        assert_eq!(approval.max_age_minutes, 15, "the default");
+        let longer = with_approver().replace("[approval]", "[approval]\nmax_age_minutes = 30");
+        assert_eq!(
+            parse(&longer).unwrap().approval.unwrap().max_age_minutes,
+            30
+        );
         assert_eq!(cfg.approvers["1a2b3c4d"].credential_id, "AQIDBAUGBwg");
     }
 
@@ -547,6 +563,10 @@ record_id = { pattern = "^[0-9a-f]{8}$" }
                         "origins = [\"https://approve.example.internal\"]",
                         "credential_id = \"AQID\"\npublic_key = \"x\"",
                     ),
+            ),
+            (
+                "no age limit",
+                good.replace("[approval]", "[approval]\nmax_age_minutes = 0"),
             ),
             (
                 "an empty rp_id",

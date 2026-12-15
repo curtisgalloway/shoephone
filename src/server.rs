@@ -1674,6 +1674,26 @@ async fn job(State(d): App, Path(id): Path<u64>) -> Reply<JobStatus> {
         .ok_or_else(|| Fail::new(StatusCode::NOT_FOUND, "no_such_job", "no job with that id"))
 }
 
+/// A recipe's runner verifies the approval itself and checks ES256
+/// signatures only, so a device with any other kind of key can never be
+/// listed there. Its approval of a recipe is refused here, before the job
+/// becomes approved, so the person is told on the page and the request
+/// keeps waiting for a device that can approve it, where it would
+/// otherwise be approved here and then always refused by the runner. A
+/// trust or an apply, like an SSH window or an attest statement, is not
+/// checked by a runner and may be approved by any enrolled device.
+fn recipe_needs_es256(scope: &JobScope, has_es256_key: bool) -> Result<(), Fail> {
+    if matches!(scope, JobScope::Recipe(_)) && !has_es256_key {
+        return Err(Fail::new(
+            StatusCode::FORBIDDEN,
+            "device_cannot_approve_recipes",
+            "this device's key is not ES256, the only kind a recipe's runner checks; \
+             approve this request with another enrolled device",
+        ));
+    }
+    Ok(())
+}
+
 /// The approver's assertion in the form a recipe's runner takes it: the
 /// bytes the device sent, re-encoded, beside the job's nonce.
 fn approval_wire(nonce: &str, credential: &PublicKeyCredential) -> ApprovalWire {
@@ -1964,6 +1984,7 @@ async fn approve_finish(
                 )
             })?;
         let device_name = device.name.clone();
+        let has_es256_key = device.es256_key().is_some();
         if device.key.update_credential(&result) == Some(true) {
             d.store
                 .save_devices(&inner.devices)
@@ -1989,6 +2010,7 @@ async fn approve_finish(
                 // runner endpoints do, so an `untrust` since the last look
                 // counts.
                 refresh_trusted(&d, inner)?;
+                recipe_needs_es256(&scope, has_es256_key)?;
                 inner.jobs.approve(
                     now,
                     inner.grants.gate_mut(),
@@ -4237,6 +4259,37 @@ mod tests {
         assert!(text.starts_with("{\"kind\":\"recipe\","), "{text}");
         let back: JobScopeWire = serde_json::from_str(&text).unwrap();
         assert_eq!(scope_from_wire(back).unwrap(), scope);
+    }
+
+    #[test]
+    fn only_a_recipe_needs_a_device_with_an_es256_key() {
+        let recipe = JobScope::Recipe(RecipeScope {
+            recipe: "dns-record-delete".into(),
+            definition: "d".repeat(64),
+            args: "a".repeat(64),
+            tree: None,
+            runner_nonce: "e".repeat(64),
+        });
+        let trust = JobScope::Trust(TrustScope {
+            project: "net".into(),
+            baseline: None,
+            candidate: "c".repeat(64),
+            diff: "d".repeat(64),
+            schema: "5".repeat(64),
+            policy_version: 1,
+            files_changed: 1,
+            lines_added: 1,
+            lines_removed: 0,
+            schema_changed: false,
+        });
+        assert!(recipe_needs_es256(&recipe, true).is_ok());
+        let refused = recipe_needs_es256(&recipe, false).unwrap_err();
+        assert_eq!(refused.0, StatusCode::FORBIDDEN);
+        assert_eq!(refused.1.code, "device_cannot_approve_recipes");
+        assert!(refused.1.error.contains("another enrolled device"));
+        // Any enrolled device may still approve a trust.
+        assert!(recipe_needs_es256(&trust, true).is_ok());
+        assert!(recipe_needs_es256(&trust, false).is_ok());
     }
 
     #[test]

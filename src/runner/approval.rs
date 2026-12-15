@@ -7,9 +7,21 @@
 //! runner rebuilds the signed bytes from the scope it submitted, with the
 //! runner nonce it drew, and accepts the assertion only if a device key in
 //! its own configuration signed the SHA-256 of exactly those bytes, for the
-//! configured relying party and origin, with the user present. A daemon
-//! under someone else's control can then refuse work or lose results, and
-//! cannot get a recipe run.
+//! configured relying party and origin, with the user present.
+//!
+//! **What this proves, and what it does not.** It proves that a listed
+//! device signed these exact bytes for this job. A daemon that only says
+//! "approved", or that hands over a signature for anything else, gets
+//! nothing run. It does not prove what the person was shown when they
+//! approved. The web approve page is served by the daemon, at the very
+//! origin this check accepts, so a daemon under someone else's control can
+//! file a request of its own, let the runner build a true scope for it, and
+//! show the approver one request while the key signs another. One tap then
+//! yields an approval that passes every check here. What narrows this is an
+//! approver with its own display code that the daemon does not serve (the
+//! app, once it handles recipes), which recomputes the challenge from what
+//! it shows. Until then, "a daemon under someone else's control can refuse
+//! work or lose results, and nothing more" does not hold for recipes.
 //!
 //! The check is done directly with one ES256 verification from `ring`,
 //! which every binary already carries for TLS, and not through
@@ -31,6 +43,10 @@
 //! 6. The client data is an assertion (`webauthn.get`), from a listed
 //!    origin, not cross-origin, over the challenge computed here.
 //!
+//! Before any of that the runner checks the approval's age on its own
+//! clock ([`Approvers::too_old`]): a daemon cannot hold a real approval and
+//! release it hours later.
+//!
 //! Not checked, and why:
 //!
 //! - **User verification** (a PIN or biometric) is not required, as the
@@ -44,6 +60,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -103,6 +120,9 @@ pub enum Unverified {
     /// The runner nonce is not the one recorded for this job, or was
     /// already spent.
     NonceSpent,
+    /// The claim's answer came later after the submit than the runner's
+    /// own limit allows.
+    TooOld,
 }
 
 impl fmt::Display for Unverified {
@@ -125,6 +145,9 @@ impl fmt::Display for Unverified {
                 "the approval was made at an origin this runner does not list"
             }
             Unverified::WrongChallenge => "the approval is for another scope or another job",
+            Unverified::TooOld => {
+                "the approval arrived later after the submit than max_age_minutes allows"
+            }
             Unverified::NonceSpent => {
                 "the runner nonce is not the one recorded for this job, or was already used"
             }
@@ -148,6 +171,8 @@ pub struct Approvers {
     rp_id_hash: [u8; 32],
     origins: Vec<String>,
     allow_synced: bool,
+    /// How long after its submit a scope's approval is still acted on.
+    max_age: Duration,
     devices: Vec<Device>,
 }
 
@@ -238,6 +263,7 @@ impl Approvers {
                     rp_id_hash: [0; 32],
                     origins: Vec::new(),
                     allow_synced: false,
+                    max_age: Duration::from_secs(15 * 60),
                     devices: Vec::new(),
                 });
             }
@@ -252,6 +278,9 @@ impl Approvers {
         }
         if approval.origins.is_empty() {
             return Err("approval: origins must list at least one origin".to_string());
+        }
+        if approval.max_age_minutes == 0 {
+            return Err("approval: max_age_minutes must be at least 1".to_string());
         }
         for origin in &approval.origins {
             let ok = (origin.starts_with("https://") || origin.starts_with("http://"))
@@ -301,8 +330,16 @@ impl Approvers {
             rp_id_hash: challenge_of(approval.rp_id.as_bytes()),
             origins: approval.origins.clone(),
             allow_synced: approval.allow_synced_credentials,
+            max_age: Duration::from_secs(u64::from(approval.max_age_minutes) * 60),
             devices,
         })
+    }
+
+    /// True when an approval that arrives `age` after the runner submitted
+    /// its scope is too old to act on: more than `max_age_minutes`. The
+    /// caller measures `age` on its own monotonic clock.
+    pub fn too_old(&self, age: Duration) -> bool {
+        age > self.max_age
     }
 
     /// True when no device is listed, so no recipe can ever be verified.
@@ -484,7 +521,31 @@ mod tests {
             rp_id: RP_ID.into(),
             origins: vec![ORIGIN.into()],
             allow_synced_credentials: false,
+            max_age_minutes: 15,
         }
+    }
+
+    #[test]
+    fn an_approval_is_too_old_past_the_limit_and_not_at_it() {
+        let phone = Key::new(b"phone-credential");
+        let table: BTreeMap<String, ApproverConfig> =
+            [("phone".to_string(), phone.listed())].into();
+        let mut config = approval_config();
+        config.max_age_minutes = 2;
+        let a = Approvers::from_config(Some(&config), &table).unwrap();
+        assert!(!a.too_old(Duration::ZERO));
+        assert!(!a.too_old(Duration::from_secs(120)), "at the limit");
+        assert!(a.too_old(Duration::from_secs(120) + Duration::from_nanos(1)));
+        assert!(a.too_old(Duration::from_secs(3600)));
+        // The default, and the limit with no [approval] table at all.
+        let default = Approvers::from_config(Some(&approval_config()), &table).unwrap();
+        assert!(!default.too_old(Duration::from_secs(15 * 60)));
+        assert!(default.too_old(Duration::from_secs(15 * 60 + 1)));
+        let none = Approvers::from_config(None, &BTreeMap::new()).unwrap();
+        assert!(none.too_old(Duration::from_secs(15 * 60 + 1)));
+        // No limit is not a setting.
+        config.max_age_minutes = 0;
+        assert!(Approvers::from_config(Some(&config), &table).is_err());
     }
 
     fn approvers(keys: &[(&str, &Key)]) -> Approvers {

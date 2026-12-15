@@ -325,20 +325,43 @@ impl NonceRecord {
     /// Marks `runner_nonce` used for `job`. Succeeds only when the record
     /// holds exactly this job and this nonce, unused; the mark is on disk
     /// before this returns. Call it after the approval verified and before
-    /// anything is started.
-    pub fn spend(&self, job: u64, runner_nonce: &str) -> io::Result<()> {
-        let refuse = |what: &str| Err(io::Error::new(io::ErrorKind::InvalidInput, what));
-        let Some(mut entry) = self.read()? else {
-            return refuse("no runner nonce is recorded");
+    /// anything is started. The two ways it fails are kept apart: the
+    /// record says no ([`SpendError::Refused`]), or the record could not be
+    /// read or written ([`SpendError::Io`]). Nothing may start after either.
+    pub fn spend(&self, job: u64, runner_nonce: &str) -> Result<(), SpendError> {
+        let Some(mut entry) = self.read().map_err(SpendError::Io)? else {
+            return Err(SpendError::Refused("no runner nonce is recorded"));
         };
         if entry.job != job.to_string() || entry.runner_nonce != runner_nonce {
-            return refuse("the recorded runner nonce is for another job");
+            return Err(SpendError::Refused(
+                "the recorded runner nonce is for another job",
+            ));
         }
         if entry.used {
-            return refuse("the runner nonce was already used");
+            return Err(SpendError::Refused("the runner nonce was already used"));
         }
         entry.used = true;
-        self.write(&entry)
+        self.write(&entry).map_err(SpendError::Io)
+    }
+}
+
+/// Why [`NonceRecord::spend`] did not mark a nonce used.
+#[derive(Debug)]
+pub enum SpendError {
+    /// The record holds another job, another nonce, a nonce already used,
+    /// or nothing: this approval is not to be acted on.
+    Refused(&'static str),
+    /// The record could not be read or written: a fault of this runner's
+    /// own storage, not of the approval.
+    Io(io::Error),
+}
+
+impl std::fmt::Display for SpendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SpendError::Refused(why) => f.write_str(why),
+            SpendError::Io(e) => write!(f, "nonce.json: {e}"),
+        }
     }
 }
 
@@ -375,10 +398,15 @@ mod tests {
         assert!(record.spend(7, &n1).is_err());
         record.spend(8, &n2).unwrap();
 
-        // A record that cannot be read refuses both, never a clean start.
+        // Each refusal above is the record saying no, not a storage fault.
+        assert!(matches!(record.spend(8, &n2), Err(SpendError::Refused(_))));
+        assert!(matches!(record.spend(7, &n1), Err(SpendError::Refused(_))));
+
+        // A record that cannot be read refuses both, never a clean start,
+        // and is told apart from the record saying no.
         std::fs::write(paths.nonce_json(), b"{").unwrap();
         assert!(record.submit(10, &"3".repeat(64)).is_err());
-        assert!(record.spend(8, &n2).is_err());
+        assert!(matches!(record.spend(8, &n2), Err(SpendError::Io(_))));
 
         // The journal beside it is untouched by any of this.
         assert!(!paths.journal_json().exists());

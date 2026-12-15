@@ -264,7 +264,8 @@ starts with `-`. A result field is `{ pattern = "..." }`.
 
 Two more tables say whose approval of a recipe the runner accepts (see
 [Approver keys](#approver-keys)). `[approval]` has `rp_id`, `origins` (a
-list, at least one) and `allow_synced_credentials` (default false). Each
+list, at least one), `allow_synced_credentials` (default false) and
+`max_age_minutes` (default 15; 0 is refused). Each
 `[approvers.<handle>]` has `credential_id` and `public_key`, both unpadded
 URL-safe base64, the key being the device's uncompressed P-256 point (65
 bytes). Refused at load: an approver with no `[approval]` table, an empty
@@ -284,7 +285,24 @@ device gives when the person approves.
 The runner does not take the daemon's word that a recipe job was approved.
 It checks the approver's signature itself, against device keys in its own
 configuration, and runs nothing otherwise. There is no setting that turns
-this off. So a runner that has recipes needs the keys:
+this off.
+
+**What the check proves, and what it does not.** It proves that a device
+listed here signed these exact bytes (the recipe, its definition, the
+arguments, this job's nonces) for this job. It does not prove what the
+person was shown when they approved. The web approve page is served by the
+daemon, at the origin listed in `[approval]`, so a daemon under someone
+else's control can file a request of its own, let the runner build a true
+scope for it, and show the approver one request while the key signs
+another. One tap then yields an approval that passes every check below, and
+the recipe runs with its secrets. What narrows this is an approver with its
+own display code that the daemon does not serve: the app, once it shows
+recipes, recomputes what is signed from what it displays. Until then, treat
+the daemon's host as able to get a configured recipe run with parameters of
+its choosing if the approver taps, and do not configure recipes on a runner
+whose daemon is trusted less than the runner itself.
+
+A runner that has recipes needs the keys:
 
 1. At the daemon's console, where `enroll` is run:
    `shoephoned devices --export-keys`. It prints one table per enrolled
@@ -298,7 +316,11 @@ this off. So a runner that has recipes needs the keys:
 
    The table's name is the device's handle, which `shoephoned devices` lists
    beside the device's name. Neither value is secret. A device whose key is
-   not ES256 is left out and named on stderr.
+   not ES256 is left out and named on stderr; the daemon refuses such a
+   device's approval of a recipe (`device_cannot_approve_recipes`), and the
+   request keeps waiting for a device that can. Run the export when a
+   device is enrolled, in the same sitting at the console, not later from
+   a host that may have been tampered with since.
 2. Paste the tables for the devices that may approve recipes into the
    runner's configuration, and add the `[approval]` table with the daemon's
    own `rp_id` and `rp_origin`:
@@ -310,10 +332,23 @@ this off. So a runner that has recipes needs the keys:
    ```
 
 3. `shoephone-runner check-config`, then restart the runner.
+4. Confirm each table against the device itself. With each device, approve
+   one recipe request and read the runner's log: `job <id>: approval by
+   device "<handle>" verified` names the table whose key checked that
+   device's signature, which only that device's own key can do. Keep
+   exactly one table per device you hold, each confirmed this way, and
+   remove any table that no device of yours has confirmed.
 
-Do this at the runner's console, from the daemon's console output. The
-point of the check is that the daemon cannot choose the keys, so do not
-fetch them from the daemon's API.
+Do this at the runner's console, from the daemon's console output, and do
+not fetch keys from the daemon's API. **The export is only as good as the
+daemon's host was when it ran.** It reads the daemon's own device file,
+which the daemon's host can write, and it prints no name. A daemon host
+compromised before an export can have its own credential in that file, and
+an operator who pastes every table gives that key the power to approve any
+recipe. Step 4 is the check that exists today: a key that is not a device
+of yours never gets a confirming log line, and a table count that does not
+match the devices you hold is the sign. Nothing today shows a credential id
+or a key fingerprint on the device itself to compare before pasting.
 
 Enrolling a new device does not make it an approver of recipes until its
 table is added here; forgetting a device at the daemon does not stop the
@@ -328,12 +363,24 @@ signature verifies against that device's key; the signed data names this
 synced; the signed client data is an assertion, made at a listed origin,
 over the challenge the runner computes from the scope it submitted, the
 nonce it drew for that job, and the daemon's nonce; and the runner's nonce
-has not been used before (`nonce.json`, under [State](#state)). User
+has not been used before (`nonce.json`, under [State](#state)). Before
+all of that it checks the approval's age: the claim's answer must arrive
+within `max_age_minutes` (in `[approval]`, default 15, at least 1) of the
+moment the runner submitted the scope, measured on the runner's own
+monotonic clock. The daemon's own timeouts are shorter (a request waits 5
+minutes for its verdict by default), but the runner does not rely on them:
+without its own limit a daemon could hold a real approval and hand it over
+hours later, at a time of its choosing. A runner restart drops every
+pending job in any case, so an approval never outlives the runner process
+that submitted its scope. User
 verification (a PIN or biometric) is not required, as the daemon does not
 require it, and the signature counter is not used: the nonce is what stops
 a replay. Any failure ends the job `recipe_failed`, category
 `approval_unverified`, with nothing run; the reason is in the runner's own
-log (`job <id>: not run: ...`), not in what the daemon is told.
+log (`job <id>: not run: ...`), not in what the daemon is told. One failure
+has its own category: when `nonce.json` cannot be read or written the job
+ends `recipe_failed` / `journal_unavailable`, also with nothing run,
+because that is a fault of the runner's storage and not of the approval.
 
 ## Recipe jobs
 
@@ -436,15 +483,34 @@ a `one_of` with more than 64 values. No released runner ran a recipe before
 this version, so only a table written ahead of it is affected; the fix is
 to edit the table.
 
-From the version that checks approvals, a runner with recipe tables also
-needs the `[approval]` and `[approvers.<handle>]` tables (see
-[Approver keys](#approver-keys)). Without them it starts, serves Terraform,
-and ends every recipe job `plan_failed` / `no_approver_keys`. The daemon
-must be at least as new: a daemon from before approvals were forwarded
-sends none with a claim, and this runner then ends every recipe job
-`recipe_failed` / `approval_unverified` after the approver has already
-tapped. Upgrade the daemon first, or leave recipes out of its configuration
-until it is upgraded. Trust and apply work in either order.
+**Before upgrading a runner that has recipe tables to the version that
+checks approvals, add the `[approval]` and `[approvers.<handle>]` tables to
+its configuration** (see [Approver keys](#approver-keys)), and upgrade the
+daemon first. In order:
+
+1. Upgrade the daemon. A daemon from before approvals were forwarded sends
+   none with a claim, and a new runner then ends every recipe job
+   `recipe_failed` / `approval_unverified` after the approver has already
+   tapped.
+2. At the daemon's console, `shoephoned devices --export-keys`; add the
+   tables and `[approval]` to the runner's configuration.
+3. `shoephone-runner check-config` with the new binary. With recipes and no
+   approver it prints three lines starting `shoephone-runner: WARNING:` on
+   stderr and `"warnings": ["no_approver_keys"]` with `--json`. It still
+   exits 0, on purpose: that configuration serves Terraform correctly, and
+   a nonzero status would block a deploy that only uses Terraform. Read
+   stderr.
+4. Restart the runner.
+
+A runner upgraded without the tables does not run recipes unverified: it
+starts, serves Terraform, and ends every recipe job `plan_failed` /
+`no_approver_keys` before anyone is asked. That is a change from the
+version before, which ran a recipe on the daemon's approval alone. Trust
+and apply work in either upgrade order.
+
+One more change of behavior: a recipe claim whose answer is lost on the way
+back now runs nothing (see [Recipe jobs](#recipe-jobs)), where the version
+before ran it once the daemon showed the job claimed.
 
 ## Going back to an older runner
 
@@ -473,17 +539,21 @@ the daemon's `[recipes]` table too.
 
 ## State
 
-Under `state_dir/recipes/<name>/`, for a recipe that has been claimed at
-least once: `journal.json`, in the same form as a project's below, with
-`kind` `recipe`, `applying` meaning the command had started, and one more
-field while `reporting`: `run`, the report to send
-(`{ exit_status, duration_ms, fields }`). Beside it, `nonce.json`:
-`{ job, runner_nonce, used }`, the nonce the runner drew for the scope it
-last submitted for this recipe, written before the submit and marked `used`
-after the approval verified and before anything starts. An approval is
-acted on only for that job and that nonce, and only while `used` is false.
-An older runner never opens this file, and the journal beside it is
-unchanged.
+Under `state_dir/recipes/<name>/`, two files that appear at different
+times. `nonce.json` appears once a scope has been submitted for the recipe,
+whether or not it was ever approved or claimed: `{ job, runner_nonce, used
+}`, the nonce the runner drew for the scope it last submitted, written
+before the submit and marked `used` after the approval verified and before
+anything starts. An approval is acted on only for that job and that nonce,
+and only while `used` is false. If the file cannot be read, the recipe's
+next request ends `plan_failed` / `journal_unavailable` and a claim ends
+`recipe_failed` / `journal_unavailable`, until the file is repaired or
+removed; nothing runs meanwhile. An older runner never opens this file.
+`journal.json` appears once a job of the recipe has been claimed, in the
+same form as a project's below, with `kind` `recipe`, `applying` meaning the
+command had started, and one more field while `reporting`: `run`, the
+report to send (`{ exit_status, duration_ms, fields }`). It is written as
+it was before `nonce.json` existed.
 
 Under `state_dir/projects/<name>/`:
 
