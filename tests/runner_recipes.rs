@@ -975,6 +975,8 @@ struct Between {
     /// or taken away when this is `null`: what a daemon that lies about an
     /// approval, or one from before approvals were forwarded, hands over.
     claim_approval: Arc<Mutex<Option<Value>>>,
+    /// Set this member of the next claim's answer to this value.
+    claim_member: Arc<Mutex<Option<(&'static str, Value)>>>,
 }
 
 async fn pass_on(State(b): State<Between>, req: Request) -> Response {
@@ -1053,6 +1055,9 @@ async fn pass_on(State(b): State<Between>, req: Request) -> Response {
             Some(other) => reply["approval"] = other,
             None => {}
         }
+        if let Some((member, value)) = b.claim_member.lock().unwrap().take() {
+            reply[member] = value;
+        }
         serde_json::to_vec(&reply).unwrap()
     } else {
         answer
@@ -1082,6 +1087,7 @@ async fn between(upstream: &str, older: bool) -> (Between, String) {
         poll_kind: Arc::new(Mutex::new(None)),
         claims: Arc::new(Mutex::new(Vec::new())),
         claim_approval: Arc::new(Mutex::new(None)),
+        claim_member: Arc::new(Mutex::new(None)),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1795,4 +1801,44 @@ async fn the_exported_keys_are_what_the_runner_takes_and_hold_nothing_else() {
     fx.approve(id).await;
     let _runner = step(runner).await;
     assert_eq!(fx.status(id).await["result"], "ran");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_apply_claim_that_hands_back_another_scope_applies_nothing() {
+    // Rollout rule 5: the claim's answer changed type under the Terraform
+    // path, and the comparison of its scope with the submitted one is the
+    // statement that changed. A trust and an apply through the stand-in
+    // show it still passes what it passed; this shows it still refuses.
+    let mut fx = Fx::new("applyswap", true, true).await;
+    let (b, url) = between(&fx.base, false).await;
+    fx.cfg.daemon = url;
+    let runner = fx.runner().await;
+    let runner = fx.trust_then_apply(runner).await;
+    let applies = |fx: &Fx| {
+        std::fs::read_to_string(fx.root.join("record"))
+            .unwrap()
+            .matches("arg:apply")
+            .count()
+    };
+    assert_eq!(applies(&fx), 1);
+
+    let body = ApplyBody {
+        project: "web".into(),
+        manifest: r#"{"region":"east"}"#.into(),
+        allow_destroy: false,
+        reason: "runner recipe test: an apply whose claim is changed".into(),
+        requester: "test".into(),
+        context: None,
+    };
+    let c = fx.client.clone();
+    let id = blocking(move || c.apply(&body)).await.unwrap().id;
+    let runner = step(runner).await;
+    assert_eq!(fx.status(id).await["state"], "waiting");
+    fx.approve(id).await;
+    *b.claim_member.lock().unwrap() = Some(("plan", json!("f".repeat(64))));
+    let _runner = step(runner).await;
+    let st = fx.status(id).await;
+    assert_eq!(st["result"], "apply_failed", "{st}");
+    assert_eq!(st["failure"]["category"], "scope_mismatch", "{st}");
+    assert_eq!(applies(&fx), 1, "the second apply did not run");
 }

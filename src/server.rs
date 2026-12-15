@@ -4240,6 +4240,25 @@ mod tests {
     }
 
     #[test]
+    fn an_approval_is_dropped_once_its_job_is_no_longer_approved() {
+        // An approval kept for a job the state machine no longer knows (it
+        // lapsed, or was pruned) goes at the next housekeeping pass.
+        let mut inner = inner_with(test_grants());
+        inner.approvals.insert(
+            7,
+            ApprovalWire {
+                nonce: "0".repeat(64),
+                credential_id: "aWQ".into(),
+                authenticator_data: "YXV0aA".into(),
+                client_data_json: "e30".into(),
+                signature: "c2ln".into(),
+            },
+        );
+        prune_jobs(&mut inner, SystemTime::now());
+        assert!(inner.approvals.is_empty());
+    }
+
+    #[test]
     fn a_claims_answer_is_the_scope_and_gains_only_an_approval() {
         let recipe = scope_to_wire(&JobScope::Recipe(RecipeScope {
             recipe: "dns-record-delete".into(),

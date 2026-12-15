@@ -131,14 +131,13 @@ fn check_config_says_when_recipes_have_no_approver_and_lists_the_ones_there_are(
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["approvers"], serde_json::json!([]));
 
-    // With a device listed there is nothing to say. The key is invented:
-    // 0x04 and 64 zero bytes has the shape of a public key and is not one.
-    let approver = format!(
-        "\n[approval]\nrp_id = \"approve.example.internal\"\n\
+    // With a device listed there is nothing to say. The key is nobody's:
+    // the P-256 base point, a well-known constant.
+    let approver = "\n[approval]\nrp_id = \"approve.example.internal\"\n\
          origins = [\"https://approve.example.internal\"]\n\n\
-         [approvers.1a2b3c4d]\ncredential_id = \"AQIDBAUGBwg\"\npublic_key = \"B{}\"\n",
-        "A".repeat(86)
-    );
+         [approvers.1a2b3c4d]\ncredential_id = \"AQIDBAUGBwg\"\n\
+         public_key = \"BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU\"\n"
+        .to_string();
     std::fs::write(&file, with_recipe(&program) + &approver).unwrap();
     let out = runner(&["--config", path, "--json", "check-config"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
@@ -146,10 +145,11 @@ fn check_config_says_when_recipes_have_no_approver_and_lists_the_ones_there_are(
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["approvers"], serde_json::json!(["1a2b3c4d"]));
 
-    // A bad approver table stops the config from loading at all.
+    // A mistyped key is not a point on the curve, and stops the config
+    // from loading at all.
     std::fs::write(
         &file,
-        with_recipe(&program) + &approver.replace("public_key = \"B", "public_key = \"C"),
+        with_recipe(&program) + &approver.replace("BGsX0f", "BGsX0g"),
     )
     .unwrap();
     let out = runner(&["--config", path, "check-config"]);

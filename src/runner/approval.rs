@@ -189,6 +189,20 @@ fn decode(text: &str, max: usize) -> Result<Vec<u8>, Unverified> {
     Ok(bytes)
 }
 
+/// True when `point` is a point on the P-256 curve, so a mistyped key is
+/// refused when the configuration loads and not at the first approval.
+/// `ring` has no call that only parses a public key; a key agreement with
+/// a throwaway private key performs the same check and its result is
+/// dropped.
+fn on_curve(point: &[u8]) -> bool {
+    use ring::agreement::{ECDH_P256, EphemeralPrivateKey, UnparsedPublicKey, agree_ephemeral};
+    let Ok(ours) = EphemeralPrivateKey::generate(&ECDH_P256, &ring::rand::SystemRandom::new())
+    else {
+        return false;
+    };
+    agree_ephemeral(ours, &UnparsedPublicKey::new(&ECDH_P256, point), |_| ()).is_ok()
+}
+
 /// True for exactly 64 lowercase hex characters, the daemon's nonce.
 fn is_nonce(text: &str) -> bool {
     text.len() == 64
@@ -263,11 +277,11 @@ impl Approvers {
             let point = URL_SAFE_NO_PAD
                 .decode(&a.public_key)
                 .ok()
-                .filter(|p| p.len() == POINT_LEN && p[0] == 0x04)
+                .filter(|p| p.len() == POINT_LEN && p[0] == 0x04 && on_curve(p))
                 .ok_or_else(|| {
                     format!(
-                        "approver {handle}: public_key is not an uncompressed P-256 point \
-                         (65 bytes, unpadded URL-safe base64), as \
+                        "approver {handle}: public_key is not a point on the P-256 curve in \
+                         uncompressed form (65 bytes, unpadded URL-safe base64), as \
                          `shoephoned devices --export-keys` prints it"
                     )
                 })?;
@@ -409,6 +423,8 @@ mod tests {
         cross_origin: bool,
         scope: RecipeScope,
         nonce: String,
+        /// Sign these bytes' challenge and not the scope's.
+        other_bytes: Option<Vec<u8>>,
     }
 
     fn scope() -> RecipeScope {
@@ -430,12 +446,16 @@ mod tests {
             cross_origin: false,
             scope: scope(),
             nonce: NONCE.into(),
+            other_bytes: None,
         }
     }
 
     fn assertion(key: &Key, m: &Made) -> ApprovalWire {
-        let challenge =
-            URL_SAFE_NO_PAD.encode(challenge_of(&m.scope.bytes_to_sign(&m.nonce).unwrap()));
+        let bytes = m
+            .other_bytes
+            .clone()
+            .unwrap_or_else(|| m.scope.bytes_to_sign(&m.nonce).unwrap());
+        let challenge = URL_SAFE_NO_PAD.encode(challenge_of(&bytes));
         let client_data = serde_json::json!({
             "type": m.ty,
             "challenge": challenge,
@@ -559,6 +579,41 @@ mod tests {
                 "change {i}"
             );
         }
+    }
+
+    #[test]
+    fn an_approval_of_another_kind_of_request_is_refused() {
+        // The listed device approved something real, for this relying party
+        // and at this origin, and it was not a recipe: an attest statement,
+        // an apply, or bytes that only start like a recipe scope.
+        let phone = Key::new(b"phone-credential");
+        let a = approvers(&[("phone", &phone)]);
+        let recipe_bytes = String::from_utf8(scope().bytes_to_sign(NONCE).unwrap()).unwrap();
+        for other in [
+            format!(
+                "shoephone-attest-v1\nservice=board\naction=run\nservice_nonce=x\nnonce={NONCE}\n"
+            ),
+            recipe_bytes.replace("shoephone-recipe-v1", "shoephone-apply-v1"),
+            recipe_bytes.replace("shoephone-recipe-v1", "shoephone-recipe-v2"),
+            format!("{recipe_bytes}extra=1\n"),
+            recipe_bytes.trim_end().to_string(),
+        ] {
+            let mut m = made();
+            m.other_bytes = Some(other.clone().into_bytes());
+            assert_eq!(
+                a.verify(&scope(), Some(&assertion(&phone, &m))),
+                Err(Unverified::WrongChallenge),
+                "{other:?}"
+            );
+        }
+        // The same helper with the recipe's own bytes is accepted, so the
+        // refusals above are about the bytes.
+        let mut m = made();
+        m.other_bytes = Some(recipe_bytes.into_bytes());
+        assert_eq!(
+            a.verify(&scope(), Some(&assertion(&phone, &m))),
+            Ok("phone")
+        );
     }
 
     #[test]
@@ -799,13 +854,24 @@ mod tests {
             f(&mut a);
             assert!(Approvers::from_config(Some(&a), &one).is_err(), "edit {i}");
         }
-        let bad_key: [fn(&mut ApproverConfig); 5] = [
+        let bad_key: [fn(&mut ApproverConfig); 7] = [
             |k| k.credential_id = String::new(),
             |k| k.credential_id = "not base64!".into(),
             |k| k.public_key = "AAAA".into(),
             |k| k.public_key.push('A'),
             // A compressed-point prefix where 0x04 belongs.
             |k| k.public_key.replace_range(0..2, "Ag"),
+            // The right shape, and not a point on the curve: all zeros, and
+            // a real key with one character mistyped.
+            |k| k.public_key = format!("B{}", "A".repeat(86)),
+            |k| {
+                let c = if k.public_key.as_bytes()[40] == b'A' {
+                    "B"
+                } else {
+                    "A"
+                };
+                k.public_key.replace_range(40..41, c);
+            },
         ];
         for (i, f) in bad_key.iter().enumerate() {
             let mut k = phone.listed();

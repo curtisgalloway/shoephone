@@ -497,15 +497,18 @@ record_id = { pattern = "^[0-9a-f]{8}$" }
         assert!(parse(&bad).unwrap_err().contains("shell"));
     }
 
-    /// The two tables M5 adds, with an invented key (the point is not on
-    /// the curve; the shape is all the loader checks).
+    /// A public key for the examples here: the P-256 base point, whose
+    /// private key is 1. A well-known constant, on the curve, nobody's key.
+    const EXAMPLE_KEY: &str =
+        "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU";
+
+    /// The two tables M5 adds.
     fn with_approver() -> String {
         format!(
             "{EXAMPLE}\n[approval]\nrp_id = \"approve.example.internal\"\n\
              origins = [\"https://approve.example.internal\"]\n\n\
              [approvers.1a2b3c4d]\ncredential_id = \"AQIDBAUGBwg\"\n\
-             public_key = \"B{}\"\n",
-            "A".repeat(86)
+             public_key = \"{EXAMPLE_KEY}\"\n"
         )
     }
 
@@ -570,11 +573,15 @@ record_id = { pattern = "^[0-9a-f]{8}$" }
             ),
             (
                 "a public key of the wrong length",
-                good.replace(&"A".repeat(86), &"A".repeat(85)),
+                good.replace(EXAMPLE_KEY, &EXAMPLE_KEY[..86]),
             ),
             (
                 "a public key that is not an uncompressed point",
                 good.replace("public_key = \"B", "public_key = \"A"),
+            ),
+            (
+                "a public key with one character mistyped, so off the curve",
+                good.replace("BGsX0f", "BGsX0g"),
             ),
             (
                 "a credential id that is not base64url",
