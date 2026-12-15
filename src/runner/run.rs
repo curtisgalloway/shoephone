@@ -127,7 +127,7 @@ const RETRY_WINDOW: Duration = Duration::from_secs(60);
 /// Largest `review.json` the runner reads back from the worker.
 const MAX_REVIEW_BYTES: u64 = 64 * 1024 * 1024;
 /// How many submitted jobs the runner keeps waiting for a verdict or a
-/// claim. An honest daemon has one job awaiting a verdict and at most its
+/// claim. A daemon that keeps its own rules has one job awaiting a verdict and at most its
 /// own running limit approved, so this is far above anything real; it
 /// bounds what a daemon that keeps handing out work can make the runner
 /// hold (a trust job's archive is held in memory).
@@ -353,7 +353,7 @@ pub struct Runner {
     cfg: Arc<RunnerConfig>,
     client: RunnerClient,
     /// The jobs this runner has submitted and not yet claimed or seen end,
-    /// by job id. With an honest daemon that is one job awaiting its
+    /// by job id. With a daemon that keeps its own rules that is one job awaiting its
     /// verdict, plus any recipe approvals waiting for room to run.
     pending: BTreeMap<u64, Pending>,
     unreported: Vec<Unreported>,
@@ -1032,7 +1032,7 @@ impl Runner {
 
     /// Makes each job id appear once among the recovered results. Two open
     /// records for one id (a job's own journal and an older one, or two
-    /// names under one id) do not come from an honest daemon and a sound
+    /// names under one id) do not come from a daemon that keeps its own rules and a sound
     /// disk. The job is then reported once: with the result both records
     /// hold when they agree, and as an unknown outcome when they do not,
     /// since nobody can say which is true. That result is written to the
@@ -1940,7 +1940,7 @@ impl Runner {
             return Ok(());
         }
         if self.pending.len() >= MAX_PENDING {
-            // More submitted jobs than an honest daemon can have open.
+            // More submitted jobs than a daemon that keeps its own rules can have open.
             eprintln!(
                 "shoephone-runner: job {} refused: {} submitted jobs are already waiting",
                 j.id,

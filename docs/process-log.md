@@ -375,3 +375,47 @@ plan's backlog, not here.
 - Would have prevented it: the grep for those words, already run over the
   diff, run over the message file too.
 - Fix belongs in: the agent's own practice.
+
+## 2026-12-14T21:11-08:00 — A commit gated on a pipeline that ends in a filter
+
+- Chapter: M7.
+- What happened: the command that made the second M7 commit ran
+  `cargo clippy ... | tail -3 && git commit`. The exit status of that
+  pipeline is `tail`'s, so the commit was made although `clippy` had
+  failed on an unused test helper. The repository's instructions name this
+  exact mistake. The next commit restored a clean `clippy` and says so in
+  its message.
+- Cost: one commit on the branch that does not pass the project checks.
+- Would have prevented it: running each check as its own command and
+  reading its exit status, which every later check in the session did.
+- Fix belongs in: the agent's own practice; a pre-commit hook that runs
+  the four checks would make it mechanical.
+
+## 2026-12-14T21:11-08:00 — A test that asserted more than the design can give
+
+- Chapter: M7.
+- What happened: the first version of the kind-mismatch test asserted the
+  job ended at the daemon. It cannot, when the daemon itself knows the
+  job's true kind and is handed a result of another kind. What B8 asks is
+  that the loop is not held. The test now shows that, and the case with
+  nobody lying, in which the result is taken.
+- Cost: one rewrite of one test.
+- Would have prevented it: writing down, before the test, which party
+  decides each outcome the test asserts.
+- Fix belongs in: the agent's own practice.
+
+## 2026-12-14T21:20-08:00 — A running job acted on again, found by a check and not by the author
+
+- Chapter: M7.
+- What happened: the loop rewrite kept submitted jobs by id and never
+  asked whether an id in a poll's answer belonged to a job already
+  running. An automated security check of the commit found it. The
+  shared-state table written afterward has a row for a job's directories;
+  writing that table before the code would have asked "who else can touch
+  this directory" at the right time.
+- Cost: one fix commit and one test, during the build and not after the
+  review.
+- Would have prevented it: the shared-state table first, with one row per
+  directory and every function that writes it.
+- Fix belongs in: the `project-plan` skill's guidance for a milestone
+  whose review focus is shared state (draft the table before the code).

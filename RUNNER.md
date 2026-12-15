@@ -38,9 +38,12 @@ whatever `journal.json` left open, before the first poll:
   `runner_restarted`, and a half-installed trust is put back;
 - a result journaled but not acknowledged is sent again.
 
-Each recipe that has ever been claimed here has a journal of its own, under
-`state_dir/recipes/<name>/`, and startup acts on those too, whether or not
-the configuration still has the recipe:
+Each recipe job that is claimed here has a journal of its own, in
+`state_dir/recipes/<name>/jobs/<job>/`, and startup acts on every one it
+finds, whether or not the configuration still has the recipe. It also reads
+the one journal per recipe, `state_dir/recipes/<name>/journal.json`, that a
+runner from before several recipes ran at once kept, so a claim such a
+runner left open is reported too. For each open job:
 
 - a recipe claimed with nothing started is reported `recipe_failed` with
   category `runner_restarted`: nothing ran;
@@ -49,11 +52,19 @@ the configuration still has the recipe:
 - a result journaled but not acknowledged is sent again, with its exit
   status, run time and result fields.
 
+Each open job is reported once and none is run again, however many there
+are. A job directory with nothing open in it (a scope that was submitted
+and never claimed) is removed. Two open records that name one job are
+reported once: with the result both hold, or `outcome_unknown` when they
+differ.
+
 Startup does not finish until the daemon has every one of these (it retries
-with backoff). An unreadable journal stops the runner (exit 3) until the
-operator checks the project, or the recipe's last run, by hand. Anything
-directly under `state_dir/recipes/` that is not a directory is logged and
-passed over; it does not stop the runner. With no
+with backoff). An unreadable journal, or a job directory whose journal
+names another job, stops the runner (exit 3) until the operator checks the
+project, or the recipe's last run, by hand. Anything
+directly under `state_dir/recipes/` that is not a directory, and anything
+under a recipe's `jobs/` that is not a directory named by a job id, is
+logged and passed over; it does not stop the runner. With no
 `state_dir/recipes/` directory, as on a runner that has never run a recipe,
 none of the recipe steps happens.
 
@@ -264,8 +275,10 @@ starts with `-`. A result field is `{ pattern = "..." }`.
 
 Two more tables say whose approval of a recipe the runner accepts (see
 [Approver keys](#approver-keys)). `[approval]` has `rp_id`, `origins` (a
-list, at least one), `allow_synced_credentials` (default false) and
-`max_age_minutes` (default 15; 0 is refused). Each
+list, at least one), `allow_synced_credentials` (default false),
+`max_age_minutes` (default 15; 0 is refused) and `max_running_recipes`
+(default 4; 0 is refused: how many approved recipes this runner runs at
+once, see [Recipe jobs](#recipe-jobs)). Each
 `[approvers.<handle>]` has `credential_id` and `public_key`, both unpadded
 URL-safe base64, the key being the device's uncompressed P-256 point (65
 bytes). Refused at load: an approver with no `[approval]` table, an empty
@@ -395,8 +408,56 @@ because that is a fault of the runner's storage and not of the approval.
 
 ## Recipe jobs
 
-A recipe job goes through the same loop as a trust or an apply, one job at a
-time.
+A recipe job goes through the same loop as a trust or an apply. A trust and
+an apply are done by the loop itself, one at a time, as before. A claimed
+recipe runs on a thread of its own while the loop goes on polling, so
+several recipes run at once, and a recipe runs beside a trust or an apply.
+
+- **Several at once, and the runner's own limits.** The runner runs at most
+  `[approval] max_running_recipes` recipes at once (default 4; 0 is
+  refused), and never two runs of one recipe unless this runner's own
+  `[recipes.<name>]` table says `parallel = true`. These are the runner's
+  rules: it keeps them whatever the daemon's `[policy]
+  max_running_recipes` and `[recipes.<name>] parallel` say and whatever the
+  daemon hands out. An approval over a limit is not failed. It is left
+  unclaimed and claimed when a running recipe has ended, whether or not the
+  daemon hands it out again; if that takes longer than the runner's
+  `max_age_minutes` or the daemon's own limit for an unclaimed approval, it
+  ends there with nothing run. **Keep the daemon's limits no looser than
+  the runner's.** The daemon hands out an approved job ahead of anything
+  queued until it is claimed, so while an approval waits for room on the
+  runner, the runner is handed no new request, a trust or an apply
+  included. With the two limits equal (both default to 4) and `parallel`
+  the same on both sides, the daemon refuses such a request `busy` before
+  anyone is asked and this never happens.
+- **What is done on which thread.** Everything up to and including the
+  claim, and every exchange with the daemon, is the loop's. The recipe's
+  thread verifies the approval, marks the nonce used, checks the
+  definition, resolves the secrets, journals the start and runs the
+  command. Its result is taken in by the loop's next pass (within about a
+  tenth of a second when the loop is idle; after the current Terraform step
+  when the loop is planning or applying) and sent then.
+- **One recipe does not affect another.** A command that fails or is killed
+  at its timeout ends its own job. If the runner's own code fails on a
+  recipe's thread (a panic), that job alone is reported: `recipe_failed`,
+  category `worker_panicked`, when nothing had been started, and
+  `outcome_unknown` once the start had been journaled. The loop and the
+  other recipes go on.
+- **A job handed out twice.** The runner does not trust the daemon to name
+  a job once. While a recipe is running, or its result is not delivered
+  yet, an answer from the daemon that names that job again (as new work,
+  as approved, under any kind) is logged and nothing is done with it.
+- **Stopping.** A runner with recipes takes the first `SIGTERM` or `SIGINT`
+  as "stop": it takes no new work, waits for the recipes that are running,
+  each within its own `timeout_minutes`, sends their results and exits 0.
+  A second signal ends it at once. Whatever was still running then is found
+  in its journal at the next start and reported `outcome_unknown`; a result
+  that could not be sent is sent at the next start. A job that was
+  submitted and not yet claimed is dropped, as at any restart: if it is
+  approved later, the next start claims it and reports it failed with
+  nothing run. A runner with no recipes does not handle the signal and is
+  ended by it, as before. Under systemd, see the note on `KillMode` in
+  [Upgrading](#upgrading-a-runner-that-has-recipe-tables).
 
 - **The catalog.** At start, and whenever the answer to a poll carries the
   header `shoephone-recipe-catalog: wanted` (the daemon restarted, or never
@@ -458,9 +519,11 @@ time.
   declared result fields; or `recipe_failed` with category `exit_status`
   (and the status), `timeout` or `signal`, and no field. Nothing the command
   printed is sent.
-- **The journal.** `state_dir/recipes/<name>/journal.json` records the claim
-  before it is sent, the start before the command runs, and the result with
-  its report before `finish` is sent, as a project's journal does.
+- **The journal.** `state_dir/recipes/<name>/jobs/<job>/journal.json`
+  records the claim before it is sent, the start before the command runs,
+  and the result with its report before `finish` is sent, as a project's
+  journal does. One file per job, so two runs of one recipe never share
+  one; the job's directory is removed when the daemon has its result.
 - **An approval with nothing behind it.** If the runner restarted after the
   submit it has no arguments for the approval, so it claims the job and
   reports it `recipe_failed`, category `plan_lost`, with nothing run. If
@@ -477,9 +540,12 @@ time.
 - **A kind that does not fit its name.** The runner does not trust the
   daemon to pair a job's kind with its name. An approved trust or apply
   whose project is one of this runner's recipes, or an approved recipe
-  named after one of its projects, is logged and not claimed, and lapses at
-  the daemon. A new job of that sort is refused (`unknown_project` or
-  `unknown_recipe`).
+  named after one of its projects, is logged, claimed and reported failed
+  with nothing run (`plan_lost`), like any approval the runner has no plan
+  for, and recorded by its kind from the claim to the result. (It used to
+  be left unclaimed, and the daemon then handed it out on every poll until
+  it lapsed, so the runner served nothing else meanwhile.) A new job of
+  that sort is refused (`unknown_project` or `unknown_recipe`).
 
 ## Upgrading a runner that has recipe tables
 
@@ -523,23 +589,70 @@ One more change of behavior: a recipe claim whose answer is lost on the way
 back now runs nothing (see [Recipe jobs](#recipe-jobs)), where the version
 before ran it once the daemon showed the job claimed.
 
+### The version that runs several recipes at once
+
+**A runner built from the version that runs several recipes at once, or any
+later one, is not to be deployed until the Linux verification in the
+recipe plan's last milestone (M9) has passed.** That version changes the
+loop every Terraform job goes through, it was built and tested on a
+machine that cannot run the sandbox, and no test deployment was available
+when it was built. The daemon is not changed by it and may be upgraded at
+any time.
+
+What changes for a runner that is upgraded to it:
+
+- **On disk.** A recipe job's journal and nonce record move from one pair
+  per recipe (`state_dir/recipes/<name>/journal.json` and `nonce.json`) to
+  one pair per job (`state_dir/recipes/<name>/jobs/<job>/`), removed when
+  the job is over. Nothing needs to be moved by hand: the new runner reads
+  the older journal at start and reports a claim the older runner left
+  open, and leaves the older files where they are. A project's files are
+  written exactly as before.
+- **A recipe request that was waiting for its approval across the
+  upgrade** ends `recipe_failed` / `plan_lost` when it is approved, as
+  after any restart.
+- **Stopping.** With recipes configured the runner no longer dies on the
+  first `SIGTERM`; it waits for running recipes (see
+  [Recipe jobs](#recipe-jobs)). If a Terraform step is in progress on the
+  loop when the signal arrives, that step is finished first. The service
+  unit in `contrib/systemd/` is unchanged: with its default `KillMode`,
+  systemd also signals the commands themselves, so a running recipe is
+  ended by the signal and reported `recipe_failed` / `signal`, and
+  `TimeoutStopSec=30s` ends whatever is left. To let recipes finish at a
+  stop, set `KillMode=mixed` and a `TimeoutStopSec` longer than the longest
+  `timeout_minutes`; that also changes how a Terraform command is stopped,
+  so try it on the runner host first.
+- **A new setting**, `[approval] max_running_recipes` (default 4). A runner
+  from before this version refuses a configuration that has it, as it
+  refuses any unknown key.
+
 ## Going back to an older runner
 
 Do these first, in this order:
 
-1. Let any recipe job that is running finish, and check that no recipe's
-   journal is open: every `state_dir/recipes/<name>/journal.json` says
-   `"phase":"done"`. An older runner does not read that directory. It starts
-   normally, but a recipe claim or result left open there is never reported,
-   so the daemon records that job as `outcome_unknown` when its claim
-   lifetime runs out (3 hours by default), and nobody is told sooner.
+1. Stop the runner with one signal and let it finish (it waits for the
+   recipes that are running and sends their results), then check that no
+   recipe job is open: every `state_dir/recipes/<name>/jobs/` directory is
+   empty or absent, and every `state_dir/recipes/<name>/journal.json` that
+   exists says `"phase":"done"`. If a `jobs/` directory is not empty, start
+   the same runner once more: it reports what is there at start and removes
+   it. A runner from before several recipes ran at once does not read
+   `jobs/`, and a runner from before recipes does not read
+   `state_dir/recipes/` at all. Either starts normally, but a recipe claim
+   or result left open where it does not look is never reported, so the
+   daemon records that job as `outcome_unknown` when its claim lifetime
+   runs out (3 hours by default), and nobody is told sooner. That is all a
+   rollback loses.
 2. Remove every `[recipes.<name>]` table from the runner's configuration. A
    runner from before recipes refuses a configuration that has one, as it
    refuses any unknown key, and does not start. The same goes for the
    `[approval]` and `[approvers.<handle>]` tables and a runner from before
    approvals were checked. **Such a runner runs a recipe on the daemon's
    word alone**, so going back to it with recipe tables in place gives up
-   the check; remove the recipe tables unless that is intended.
+   the check; remove the recipe tables unless that is intended. Remove
+   `max_running_recipes` from `[approval]` too when going back to a runner
+   from before several recipes ran at once: it refuses a key it does not
+   know.
 
 Nothing else on disk changed: a project's `journal.json`, `trusted.json` and
 `applied.json` are written exactly as before, and `state_dir/recipes/` can be
@@ -550,21 +663,31 @@ the daemon's `[recipes]` table too.
 
 ## State
 
-Under `state_dir/recipes/<name>/`, two files that appear at different
-times. `nonce.json` appears once a scope has been submitted for the recipe,
-whether or not it was ever approved or claimed: `{ job, runner_nonce, used
-}`, the nonce the runner drew for the scope it last submitted, written
-before the submit and marked `used` after the approval verified and before
-anything starts. An approval is acted on only for that job and that nonce,
-and only while `used` is false. If the file cannot be read, the recipe's
-next request ends `plan_failed` / `journal_unavailable` and a claim ends
-`recipe_failed` / `journal_unavailable`, until the file is repaired or
-removed; nothing runs meanwhile. An older runner never opens this file.
-`journal.json` appears once a job of the recipe has been claimed, in the
-same form as a project's below, with `kind` `recipe`, `applying` meaning the
-command had started, and one more field while `reporting`: `run`, the
-report to send (`{ exit_status, duration_ms, fields }`). It is written as
-it was before `nonce.json` existed.
+Under `state_dir/recipes/<name>/jobs/<job>/`, one directory per recipe job
+that is submitted or claimed and not yet over, holding two files that
+appear at different times. The directory is removed when the job is over:
+its result delivered, or the job ended without being claimed. What is under
+`jobs/` is what is still open.
+
+- `nonce.json` appears once a scope has been submitted for the job,
+  whether or not it is ever approved or claimed: `{ job, runner_nonce, used
+  }`, the nonce the runner drew for that scope, written before the submit
+  and marked `used` after the approval verified and before anything starts.
+  An approval is acted on only for that job and that nonce, and only while
+  `used` is false; once the directory is gone nothing can spend the nonce.
+  If the file cannot be written, the request ends `plan_failed` /
+  `journal_unavailable`; if it cannot be read at the claim, the job ends
+  `recipe_failed` / `journal_unavailable`. Nothing runs in either case, and
+  no other job of the recipe is affected.
+- `journal.json` appears once the job has been claimed, in the same form as
+  a project's below, with `kind` `recipe`, `applying` meaning the command
+  had started, and one more field while `reporting`: `run`, the report to
+  send (`{ exit_status, duration_ms, fields }`).
+
+A runner from before several recipes ran at once kept one of each per
+recipe, directly in `state_dir/recipes/<name>/`. That `journal.json` is
+still read at start; nothing new is written to either file, and both are
+left where they are.
 
 Under `state_dir/projects/<name>/`:
 
