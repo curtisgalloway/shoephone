@@ -207,13 +207,15 @@ Runner-supplied `variables` must not overlap the project's schema; that is
 checked when the project is trusted.
 
 A **recipe** is a command the runner may run by name; an agent supplies only
-parameter values. This version reads and checks recipe tables and runs none
-of them. With no `[recipes.<name>]` table the runner behaves as it did before
+parameter values. This version reads and checks recipe tables and holds the
+code that runs one (see [Recipe runs](#recipe-runs)), but the runner's loop
+does not take recipe jobs yet, so none runs. With no `[recipes.<name>]` table the runner behaves as it did before
 recipes existed. A runner older than this one refuses a config that has a
 `[recipes]` table, as it refuses any unknown key: remove the table before
 going back to an older build. Each `[recipes.<name>]` has `description`, `program` (an
 absolute path with no empty, `.` or `..` segment), `args`, `user` (an unprivileged account;
-loading refuses the name `root` only, so do not name another account with uid 0), `timeout_minutes` (default 10), `parallel` (default false),
+loading refuses the name `root`, and a run refuses any name that resolves to
+uid 0 or gid 0), `timeout_minutes` (default 10), `parallel` (default false),
 the tables `params`, `env` and `result`, and optionally
 `source = { remote = "...", branch = "..." }`, which is checked but not used
 yet. Refused at load: an element of `args` that holds a brace without being
@@ -261,6 +263,52 @@ startup). Its environment is only the project's values, `TF_IN_AUTOMATION`,
 Full output goes to `log_dir/<project>/<job>.log` (0600, directories 0700),
 which only the operator reads; logs older than `log_days` are pruned at
 startup.
+
+## Recipe runs
+
+Not reachable yet: the runner's loop does not take recipe jobs. This is what
+the executor does when it is called.
+
+A recipe's command runs as the recipe's `user` inside the same bubblewrap
+sandbox, which sees only the job directory (read-write), the program, `/usr`,
+the `/lib` directories, and the same `/etc` entries as Terraform. Nothing of
+Terraform's is visible. The user is looked up when the command is launched;
+one that resolves to uid 0 or gid 0 is refused (`recipe_user_root`), and one
+that does not exist is refused (`recipe_user_unknown`).
+
+- **The program.** The runner copies the program file once into a private
+  file, hashing the bytes as it copies, and takes the definition digest with
+  that hash. If it differs from the digest the approver signed, nothing runs
+  (`recipe_changed`). The sandbox executes that copy, mounted read-only and
+  executable at the program's own path, so a file replaced or rewritten after
+  the check does not change what runs. This uses bubblewrap's `--perms`
+  option (bubblewrap 0.5 or later). A program larger than 512 MiB is refused.
+  The copy covers the program file only: an interpreter it names, or a file
+  it reads, comes from the sandbox's read-only system.
+- **Arguments.** The rendered argument list, one element per argument. No
+  shell.
+- **Environment.** Exactly the recipe's `env` table, with each secret
+  resolved by `secret_command` as for a project. There is no `PATH` and no
+  `HOME`: a program that needs one declares it.
+- **Working directory.** The job directory.
+- **Standard streams.** Standard input is closed. Standard output and
+  standard error go to `log_dir/<recipe>/<job>.log` (0600, directories 0700)
+  and nowhere else. Nothing a command prints is reported to the daemon or the
+  agent.
+- **Result fields.** The command writes `name=value` lines to file
+  descriptor 3. A line is reported only when the name is in the recipe's
+  `result` table, the value is at most 256 characters with no control or
+  text-direction character, the value matches the field's whole pattern (the
+  pattern is anchored at both ends, as parameter patterns are), the value
+  does not contain a resolved secret of 8 or more characters, and no other
+  line names the same field. More than 16 KiB or 64 lines on the descriptor
+  drops every field. Fields are reported only when the command exits 0.
+- **Timeout.** A command still running after `timeout_minutes` is killed with
+  its whole process group and reported as `recipe_failed`, category
+  `timeout`. A nonzero exit is `recipe_failed`, category `exit_status`, with
+  the status. `timeout_minutes` has no upper bound here; one longer than the
+  daemon's claim lifetime would have the daemon report the job as
+  `outcome_unknown` while it still runs.
 
 ## Builds
 
