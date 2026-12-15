@@ -109,3 +109,57 @@ fn check_config_reports_recipe_errors_without_starting() {
     let out = runner(&["--config", missing.to_str().unwrap(), "check-config"]);
     assert_eq!(out.status.code(), Some(3), "{out:?}");
 }
+
+#[test]
+fn check_config_says_when_recipes_have_no_approver_and_lists_the_ones_there_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("rotate-logs");
+    std::fs::write(&program, b"#!/bin/sh\nexit 0\n").unwrap();
+    let file = dir.path().join("r.toml");
+    let path = file.to_str().unwrap();
+
+    // Recipes and no approver: a working configuration for Terraform, so
+    // the exit status is 0, and stderr says what will happen to a recipe.
+    std::fs::write(&file, with_recipe(&program)).unwrap();
+    let out = runner(&["--config", path, "--json", "check-config"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("no [approvers]") && err.contains("every recipe"),
+        "{err}"
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["approvers"], serde_json::json!([]));
+
+    // With a device listed there is nothing to say. The key is invented:
+    // 0x04 and 64 zero bytes has the shape of a public key and is not one.
+    let approver = format!(
+        "\n[approval]\nrp_id = \"approve.example.internal\"\n\
+         origins = [\"https://approve.example.internal\"]\n\n\
+         [approvers.1a2b3c4d]\ncredential_id = \"AQIDBAUGBwg\"\npublic_key = \"B{}\"\n",
+        "A".repeat(86)
+    );
+    std::fs::write(&file, with_recipe(&program) + &approver).unwrap();
+    let out = runner(&["--config", path, "--json", "check-config"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["approvers"], serde_json::json!(["1a2b3c4d"]));
+
+    // A bad approver table stops the config from loading at all.
+    std::fs::write(
+        &file,
+        with_recipe(&program) + &approver.replace("public_key = \"B", "public_key = \"C"),
+    )
+    .unwrap();
+    let out = runner(&["--config", path, "check-config"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("approver 1a2b3c4d"));
+
+    // No recipes and no approvers: nothing is said (the first test above
+    // checks stdout; this checks stderr stays empty).
+    std::fs::write(&file, EXAMPLE).unwrap();
+    let out = runner(&["--config", path, "check-config"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+}

@@ -4240,6 +4240,71 @@ mod tests {
     }
 
     #[test]
+    fn a_claims_answer_is_the_scope_and_gains_only_an_approval() {
+        let recipe = scope_to_wire(&JobScope::Recipe(RecipeScope {
+            recipe: "dns-record-delete".into(),
+            definition: "d".repeat(64),
+            args: "a".repeat(64),
+            tree: None,
+            runner_nonce: "e".repeat(64),
+        }));
+        let trust = JobScopeWire::Trust(TrustScopeWire {
+            project: "net".into(),
+            baseline: None,
+            candidate: "c".repeat(64),
+            diff: "d".repeat(64),
+            schema: "5".repeat(64),
+            policy_version: 1,
+            files_changed: 1,
+            lines_added: 1,
+            lines_removed: 0,
+            schema_changed: false,
+        });
+        // With no approval the answer is, byte for byte, the scope alone:
+        // what a trust's and an apply's claim has always been.
+        for scope in [&trust, &recipe] {
+            let reply = ClaimReply {
+                scope: scope.clone(),
+                approval: None,
+            };
+            assert_eq!(
+                serde_json::to_string(&reply).unwrap(),
+                serde_json::to_string(scope).unwrap()
+            );
+        }
+        // With one, the scope's members are where they were and one member
+        // is added. A runner from before it reads the answer as a scope
+        // (rollout rule 3), and this runner reads both.
+        let approval = ApprovalWire {
+            nonce: "0".repeat(64),
+            credential_id: "aWQ".into(),
+            authenticator_data: "YXV0aA".into(),
+            client_data_json: "e30".into(),
+            signature: "c2ln".into(),
+        };
+        let text = serde_json::to_string(&ClaimReply {
+            scope: recipe.clone(),
+            approval: Some(approval.clone()),
+        })
+        .unwrap();
+        let scope_text = serde_json::to_string(&recipe).unwrap();
+        assert!(text.starts_with(scope_text.trim_end_matches('}')), "{text}");
+        let older: JobScopeWire = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            serde_json::to_string(&older).unwrap(),
+            scope_text,
+            "the older runner sees the scope it always saw"
+        );
+        let newer: ClaimReply = serde_json::from_str(&text).unwrap();
+        assert_eq!(newer.approval, Some(approval));
+        assert_eq!(serde_json::to_string(&newer.scope).unwrap(), scope_text);
+        // A daemon from before approvals sends the scope alone; this runner
+        // reads that as no approval.
+        let from_older: ClaimReply = serde_json::from_str(&scope_text).unwrap();
+        assert_eq!(from_older.approval, None);
+    }
+
+    #[test]
     fn a_run_report_is_held_to_the_runners_limits() {
         let finish = |result: &str, run: Option<RunView>| FinishBody {
             id: 1,

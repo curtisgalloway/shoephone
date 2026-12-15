@@ -1728,3 +1728,71 @@ async fn with_recipes_and_no_approver_keys_every_recipe_is_refused_and_terraform
     // A trust and an apply need no approver key.
     let _runner = fx.trust_then_apply(runner).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_exported_keys_are_what_the_runner_takes_and_hold_nothing_else() {
+    let mut fx = Fx::new("export", true, true).await;
+    // `shoephoned devices --export-keys`, run as the operator runs it at
+    // the daemon's console, against the daemon's own state directory.
+    let daemon_dir = fx.root.join("daemon");
+    let config = fx.root.join("shoephoned.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "state_dir = {:?}\nca_key = {:?}\nrp_id = \"localhost\"\n\
+             rp_origin = \"http://localhost\"\n[principals]\nweb01 = \"agent-admin:web01\"\n",
+            daemon_dir.display().to_string(),
+            daemon_dir.join("user_ca").display().to_string()
+        ),
+    )
+    .unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_shoephoned"))
+        .env("SHOEPHONED_ALLOW_TEST_HOOKS", "1")
+        .args([
+            "--config",
+            config.to_str().unwrap(),
+            "devices",
+            "--export-keys",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+
+    // Exactly one table of two members, the ones the fixture computes from
+    // the key itself. A member the runner does not know would fail to
+    // parse; a line outside the table would too.
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Exported {
+        approvers: BTreeMap<String, ApproverConfig>,
+    }
+    let exported: Exported = toml::from_str(&text).unwrap();
+    let want = listed(&fx.device.lock().unwrap().key);
+    assert_eq!(exported.approvers.len(), 1);
+    let (handle, got) = exported.approvers.iter().next().unwrap();
+    assert_eq!(handle.len(), 8, "the device's handle: {handle}");
+    assert_eq!(
+        (&got.credential_id, &got.public_key),
+        (&want.credential_id, &want.public_key)
+    );
+    assert_eq!(
+        text,
+        format!(
+            "[approvers.{handle}]\ncredential_id = \"{}\"\npublic_key = \"{}\"\n",
+            want.credential_id, want.public_key
+        ),
+        "nothing but the keys: no device name, no push data, no counter"
+    );
+    assert!(!text.contains("test-phone"));
+
+    // A runner configured from that text accepts the device's approval.
+    fx.cfg.approvers = exported.approvers;
+    let runner = fx.runner().await;
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    fx.approve(id).await;
+    let _runner = step(runner).await;
+    assert_eq!(fx.status(id).await["result"], "ran");
+}

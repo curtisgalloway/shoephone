@@ -497,6 +497,98 @@ record_id = { pattern = "^[0-9a-f]{8}$" }
         assert!(parse(&bad).unwrap_err().contains("shell"));
     }
 
+    /// The two tables M5 adds, with an invented key (the point is not on
+    /// the curve; the shape is all the loader checks).
+    fn with_approver() -> String {
+        format!(
+            "{EXAMPLE}\n[approval]\nrp_id = \"approve.example.internal\"\n\
+             origins = [\"https://approve.example.internal\"]\n\n\
+             [approvers.1a2b3c4d]\ncredential_id = \"AQIDBAUGBwg\"\n\
+             public_key = \"B{}\"\n",
+            "A".repeat(86)
+        )
+    }
+
+    #[test]
+    fn config_without_approvers_loads_as_before() {
+        let cfg = parse(EXAMPLE).unwrap();
+        assert!(cfg.approval.is_none());
+        assert!(cfg.approvers.is_empty());
+        // Recipes with no approver still load: the runner starts, serves
+        // Terraform, and refuses every recipe.
+        let cfg = parse(&with_recipe()).unwrap();
+        assert_eq!(cfg.recipes.len(), 1);
+        assert!(cfg.approvers.is_empty());
+    }
+
+    #[test]
+    fn config_parses_the_approval_and_approver_tables() {
+        let cfg = parse(&with_approver()).unwrap();
+        let approval = cfg.approval.unwrap();
+        assert_eq!(approval.rp_id, "approve.example.internal");
+        assert_eq!(approval.origins, ["https://approve.example.internal"]);
+        assert!(!approval.allow_synced_credentials);
+        assert_eq!(cfg.approvers["1a2b3c4d"].credential_id, "AQIDBAUGBwg");
+    }
+
+    #[test]
+    fn config_refuses_each_bad_approval_or_approver_at_load() {
+        let good = with_approver();
+        parse(&good).unwrap();
+        for (what, bad) in [
+            (
+                "approvers with no [approval]",
+                good.replace("[approval]", "[approvers.other]")
+                    .replace("rp_id = \"approve.example.internal\"\n", "")
+                    .replace(
+                        "origins = [\"https://approve.example.internal\"]",
+                        "credential_id = \"AQID\"\npublic_key = \"x\"",
+                    ),
+            ),
+            (
+                "an empty rp_id",
+                good.replace("rp_id = \"approve.example.internal\"", "rp_id = \"\""),
+            ),
+            (
+                "no origin",
+                good.replace("[\"https://approve.example.internal\"]", "[]"),
+            ),
+            (
+                "an origin with a trailing slash",
+                good.replace("internal\"]", "internal/\"]"),
+            ),
+            (
+                "an unknown member of [approval]",
+                good.replace(
+                    "[approvers.1a2b3c4d]",
+                    "verify = false\n[approvers.1a2b3c4d]",
+                ),
+            ),
+            (
+                "an unknown member of an approver",
+                format!("{good}name = \"phone\"\n"),
+            ),
+            (
+                "a public key of the wrong length",
+                good.replace(&"A".repeat(86), &"A".repeat(85)),
+            ),
+            (
+                "a public key that is not an uncompressed point",
+                good.replace("public_key = \"B", "public_key = \"A"),
+            ),
+            (
+                "a credential id that is not base64url",
+                good.replace("AQIDBAUGBwg", "AQID+AUG/wg="),
+            ),
+            (
+                "a table name that is not a plain name",
+                good.replace("[approvers.1a2b3c4d]", "[approvers.\"a b\"]"),
+            ),
+        ] {
+            assert!(parse(&bad).is_err(), "accepted {what}");
+        }
+    }
+
     #[test]
     fn config_refuses_unknown_field() {
         let bad = EXAMPLE.replace("log_days = 30", "log_days = 30\nsurprise = 1");

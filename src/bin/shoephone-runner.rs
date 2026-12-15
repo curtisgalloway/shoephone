@@ -65,6 +65,9 @@ fn diff_digest_verb(
 /// `check-config`: reads the config as `run` would and stops. For each
 /// recipe it also reads the program file and prints the definition digest an
 /// approver would sign today. It contacts nothing and resolves no secret.
+/// With recipes and no approver listed it says, on stderr, that every recipe
+/// will be refused; that is a working configuration for Terraform, so the
+/// exit status stays 0.
 fn check_config_verb(config: &str, json: bool) -> Status {
     let cfg = match RunnerConfig::from_file(Path::new(config)) {
         Ok(cfg) => cfg,
@@ -96,6 +99,13 @@ fn check_config_verb(config: &str, json: bool) -> Status {
     if failed {
         return Status::Precondition;
     }
+    if !recipes.is_empty() && cfg.approvers.is_empty() {
+        eprintln!(
+            "shoephone-runner: warning: recipes are configured and no [approvers]; every recipe \
+             request will be refused until a device key is listed (see `shoephoned devices \
+             --export-keys`)"
+        );
+    }
     if json {
         println!(
             "{}",
@@ -105,6 +115,7 @@ fn check_config_verb(config: &str, json: bool) -> Status {
                     .iter()
                     .map(|(name, d)| serde_json::json!({"name": name, "definition": d}))
                     .collect::<Vec<_>>(),
+                "approvers": cfg.approvers.keys().collect::<Vec<_>>(),
             })
         );
     } else {
