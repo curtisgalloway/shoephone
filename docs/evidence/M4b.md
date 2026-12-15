@@ -595,8 +595,17 @@ reference is not a credential and says which secret a run will use; stated
 in `RUNNER.md` and `AGENTS.md`; the alternative is backlog B24, for the
 operator).
 
-The recheck of these fixes is the orchestrating session's and is recorded
-by it.
+### Recheck (orchestrator, 2026-12-14)
+
+One recheck reviewer read the fix range (`a3bbcdd..f8a6af0`) and the quote
+checker confirmed each resolution: S-F1, S-F2, S-F3, S-F4 with S-F6, T-F1
+and T-F2 resolved, 0 unresolved, 1 new finding. S-F5 was accepted, not
+fixed, and was not rechecked. The orchestrator reran the four project checks
+on the checkpoint: 581 passed, 0 failed, 1 ignored.
+
+| ID | Sev | Finding | Decision (orchestrator) |
+|----|-----|---------|-------------------------|
+| N1 | low | The new guard in `orphan_recipe` leaves an approved recipe job that is named after one of the runner's projects unclaimed, so the runner is handed it on every poll and serves nothing else until it lapses. Before the fix it was claimed and failed at once | Accepted for M4b, bound to M7 through B8. It needs a daemon whose recipe table names one of the runner's projects, which an honest pair of configurations does not have, and a daemon that misbehaves can already stop a runner's work by handing out nothing. M7 replaces the rule that the runner is handed one approved job until it claims it, and must make a job the runner will not claim no longer hold the loop |
 
 ## What M5, M6 and M7 inherit
 
