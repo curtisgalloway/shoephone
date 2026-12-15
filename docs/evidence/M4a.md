@@ -465,8 +465,29 @@ body limit back at twice; an unknown kind labeled as an apply; the approve
 button released for an unknown kind; the parameters added to the job
 status.
 
-The recheck is the orchestrating session's and follows the checkpoint
-commit's hand-back.
+### Recheck (orchestrator, 2026-12-14)
+
+One recheck reviewer read the fix range (`8153907..352bc3a`) and the quote
+checker confirmed each resolution: all 14 finding ids (12 distinct findings)
+resolved, 0 unresolved, 2 new findings, both low. The orchestrator reran the
+four project checks on the checkpoint: 548 passed, 0 failed, 1 ignored (the
+count includes one nested run line).
+
+| ID | Sev | Finding | Decision (orchestrator) |
+|----|-----|---------|-------------------------|
+| N1 | low | The daemon's `unseen` list is stricter than the runner's rules for catalog descriptions and run-report values, so once a runner sends them a no-break space or variation selector fails a whole catalog upload or turns a successful run's finish into a 400 and `outcome_unknown` | Deferred to M4b as backlog B20, blocking its completion. No runner sends either yet, and the fix is the runner holding itself to the daemon's rule, which is M4b's code |
+| N2 | low | The plan's M4b Submit bullet still stated the old character rule | Fixed by the orchestrator in the plan |
+
+Two fixes differ from what the orchestrator asked, and the orchestrator
+accepted both:
+
+- S-F1 allows only printable ASCII in recipe arguments and secret names,
+  where the decision offered a refuse-list or an allowed set. An allowed set
+  cannot be passed by a character nobody listed. The cost, no non-ASCII
+  arguments, is in B11 for the operator to reopen.
+- S-F2 keeps parameter names (never values) in a recipe refusal's
+  `addresses`, where the decision said to refuse any. The CLI needs the name
+  to say which parameter was wrong, and the name's form cannot carry a value.
 
 ## Limitations at completion
 

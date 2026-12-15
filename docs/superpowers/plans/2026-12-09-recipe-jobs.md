@@ -256,8 +256,9 @@ What M4a fixed for these steps (the wire shapes, in `src/api.rs`):
 - Submit: `SubmitBody` with `scope = { kind: "recipe", recipe, definition,
   args, tree, runner_nonce }` and `display.recipe = { description, args,
   secrets }`. The daemon refuses a display whose `args` do not hash to the
-  scope's `args`, and any argument, description or secret name with a
-  control, invisible or text-direction character.
+  scope's `args`; any argument or secret name that is not printable ASCII
+  (U+0020 to U+007E); and a description with a control, invisible, blank
+  look-alike or text-direction character (the daemon's `unseen` list).
 - Refuse (a bad parameter, a recipe it cannot prepare): `RefuseBody` with
   `result = "refused"` and the failure's category, as for the other kinds.
   For a recipe job the daemon takes a closed form only (M4a review S-F2):
@@ -573,6 +574,7 @@ The current obligations list.
 | B17 | A Terraform command inherits any descriptor the runner process holds without close-on-exec (one handed down by whatever started the runner, or opened by a library). M3 closed this for recipe commands only, by the orchestrator's decision not to change Terraform's launch. Decide whether `command` in `src/runner/exec/sandbox.rs` should do the same sweep; it would change the path every Terraform job goes through, so it belongs with M7's loop change or M9's verification. | M3 CI failure | optional: the operator decides |
 | B18 | The executor's tests in `src/runner/exec/recipe/tests.rs` fail now and then when the library tests are run as a subset. Measured 2026-12-14 on the macOS build machine with `cargo test --lib -- server:: notify:: store:: recipe`: 9 of 24 runs failed at M3's head (`2cb5d98`, exported to a private directory) and 3 of 16 at M4a's, each time one to three of these tests, a different one each time (`a_changed_program_or_definition_runs_nothing` most often; the failing assertion seen was `run.success()`). The whole library suite passed 12 of 12 and `runner::exec::recipe` alone 8 of 8, so the project checks have not failed on it yet, but nothing says CI cannot. Not investigated: the likely cause is the test-only copy of the program being started while another test's thread holds a file open for writing across a fork. M4b works in this code and should find the cause and fix it, or serialize those tests. | M4a, found while running temporary code changes | open, blocks M4b's completion |
 | B19 | `POST /api/kill` takes a host or a project, so nothing but the approver's decline, or its timeout, ends a recipe request that is waiting, and nothing voids an approved one before its runner claims it. M1 decided that a kill by project leaves recipe jobs alone and the design does not say whether a recipe can be killed. Decide before M6 gives agents the verb: add `kill` by recipe name (a stranger's kill would cost the requester a cooldown, as it does today), or record that a recipe request is ended only by the approver. | M4a | open: a decision for the operator, not blocking M4b |
+| B20 | The daemon's `unseen` list (`src/server.rs`) is stricter than the runner's own rules for a catalog's descriptions and a run report's field values: a no-break space or a variation selector there makes the daemon refuse a whole catalog upload, or answer a successful run's finish with 400 so that the job ends `outcome_unknown`. Before a runner sends either, M4b must make the runner hold both to the daemon's rule itself: refuse such a description at config load (and in `check-config`), and drop such a result field as it drops one that fails its pattern, so a finish is never refused for it. Put the rule in one function both sides call. | M4a recheck N1 | open, blocks M4b's completion |
 
 ## Next session
 
