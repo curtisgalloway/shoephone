@@ -268,3 +268,19 @@ plan's backlog, not here.
   every new test.
 - Fix belongs in: the agent's own practice. A survivor is checked against
   the list of tests that ran before it is believed.
+
+## 2026-12-14T20:15-08:00 — A promise was tested where it was written, not where input arrives
+
+- Chapter: M6.
+- What happened: the milestone promised that a parameter value is never
+  printed, and tested it by passing a marked value through every run. The
+  review found the value echoed for `--param=name=value`, a spelling no
+  test used, by a line of the flag parser that predates the milestone and
+  that the new code never looked at.
+- Cost: one medium review finding and about five minutes to fix.
+- Would have prevented it: for a "never printed" promise, start from every
+  place the program prints an argument it was given, not from the new
+  function that handles the argument; and try each spelling of a new flag.
+- Fix belongs in: the agent's own practice; the review's correctness arm
+  caught it, as it should.
+
