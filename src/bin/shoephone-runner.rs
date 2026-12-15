@@ -76,17 +76,15 @@ fn check_config_verb(config: &str, json: bool) -> Status {
     let mut recipes = Vec::new();
     let mut failed = false;
     for (name, raw) in &cfg.recipes {
-        let digest = Recipe::new(name, raw)
-            .map_err(|e| e.to_string())
-            .and_then(|r| {
-                r.definition_digest().map_err(|f| {
-                    format!(
-                        "recipe {name}: {}: program {:?}",
-                        f.category,
-                        r.program().display()
-                    )
-                })
-            });
+        let digest = Recipe::new(name, raw).and_then(|r| {
+            r.definition_digest().map_err(|f| {
+                format!(
+                    "recipe {name}: {}: program {:?}",
+                    f.category,
+                    r.program().display()
+                )
+            })
+        });
         match digest {
             Ok(d) => recipes.push((name, d)),
             Err(e) => {

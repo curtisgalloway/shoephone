@@ -209,8 +209,10 @@ checked when the project is trusted.
 A **recipe** is a command the runner may run by name; an agent supplies only
 parameter values. This version reads and checks recipe tables and runs none
 of them. With no `[recipes.<name>]` table the runner behaves as it did before
-recipes existed. Each `[recipes.<name>]` has `description`, `program` (an
-absolute path with no `.` or `..`), `args`, `user` (an unprivileged user,
+recipes existed. A runner older than this one refuses a config that has a
+`[recipes]` table, as it refuses any unknown key: remove the table before
+going back to an older build. Each `[recipes.<name>]` has `description`, `program` (an
+absolute path with no empty, `.` or `..` segment), `args`, `user` (an unprivileged user,
 never root), `timeout_minutes` (default 10), `parallel` (default false),
 the tables `params`, `env` and `result`, and optionally
 `source = { remote = "...", branch = "..." }`, which is checked but not used
@@ -275,6 +277,6 @@ Bands follow the house contract: under 100 is portable.
 - 0: success.
 - 2: usage error.
 - 3: config missing or invalid, an unreadable runner key or apply journal,
-  a bad `review-worker` request, or a `test-hooks` build started without the
-  test variable.
+  a bad `review-worker` request, a recipe program `check-config` cannot
+  read, or a `test-hooks` build started without the test variable.
 - 30: a review or `diff-digest` was refused.

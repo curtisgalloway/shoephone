@@ -425,8 +425,8 @@ record_id = { pattern = "^[0-9a-f]{8}$" }
                 "{e} should mention {expected} and the recipe"
             );
         }
-        let bad = with_recipe().replace("[recipes.dns-record-delete]", "[recipes.\"a/b\"]");
-        assert!(parse(&bad).is_err());
+        let bad = with_recipe().replace("recipes.dns-record-delete", "recipes.\"a/b\"");
+        assert!(parse(&bad).unwrap_err().contains("recipe name"));
         let bad = with_recipe().replace(
             "user = \"recipe-dns\"",
             "user = \"recipe-dns\"\nshell = true",

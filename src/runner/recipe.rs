@@ -20,7 +20,7 @@
 //! whole, so a value can neither add an argument nor change another one.
 
 use std::collections::BTreeMap;
-use std::path::{Component, Path};
+use std::path::Path;
 
 use serde::Serialize;
 use ssh_key::rand_core::{OsRng, RngCore};
@@ -157,18 +157,13 @@ pub struct Prepared {
     pub args: Vec<String>,
 }
 
-/// An absolute path with no `.` or `..` that names a file.
+/// An absolute path that names a file, with no empty, `.` or `..` segment.
+/// The text is checked as written, so `/a/./b` and `//a` are refused too.
 fn absolute_and_plain(path: &str) -> bool {
-    let mut parts = Path::new(path).components();
-    let mut named = false;
-    matches!(parts.next(), Some(Component::RootDir))
-        && parts.all(|c| {
-            named = true;
-            matches!(c, Component::Normal(_))
-        })
-        && named
-        && !path.ends_with('/')
-        && !path.ends_with("/.")
+    let mut segments = path.split('/');
+    segments.next() == Some("")
+        && segments.clone().count() >= 1
+        && segments.all(|s| !s.is_empty() && s != "." && s != "..")
 }
 
 /// `^[a-z_][a-z0-9_-]{0,31}$`: a system user name. A number is refused, so
@@ -328,7 +323,8 @@ impl Recipe {
         }
         if !absolute_and_plain(&raw.program) || !text_ok(&raw.program, MAX_TEXT_CHARS) {
             return Err(format!(
-                "recipe {name}: program {:?} must be an absolute path with no '.' or '..'",
+                "recipe {name}: program {:?} must be an absolute path with no empty, '.' or '..' \
+                 segment",
                 raw.program
             ));
         }
@@ -1003,6 +999,10 @@ snapshot = { pattern = "^[0-9a-f]{8}$" }
             "/opt/../bin/tool",
             "/opt/example/",
             "/opt/example/.",
+            "/opt/./tool",
+            "/./tool",
+            "//opt/example/tool",
+            "/opt//tool",
             "/",
             "",
             "~/tool",
