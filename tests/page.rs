@@ -574,16 +574,38 @@ const withChallenge = async (job, bytes) => {
     document.createElement = rec;
     try { return renderRecipe(job).map(texts); } finally { document.createElement = realCreate; }
   };
-  // Each argument on its own line, in quotes, so where one ends is plain.
+  // Two parts, each under a heading in words. First what the page checked
+  // against the signed bytes: the name and each argument on its own line, in
+  // quotes, so where one ends is plain. Then, set apart, what only the
+  // daemon says: the description and the secret names, labeled as not
+  // covered by the signature.
+  const signedHead = 'Checked against what you sign', unsignedHead = 'From the daemon, not covered by your signature';
+  assert.equal(RECIPE_SIGNED, signedHead);
+  assert.equal(RECIPE_UNSIGNED, unsignedHead);
+  const note = 'This page cannot check the description or the secret names below against what you sign. Decide by the recipe name and the arguments above.';
   const out = rendered(await signed(async j => { j.display.recipe.args = ['--name', 'two words', '', ' lead']; j.scope.args = await argsDigest(j.display.recipe.args); }));
   assert.deepEqual(out, [
-    'Rotate the example logs',
-    'arguments, one per line (4)|"--name"|"two words"|""|" lead"',
-    'secrets the command receives (names only)|"dns-zone-token"',
-    'recipe|rotate-logs|definition|' + v0.scope.definition.slice(0, 12) + '|source tree|none',
+    signedHead + '|recipe|rotate-logs|arguments, one per line (4)|"--name"|"two words"|""|" lead"|definition digest|' + v0.scope.definition.slice(0, 12) + '|source tree|none',
+    unsignedHead + '|' + note + '|description|Rotate the example logs|secrets the command receives (names only)|"dns-zone-token"',
   ]);
-  assert.deepEqual(rendered(await signed(j => { j.display.recipe.args = []; j.display.recipe.secrets = []; })).slice(1, 3),
-    ['arguments, one per line (0)|no arguments', 'secrets the command receives (names only)|none']);
+  // The label is there for every recipe job, with or without secrets, and
+  // the description and secret names are never in the checked part.
+  for (const change of [undefined, j => { j.display.recipe.secrets = []; }, j => { delete j.display.recipe.secrets; }]) {
+    const parts = rendered(await signed(change));
+    assert.equal(parts.length, 2);
+    assert.ok(parts[1].startsWith(unsignedHead + '|' + note + '|description|Rotate the example logs|'), parts[1]);
+    assert.ok(!parts[0].includes('Rotate the example logs') && !parts[0].includes('dns-zone-token') && !parts[0].includes('description'), parts[0]);
+    assert.ok(!parts[1].includes('--name') && !parts[1].includes('stale-host'), parts[1]);
+  }
+  // The distinction is a class with a border and the words, not a color.
+  document.createElement = rec;
+  let boxes;
+  try { boxes = renderRecipe(ok); } finally { document.createElement = realCreate; }
+  assert.deepEqual(boxes.map(n => n.className), ['signedpart', 'unsignedpart']);
+  assert.ok(/\.unsignedpart \{ border: 2px dashed/.test(CSS_TEXT));
+  const empty = rendered(await signed(async j => { j.display.recipe.args = []; j.display.recipe.secrets = []; j.scope.args = await argsDigest([]); }));
+  assert.ok(empty[0].includes('|arguments, one per line (0)|no arguments|'), empty[0]);
+  assert.ok(empty[1].endsWith('|secrets the command receives (names only)|none'), empty[1]);
   // Text that breaks a rule is shown as escapes under a warning that says
   // not to approve, never as it would have been read.
   const bs = String.fromCharCode(92);
@@ -594,10 +616,9 @@ const withChallenge = async (job, bytes) => {
   }));
   assert.ok(hostile[0].startsWith('This request cannot be approved here. Do not approve.|'), hostile[0]);
   assert.ok(hostile[0].includes('description') && hostile[0].includes('argument list') && hostile[0].includes('secret name'), hostile[0]);
-  assert.equal(hostile[1], 'Rotate' + bs + 'u00a0logs' + bs + 'u202e');
-  assert.equal(hostile[2], 'arguments, one per line (3)|"st' + bs + 'u0430le"|"a' + bs + 'u00a0b"|"' + bs + bs + 'u0430"',
-    'a real Cyrillic letter is one escape; typed backslash-u text has two backslashes');
-  assert.equal(hostile[3], 'secrets the command receives (names only)|"k' + bs + 'u200b"');
+  assert.ok(hostile[1].includes('|arguments, one per line (3)|"st' + bs + 'u0430le"|"a' + bs + 'u00a0b"|"' + bs + bs + 'u0430"|'), hostile[1]);
+  assert.ok(hostile[2].includes('|description|Rotate' + bs + 'u00a0logs' + bs + 'u202e|'), hostile[2]);
+  assert.ok(hostile[2].endsWith('|secrets the command receives (names only)|"k' + bs + 'u200b"'), hostile[2]);
   for (const line of hostile) for (const c of [cyr, nbsp, bidi, zwsp]) assert.ok(!line.includes(c), 'raw character shown: ' + JSON.stringify(line));
   const treed = rendered(await signed(j => { j.scope.tree = 'c'.repeat(64); }));
   assert.ok(treed[0].includes('pins a source tree'), treed[0]);
@@ -660,8 +681,11 @@ fn page_shows_and_signs_a_recipe() {
     let script = inline_script(PAGE);
     let vectors = include_str!("fixtures/job-scope-vectors.json");
     let rust = rust_side();
+    // The page's stylesheet, for the one check that the unsigned part is
+    // set apart by a border and not by a color alone.
+    let css = serde_json::to_string(PAGE.split("</style>").next().unwrap()).unwrap();
     let program = format!(
-        "{NODE_PRELUDE}\n{script}\nconst V = {vectors};\nconst R = {rust};\n{RECIPE_HARNESS}\n"
+        "{NODE_PRELUDE}\n{script}\nconst V = {vectors};\nconst R = {rust};\nconst CSS_TEXT = {css};\n{RECIPE_HARNESS}\n"
     );
     let mut child = match Command::new("node")
         .arg("-")

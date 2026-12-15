@@ -31,6 +31,7 @@
   .band { border-radius: 8px; padding: .5rem .8rem; margin: 0 0 .8rem; font-weight: 650; color: white; }
   .band.trust { background: #6d28d9; } .band.apply { background: #0b6bcb; }
   .band.recipe { background: #0f766e; }
+  .unsignedpart { border: 2px dashed var(--muted); border-radius: 8px; padding: .2rem .7rem .5rem; margin-top: .9rem; }
   .band.unknown { background: #444; }
   .warn { border: 2px solid var(--no); color: var(--no); border-radius: 8px; padding: .5rem .8rem; margin: 0 0 .8rem; font-weight: 600; }
   .obligation { border-left: 4px solid #6d28d9; padding: .2rem .8rem; margin: 0 0 .8rem; font-size: .95rem; }
@@ -686,10 +687,25 @@ function quoted(text) { return JSON.stringify(String(text)).replace(/[^\x20-\x7e
 const RECIPE_UNSEEN_EACH = new RegExp(RECIPE_UNSEEN.source, 'gu');
 function visibleDescription(text) { return visible(text).replace(RECIPE_UNSEEN_EACH, uEscape); }
 
-// A recipe: what the command is, the exact arguments it will be given, one
-// per line, and the names (never the values) of the secrets it receives. If
-// the text breaks the display rules it is still shown, escaped, under a
+// A recipe, in two parts that say in words what each is worth.
+//
+// First, what the page checked against the bytes the key signs: the recipe's
+// name and the exact arguments the command will be given, one per line. The
+// arguments are tied to the signed bytes by their digest, which verifyJob()
+// recomputes from this very list.
+//
+// Second, set apart and labeled, what only the daemon says: the description
+// and the names (never the values) of the secrets the command receives. The
+// signed definition digest covers them on the runner, but it also covers the
+// program's contents, so this page cannot recompute it and cannot tell a true
+// description from a reassuring one. The label is words and a box, never a
+// color alone.
+//
+// If the text breaks the display rules it is still shown, escaped, under a
 // warning, and verifyJob() refuses to sign it.
+const RECIPE_SIGNED = 'Checked against what you sign';
+const RECIPE_UNSIGNED = 'From the daemon, not covered by your signature';
+const RECIPE_UNSIGNED_NOTE = 'This page cannot check the description or the secret names below against what you sign. Decide by the recipe name and the arguments above.';
 function renderRecipe(j) {
   const s = j.scope, r = (j.display || {}).recipe;
   const nodes = [];
@@ -701,14 +717,21 @@ function renderRecipe(j) {
     nodes.push(box);
   }
   if (!r || typeof r !== 'object') return nodes;
-  if (isText(r.description)) nodes.push(el('p', visibleDescription(r.description), undefined, true));
   const args = Array.isArray(r.args) ? r.args : [];
-  nodes.push(section('arguments, one per line (' + args.length + ')',
-    args.length ? lineList(args.map(a => [quoted(a), undefined, true])) : el('p', 'no arguments', 'muted')));
+  const signed = el('div', undefined, 'signedpart');
+  signed.append(el('h3', RECIPE_SIGNED),
+    kv([['recipe', String(s.recipe)]]),
+    section('arguments, one per line (' + args.length + ')',
+      args.length ? lineList(args.map(a => [quoted(a), undefined, true])) : el('p', 'no arguments', 'muted')),
+    kv([['definition digest', shortDigest(s.definition)], ['source tree', s.tree ? shortDigest(s.tree) : 'none']]));
+  nodes.push(signed);
   const secrets = Array.isArray(r.secrets) ? r.secrets : [];
-  nodes.push(section('secrets the command receives (names only)',
-    secrets.length ? lineList(secrets.map(n => [quoted(n), undefined, true])) : el('p', 'none', 'muted')));
-  nodes.push(kv([['recipe', String(s.recipe)], ['definition', shortDigest(s.definition)], ['source tree', s.tree ? shortDigest(s.tree) : 'none']]));
+  const unsigned = el('div', undefined, 'unsignedpart');
+  unsigned.append(el('h3', RECIPE_UNSIGNED), el('p', RECIPE_UNSIGNED_NOTE, 'muted'),
+    section('description', isText(r.description) ? el('p', visibleDescription(r.description), undefined, true) : el('p', 'none', 'muted')),
+    section('secrets the command receives (names only)',
+      secrets.length ? lineList(secrets.map(n => [quoted(n), undefined, true])) : el('p', 'none', 'muted')));
+  nodes.push(unsigned);
   return nodes;
 }
 

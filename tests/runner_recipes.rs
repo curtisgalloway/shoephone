@@ -1106,3 +1106,41 @@ async fn a_result_the_restarted_daemon_forgot_is_ledgered_outcome_unknown() {
         "nothing was run again"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_start_is_journaled_before_the_command_runs() {
+    // The command reads the recipe's journal while it runs: the entry must
+    // already say the command started, so that a runner that dies now
+    // reports an unknown outcome and not "nothing ran".
+    let mut fx = Fx::new("begin", true, true).await;
+    let journal = fx
+        .cfg
+        .state_dir
+        .join("recipes")
+        .join(RECIPE)
+        .join("journal.json");
+    fx.cfg.recipes.insert(
+        RECIPE.to_string(),
+        recipe_table(
+            &fx.root,
+            &format!(
+                "JOURNAL = {{ value = {:?} }}\n",
+                journal.display().to_string()
+            ),
+        ),
+    );
+    write_tool(
+        &fx.root,
+        "#!/bin/sh\nprintf 'journal:' >> \"$RECORD\"\n/bin/cat \"$JOURNAL\" >> \"$RECORD\"\n",
+    );
+    let runner = fx.runner().await;
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    fx.approve(id).await;
+    let _runner = step(runner).await;
+    assert_eq!(fx.status(id).await["result"], "ran");
+    assert_eq!(
+        fx.recipe_record(),
+        format!(r#"journal:{{"job":"{id}","phase":"applying","result":null,"kind":"recipe"}}"#)
+    );
+}
