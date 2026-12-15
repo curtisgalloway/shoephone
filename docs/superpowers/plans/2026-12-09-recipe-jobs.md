@@ -153,8 +153,8 @@ Limitations at completion (snapshot, M2, `cc0b12d`):
   (`recipe_source_unsupported`). → M8, B10
 - Narrower than the design's wording: no list parameters, no parameter
   defaults, and a brace in `args` only as a whole `{name}`. → B11
-- The review was a self-review, because the session could not start
-  reviewers. → B12
+- The implementing session's review was a self-review; the orchestrator
+  then ran the independent one (one low finding, fixed). B12 closed.
 
 ## M3 — Runner: sandboxed execution and filtered results
 
@@ -522,7 +522,7 @@ The current obligations list.
 | B9 | M3's executor must (a) refuse a recipe whose `user` resolves to uid 0, since M2 refuses only the name `root`; (b) compile each result pattern with the anchoring compiler in `src/runner/schema.rs`, which M2 uses only to check that it compiles; and (c) run the program whose bytes were hashed. M4's claim step must call `Recipe::definition_digest` again and compare it with the signed scope before anything runs. | M2 review F2, F3 | open, blocks M3's and M4's completion |
 | B10 | M8 must remove the `// recipes: M8 wires this` refusal in `Recipe::prepare`, which gives a recipe with a `source` no scope so that it can never be signed with `tree=none`. | M2 | open, blocks M8's completion |
 | B11 | M9's "Changes during the build" must record what M2 fixed beyond the design: parameters are `string`, `number` or `bool` (no lists, no defaults); a string's choice list is spelled `one_of`; a brace in `args` is allowed only as a whole `{name}`; a recipe's `env` may not use the `LD_` or `SHOEPHONE_` prefixes; the arguments digest and canonical definition formats (see the M2 evidence file); `timeout_minutes` defaults to 10; the parameters text is `name=value` lines, which M4 may still replace when it defines the wire form. | M2 | open, blocks M9's completion |
-| B12 | M2's closing review was a self-review by the implementing session, checked by the `review-swarm` quote checker, because that session could not start reviewers. The planned full-tier run (seven reviewers) did not happen. The operator or the orchestrator may run it over `717f9a8..cc0b12d`; M9's whole-change review covers this code in any case. | M2 review | open, optional |
+| B12 | M2's closing review was a self-review by the implementing session, checked by the `review-swarm` quote checker, because that session could not start reviewers. The planned full-tier run (seven reviewers) did not happen. The operator or the orchestrator may run it over `717f9a8..cc0b12d`; M9's whole-change review covers this code in any case. | M2 review | done 2026-12-14: the orchestrator ran it over `717f9a8..bc34f04`; one low finding, fixed (evidence M2) |
 
 ## Next session
 
@@ -536,7 +536,7 @@ The current obligations list.
 - Remaining decisions: none blocking M3.
 - Current obligations: the [backlog](#backlog). B9 binds M3 (and M4's claim
   step); B7 binds M4, B8 binds M7, B10 binds M8, B11 binds M9. B12 is
-  optional.
+  done.
 - Context boundary: normal completion.
 - Resume action: once `recipes-m2` is merged, begin M3 on a new branch
   `recipes-m3` from `origin/main`.

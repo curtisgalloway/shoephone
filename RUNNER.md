@@ -212,8 +212,8 @@ of them. With no `[recipes.<name>]` table the runner behaves as it did before
 recipes existed. A runner older than this one refuses a config that has a
 `[recipes]` table, as it refuses any unknown key: remove the table before
 going back to an older build. Each `[recipes.<name>]` has `description`, `program` (an
-absolute path with no empty, `.` or `..` segment), `args`, `user` (an unprivileged user,
-never root), `timeout_minutes` (default 10), `parallel` (default false),
+absolute path with no empty, `.` or `..` segment), `args`, `user` (an unprivileged account;
+loading refuses the name `root` only, so do not name another account with uid 0), `timeout_minutes` (default 10), `parallel` (default false),
 the tables `params`, `env` and `result`, and optionally
 `source = { remote = "...", branch = "..." }`, which is checked but not used
 yet. Refused at load: an element of `args` that holds a brace without being
