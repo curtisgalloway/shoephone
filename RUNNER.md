@@ -38,9 +38,25 @@ whatever `journal.json` left open, before the first poll:
   `runner_restarted`, and a half-installed trust is put back;
 - a result journaled but not acknowledged is sent again.
 
+Each recipe that has ever been claimed here has a journal of its own, under
+`state_dir/recipes/<name>/`, and startup acts on those too, whether or not
+the configuration still has the recipe:
+
+- a recipe claimed with nothing started is reported `recipe_failed` with
+  category `runner_restarted`: nothing ran;
+- a recipe whose command had started and never returned is reported
+  `outcome_unknown`: check what it did before anything else;
+- a result journaled but not acknowledged is sent again, with its exit
+  status, run time and result fields.
+
 Startup does not finish until the daemon has every one of these (it retries
 with backoff). An unreadable journal stops the runner (exit 3) until the
-operator checks the project by hand.
+operator checks the project, or the recipe's last run, by hand. With no
+`state_dir/recipes/` directory, as on a runner that has never run a recipe,
+none of the recipe steps happens.
+
+Last, a runner with a `[recipes]` table uploads its **catalog** (see
+[Recipe jobs](#recipe-jobs)). A runner with none sends nothing.
 
 The loop polls every 2 s, backing off to 30 s while the daemon cannot be
 reached, and handles one job at a time. Every request is signed with the
@@ -55,8 +71,8 @@ Every claim is journaled before it is sent, and every result before
 before any new poll, until the daemon has it or refuses it for good; a
 refusal of a retry whose first copy did arrive (the job status already shows
 that result) counts as delivered. If the daemon no longer knows the job (it
-restarted), an `applied` or `apply_failed` result is sent again as
-`outcome_unknown`, which the daemon records for a job it forgot, so the
+restarted), an `applied`, `apply_failed`, `ran` or `recipe_failed` result is
+sent again as `outcome_unknown`, which the daemon records for a job it forgot, so the
 ledger still has a line for it. A transient failure fetching an archive,
 or sending a refusal, is retried for up to 60 s; an archive still out of
 reach ends the job `plan_failed` with category `archive_unavailable`. If the
@@ -138,11 +154,13 @@ so a crash before `finish` is sent is re-sent at the next start.
   (`terraform_crashed`) is reported `outcome_unknown`; any other failure
   `apply_failed`.
 
+- **Recipe.** See [Recipe jobs](#recipe-jobs).
+
 A job's directory and root-only plan copy are removed when it ends, however
 it ends: applied, failed, refused, declined, timed out or killed (noticed
 when the daemon's job status says it is over). An approval the runner has
 no plan for (it restarted after submitting) is claimed and failed with
-`plan_lost`, so nothing is applied from it.
+`plan_lost`, so nothing is applied, and no recipe is run, from it.
 
 `state_dir/jobs` is created 0711 so each worker user can reach its own 0700
 job directory; `state_dir` itself must therefore be traversable (0711 or
@@ -207,12 +225,12 @@ Runner-supplied `variables` must not overlap the project's schema; that is
 checked when the project is trusted.
 
 A **recipe** is a command the runner may run by name; an agent supplies only
-parameter values. This version reads and checks recipe tables and holds the
-code that runs one (see [Recipe runs](#recipe-runs)), but the runner's loop
-does not take recipe jobs yet, so none runs. With no `[recipes.<name>]` table the runner behaves as it did before
-recipes existed. A runner older than this one refuses a config that has a
-`[recipes]` table, as it refuses any unknown key: remove the table before
-going back to an older build. Each `[recipes.<name>]` has `description`, `program` (an
+parameter values. The runner's loop takes recipe jobs (see
+[Recipe jobs](#recipe-jobs) and [Recipe runs](#recipe-runs)). With no
+`[recipes.<name>]` table the runner behaves as it did before recipes
+existed: it uploads no catalog, sends nothing new, and creates nothing under
+`state_dir/recipes/`. Before going back to an older build, read
+[Going back to an older runner](#going-back-to-an-older-runner). Each `[recipes.<name>]` has `description`, `program` (an
 absolute path with no empty, `.` or `..` segment), `args`, `user` (an unprivileged account;
 loading refuses the name `root`, and a run refuses any name that resolves to
 uid 0 or gid 0), `timeout_minutes` (default 10), `parallel` (default false),
@@ -222,14 +240,105 @@ yet. Refused at load: a recipe with the same name as a project (its log
 directory is named after it, as a project's is), an element of `args` that holds a brace without being
 exactly `{name}`, a placeholder that names no parameter, a parameter no
 placeholder uses, and an `env` name that is reserved for projects or starts
-with `LD_` or `SHOEPHONE_`. A parameter is
+with `LD_` or `SHOEPHONE_`. Also refused at load, and so by `check-config`,
+is text the daemon would refuse to show a person: a `description` with a
+control, invisible or blank look-alike character in it (a no-break space and
+a variation selector are two; other letters are fine); a literal element of
+`args`, or a secret reference in `env`, that is not printable ASCII (a
+reference is also at most 256 characters, because the approver is shown it
+as the secret's name); and a parameter's `pattern` or `one_of` with such a
+character in it, or `one_of` with more than 64 values. The daemon applies
+the same rules to what the runner sends, with the same code, so a
+configuration that loads is one the daemon will list. A parameter is
 `{ type = "string", pattern = "..." }` or
 `{ type = "string", one_of = [..] }` (optionally `max_len`),
 `{ type = "number" }` (optionally `min`, `max`, `integer`), or
 `{ type = "bool" }`; add `allow_leading_dash = true` to accept a value that
 starts with `-`. A result field is `{ pattern = "..." }`.
 
+## Recipe jobs
+
+A recipe job goes through the same loop as a trust or an apply, one job at a
+time.
+
+- **The catalog.** At start, and whenever the answer to a poll carries the
+  header `shoephone-recipe-catalog: wanted` (the daemon restarted, or never
+  had one), the runner uploads what it can run to `POST /api/runner/recipes`:
+  each recipe's name, description, parameter declarations, `timeout_minutes`
+  and definition digest. No program path, environment name, secret reference
+  or value is in it. The daemon lets agents ask only for a recipe its own
+  runner has listed. A recipe whose program cannot be read at that moment,
+  or that names a `source` (not built yet), is left out and logged. The
+  daemon's answer names what it did not list and why (`not_configured`,
+  `other_runner`, `timeout_too_long`: a `timeout_minutes` that is not below
+  the daemon's claim lifetime) and what it expected and did not get; the
+  runner logs each. A daemon that does not know the endpoint (it is older
+  than this runner and answers 404) is carried on without: the runner logs
+  that once and trust and apply go on as before. An upload the daemon
+  refuses for another reason is not offered again until the runner restarts;
+  one that could not be sent is tried again on the next pass. None of this
+  can fail a pass of the loop.
+- **Before the approver is asked.** The agent's parameters (`name=value`
+  lines) are checked against this runner's own definition, never against the
+  catalog: unknown, missing and repeated names, types, constraints, and a
+  leading `-` are refused, each naming the parameter and never the value
+  (`param_unknown`, `param_missing`, `param_duplicate`, `param_type`,
+  `param_constraint`, `param_leading_dash`). An argument that would not be
+  printable ASCII is refused `param_not_ascii`: the approver is shown
+  printable ASCII only. A refusal ends the job `refused` with no cooldown,
+  and nobody is asked. A recipe this runner does not have is refused
+  `unknown_recipe`; a runner-side failure (a program that cannot be read, a
+  user that does not exist) ends the job `plan_failed`. Otherwise the runner
+  submits the scope (the recipe's name, its definition digest, the digest of
+  the rendered argument list and a nonce of its own) with what the approver
+  reads: the description, the argument list and the names of the secrets the
+  command receives (each secret reference in `env`, never a value). No
+  secret is resolved yet and nothing has run.
+- **After the approval.** The job is claimed, and then, in this order: the
+  scope the claim returns must equal the one submitted, field for field
+  (`scope_mismatch`); the recipe's definition, with its program file as it
+  is now, must still have the signed digest (`recipe_changed`); the pinned
+  context (the sandbox program, the user's ids) must be unchanged
+  (`context_changed`). Only then are the secrets resolved and the command
+  run (see [Recipe runs](#recipe-runs)); the executor hashes the program
+  once more as it copies the bytes it runs. Any of these failing ends the
+  job `recipe_failed` with that category and nothing run.
+- **The report.** `ran` with the exit status (0), the run time and the
+  declared result fields; or `recipe_failed` with category `exit_status`
+  (and the status), `timeout` or `signal`, and no field. Nothing the command
+  printed is sent.
+- **The journal.** `state_dir/recipes/<name>/journal.json` records the claim
+  before it is sent, the start before the command runs, and the result with
+  its report before `finish` is sent, as a project's journal does.
+
+## Going back to an older runner
+
+Do these first, in this order:
+
+1. Let any recipe job that is running finish, and check that no recipe's
+   journal is open: every `state_dir/recipes/<name>/journal.json` says
+   `"phase":"done"`. An older runner does not read that directory. It starts
+   normally, but a recipe claim or result left open there is never reported,
+   so the daemon records that job as `outcome_unknown` when its claim
+   lifetime runs out (3 hours by default), and nobody is told sooner.
+2. Remove every `[recipes.<name>]` table from the runner's configuration. A
+   runner from before recipes refuses a configuration that has one, as it
+   refuses any unknown key, and does not start.
+
+Nothing else on disk changed: a project's `journal.json`, `trusted.json` and
+`applied.json` are written exactly as before, and `state_dir/recipes/` can be
+left where it is. A recipe request filed after the older runner starts is
+refused by it (`unknown_kind`) with no cooldown; requests stop being accepted
+at all once the daemon restarts, or sooner if the recipes are removed from
+the daemon's `[recipes]` table too.
+
 ## State
+
+Under `state_dir/recipes/<name>/`, for a recipe that has been claimed at
+least once: `journal.json`, in the same form as a project's below, with
+`kind` `recipe`, `applying` meaning the command had started, and one more
+field while `reporting`: `run`, the report to send
+(`{ exit_status, duration_ms, fields }`).
 
 Under `state_dir/projects/<name>/`:
 
@@ -238,7 +347,8 @@ Under `state_dir/projects/<name>/`:
   header mode of each file of the trusted tree, which the digest covers.
 - `applied.json`: `{ manifest, status }`, status `applied` or `uncertain`.
 - `journal.json`: `{ job, phase, result, kind, failure }`, phase `claimed`
-  (written before the claim is sent; `kind` is `trust` or `apply`),
+  (written before the claim is sent; `kind` is `trust` or `apply`, or
+  `recipe` in a recipe's own journal),
   `applying` (Terraform apply started), `reporting` (the `result` and
   `failure` to send in `finish`, not yet acknowledged) or `done`.
 - `install.json`, `trusted.prev/`, `trusted.prev.json`: present only while a
@@ -267,8 +377,7 @@ startup.
 
 ## Recipe runs
 
-Not reachable yet: the runner's loop does not take recipe jobs. This is what
-the executor does when it is called.
+What the executor does for a claimed recipe job.
 
 A recipe's command runs as the recipe's `user` inside the same bubblewrap
 sandbox, which sees only the job directory (read-write), the program, `/usr`,
@@ -298,11 +407,18 @@ that does not exist is refused (`recipe_user_unknown`).
   of file. Standard output and
   standard error go to `log_dir/<recipe>/<job>.log` (0600, directories 0700)
   and nowhere else. Nothing a command prints is reported to the daemon or the
-  agent.
+  agent. The log keeps at most 8 MiB of one run's output; past that it gets
+  one line, `== output truncated: the log limit of 8388608 bytes was
+  reached; the rest was not kept`, and the rest is read and thrown away, so
+  the command is neither stopped nor slowed. None of the output is held in
+  the runner's memory beyond 1 MiB in transit. Terraform's log has no such
+  limit, as before.
 - **Result fields.** The command writes `name=value` lines to file
   descriptor 3. A line is reported only when the name is in the recipe's
-  `result` table, the value is at most 256 characters with no control or
-  text-direction character, the value matches the field's whole pattern (the
+  `result` table, the value is at most 256 characters with no control,
+  invisible, blank look-alike or text-direction character (the daemon's own
+  rule for a reported value, so a finish is never refused over one), the
+  value matches the field's whole pattern (the
   pattern is anchored at both ends, as parameter patterns are), the value
   does not contain one line (of 8 or more characters) of a resolved secret,
   and no other line names the same field. More than 16 KiB or 64 lines on
@@ -311,9 +427,11 @@ that does not exist is refused (`recipe_user_unknown`).
 - **Timeout.** A command still running after `timeout_minutes` is killed with
   its whole process group and reported as `recipe_failed`, category
   `timeout`. A nonzero exit is `recipe_failed`, category `exit_status`, with
-  the status. `timeout_minutes` has no upper bound here; one longer than the
-  daemon's claim lifetime would have the daemon report the job as
-  `outcome_unknown` while it still runs.
+  the status. `timeout_minutes` has no upper bound here, and `check-config`
+  cannot warn about one: the runner does not know the daemon's claim
+  lifetime. The daemon does not list a recipe whose `timeout_minutes` is not
+  below that lifetime, and says so in its answer to the catalog upload,
+  which the runner logs.
 
 ## Builds
 
