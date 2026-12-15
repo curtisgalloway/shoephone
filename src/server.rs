@@ -271,6 +271,7 @@ impl From<Refusal> for Fail {
             Refusal::NoWindow => (S::NOT_FOUND, "no_window", None),
             Refusal::KeyMismatch => (S::FORBIDDEN, "key_mismatch", None),
             Refusal::UnknownProject => (S::BAD_REQUEST, "unknown_project", None),
+            Refusal::UnknownRecipe => (S::BAD_REQUEST, "unknown_recipe", None),
             Refusal::UnknownService => (S::BAD_REQUEST, "unknown_service", None),
             Refusal::MalformedStatement => (S::BAD_REQUEST, "malformed_statement", None),
             Refusal::ScopeFrozen => (S::CONFLICT, "scope_frozen", None),
@@ -851,7 +852,7 @@ fn push_for(event: &Event) -> Push {
 /// Terraform jobs as it does for SSH windows. Exhaustive for the same
 /// reason as [`push_for`]. Only a `Waiting` job interrupts; a filed request
 /// is a quiet record, because nobody is asked until a plan is ready.
-/// `kind` is `"trust"` or `"apply"`.
+/// `kind` is `"trust"`, `"apply"` or `"recipe"`.
 fn push_for_job(event: &JobEvent) -> Push {
     match event {
         JobEvent::Requested { .. } => Push::JobRequested,
@@ -859,8 +860,10 @@ fn push_for_job(event: &JobEvent) -> Push {
         JobEvent::Waiting { kind, .. } => match *kind {
             "trust" => Push::TrustWaiting,
             "apply" => Push::ApplyWaiting,
+            // recipes: M4 wires this
+            "recipe" => Push::ApplyWaiting,
             other => {
-                // `JobKind::name` returns only the two above.
+                // `JobKind::name` returns only the three above.
                 debug_assert!(false, "unknown job kind {other:?}");
                 Push::ApplyWaiting
             }
@@ -870,6 +873,10 @@ fn push_for_job(event: &JobEvent) -> Push {
         JobEvent::Applied { .. } => Push::Applied,
         JobEvent::Trusted { .. } => Push::Trusted,
         JobEvent::ApplyFailed { .. } => Push::ApplyFailed,
+        // recipes: M4 wires this
+        JobEvent::Ran { .. } => Push::Applied,
+        // recipes: M4 wires this
+        JobEvent::RecipeFailed { .. } => Push::ApplyFailed,
         JobEvent::OutcomeUnknown { .. } => Push::OutcomeUnknown,
         JobEvent::Declined { .. } => Push::RequestDeclined,
         JobEvent::TimedOut { .. } => Push::RequestTimedOut,
@@ -1417,6 +1424,10 @@ fn result_name(r: &JobResult) -> &'static str {
         JobResult::Refused(_) => "refused",
         JobResult::PlanFailed(_) => "plan_failed",
         JobResult::ApplyFailed(_) => "apply_failed",
+        // recipes: M4 wires this
+        JobResult::Ran => "ran",
+        // recipes: M4 wires this
+        JobResult::RecipeFailed(_) => "recipe_failed",
         JobResult::OutcomeUnknown => "outcome_unknown",
         JobResult::Declined => "declined",
         JobResult::TimedOut => "timed_out",
@@ -1431,6 +1442,8 @@ fn job_status(job: &Job, summary: Option<&SummaryView>) -> JobStatus {
         match job.kind {
             JobKind::Trust { .. } => "trust",
             JobKind::Apply { .. } => "apply",
+            // recipes: M4 wires this
+            JobKind::Recipe { .. } => "recipe",
         },
         match &job.state {
             JobState::Queued => "queued",
@@ -1637,6 +1650,8 @@ fn job_pending_view(inner: &mut Inner, now: SystemTime, policy: &Policy) -> Opti
         kind: match job.kind {
             JobKind::Trust { .. } => "trust",
             JobKind::Apply { .. } => "apply",
+            // recipes: M4 wires this
+            JobKind::Recipe { .. } => "recipe",
         }
         .to_owned(),
         match_code: job.match_code.clone(),
@@ -1646,7 +1661,7 @@ fn job_pending_view(inner: &mut Inner, now: SystemTime, policy: &Policy) -> Opti
         context: meta.and_then(|m| m.context.clone()),
         created: store::unix(job.created),
         expires: store::unix(*since + policy.approval_ttl),
-        scope: scope_to_wire(scope),
+        scope: scope_to_wire(scope)?,
         display: inner.displays.get(&job.id).cloned().unwrap_or_default(),
     })
 }
@@ -2373,8 +2388,10 @@ fn scope_from_wire(w: JobScopeWire) -> Result<JobScope, Fail> {
     })
 }
 
-fn scope_to_wire(s: &JobScope) -> JobScopeWire {
-    match s {
+/// The wire form of `s`, or `None` for a recipe scope, which has no wire form
+/// until M4.
+fn scope_to_wire(s: &JobScope) -> Option<JobScopeWire> {
+    Some(match s {
         JobScope::Trust(t) => JobScopeWire::Trust(TrustScopeWire {
             project: t.project.clone(),
             baseline: t.baseline.clone(),
@@ -2404,7 +2421,9 @@ fn scope_to_wire(s: &JobScope) -> JobScopeWire {
             },
             addresses: a.addresses.clone(),
         }),
-    }
+        // recipes: M4 wires this
+        JobScope::Recipe(_) => return None,
+    })
 }
 
 /// Parse `"{action} {address}\n"` lines; `None` unless the text is exactly
@@ -2679,6 +2698,8 @@ fn runner_job(job: &Job, trusted: &BTreeMap<String, TrustRecord>) -> RunnerJob {
             manifest,
             allow_destroy,
         } => ("apply", Some(manifest.clone()), *allow_destroy),
+        // recipes: M4 wires this
+        JobKind::Recipe { .. } => ("recipe", None, false),
     };
     RunnerJob {
         id: job.id,
@@ -2816,12 +2837,34 @@ async fn runner_claim(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<J
     let now = now();
     d.audited(|inner| {
         refresh_trusted(&d, inner)?;
+        // recipes: M4 wires this. Until a recipe scope has a wire form, a
+        // recipe job is refused here, before the claim, so the refusal
+        // leaves it approved: a claim is spent once and cannot be given back.
+        if inner
+            .jobs
+            .job(now, req.id)
+            .is_some_and(|j| matches!(j.kind, JobKind::Recipe { .. }))
+        {
+            return Err(Fail::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "recipe_unwired",
+                "recipe jobs have no wire form yet",
+            ));
+        }
         let scope = inner.jobs.claim(now, &runner, req.id)?;
         if let JobScope::Trust(t) = &scope {
             inner.claimed.insert(req.id, t.clone());
         }
         prune_jobs(inner, now);
-        Ok(Json(scope_to_wire(&scope)))
+        // recipes: M4 wires this
+        let wire = scope_to_wire(&scope).ok_or_else(|| {
+            Fail::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "recipe_unwired",
+                "recipe jobs have no wire form yet",
+            )
+        })?;
+        Ok(Json(wire))
     })
 }
 

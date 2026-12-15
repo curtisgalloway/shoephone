@@ -53,11 +53,44 @@ notebook chapter.
 - Public repository: no real host names, vault names, addresses or home paths
   in any file or commit message. Recipe examples use invented names.
 
+## Rollout rules
+
+**(operator, 2026-12-14)** The existing service keeps working throughout.
+Recipes are an addition inside the same daemon and runner; there is no
+single cutover. Merging a milestone deploys nothing: the operator upgrades
+the daemon and the runner separately, when they choose. These rules bind
+every milestone, and each milestone's evidence file says how it met them.
+
+1. **`main` is safe to deploy after every milestone.** A milestone does not
+   merge with a path that an existing request (SSH grant, attest, trust,
+   apply) can reach and that is half-built. Unfinished recipe paths stay
+   unreachable or refuse cleanly.
+2. **Recipes are inert until configured.** With no `[recipes]` table in the
+   daemon's configuration and none in the runner's, the daemon and the runner
+   behave as they did before this plan. Each milestone from M4 on has a test
+   that says so.
+3. **Mixed versions work.** The daemon and the runner are upgraded at
+   different times, in either order. From M4 on, a milestone that changes
+   what they say to each other tests both mixes: a new daemon with a runner
+   that does not know recipes, and a new runner with a daemon that does not.
+   Trust and apply must work in both. An old runner handed a recipe job
+   refuses it; a new runner whose catalog upload is not understood carries
+   on without it.
+4. **Rolling back is possible.** A milestone that changes anything saved on
+   disk (the daemon's state file, the ledger, the runner's journal or its
+   trusted record) keeps the previous version able to start on what the new
+   one wrote, or says in its evidence file exactly what a rollback loses.
+5. **The runner's loop changes last and is proven before it is deployed.**
+   M7 changes the loop every Terraform job goes through. A runner built from
+   M7 or later is not deployed until the Linux verification in M9 has passed,
+   or M7's own check on a test deployment has. M7's evidence file records
+   which.
+
 ## Status
 
 | ID | Outcome | Depends on | Status |
 |----|---------|------------|--------|
-| M1 | The scope format and the job state machine know recipe jobs, with the concurrency rules | none | pending |
+| M1 | The scope format and the job state machine know recipe jobs, with the concurrency rules | none | complete ([evidence](../../evidence/M1.md)) |
 | M2 | The runner reads recipe definitions, validates parameters and builds a scope | M1 | pending |
 | M3 | The runner executes a recipe in the sandbox and filters what comes back | M2 | pending |
 | M4 | A recipe runs end to end through the daemon, with ledger lines, pushes and the approve page | M1, M3 | pending |
@@ -87,66 +120,18 @@ notebook chapter.
 
 ## M1 — Scope format and job state machine
 
-**Design coverage:** R3, R5, R6, R7 (daemon side), R13.
-**Dependencies:** none.
-**In scope:** the `shoephone-recipe-v1` scope and its vectors; `JobKind::Recipe`
-and `JobScope::Recipe`; new results `Ran` and `RecipeFailed`; the concurrency
-rules in `Jobs`.
-**Out of scope:** HTTP routes, the runner, ledger and push names.
+Outcome: the recipe scope format with vectors, the third job kind, and the
+concurrency rules in the job state machine. Dependencies: none.
+Status: complete. Evidence: [M1](../../evidence/M1.md). Notebook:
+[M1](../../notebook/M1.md).
 
-### Implementation steps
+Limitations at completion (snapshot, M1, `9831f83`):
 
-1. `src/scope.rs`: add `RecipeScope` with `bytes_to_sign` and
-   `is_well_formed`, following `TrustScope` and `ApplyScope`. Fields: recipe
-   name (same slug rule as a project), definition digest, arguments digest,
-   tree digest or `none`, runner nonce, then the daemon's nonce last.
-2. `tests/fixtures/job-scope-vectors.json`: add recipe vectors. Do not change
-   an existing vector. Extend `tests/job_vectors.rs`.
-3. `src/job.rs`: add the kind, the scope variant, and the two results. Every
-   exhaustive match on kind or scope gets its recipe arm: `submit`, `approve`,
-   `claim`, `finish`, `Entry::settle`.
-4. `src/job.rs`: replace "refuse `Busy` while any job is not `Done`" with the
-   design's rules. A recipe request is admitted when no job is queued, working
-   or waiting, the running count is under `max_running`, and no run of the
-   same recipe is approved or claimed unless that recipe is marked parallel.
-   `trust` and `apply` are refused while another `trust` or `apply` is
-   unfinished, as now, and are not blocked by a running recipe.
-5. `src/grant.rs` `Policy`: add `max_running_recipes` (default 4).
-6. Saved state (`grant::Snapshot`): jobs are still not saved. Confirm that a
-   restart with a recipe running frees nothing it should not, and add a test.
-
-### Acceptance criteria
-
-- [ ] Recipe scope bytes match the new vectors byte for byte; a scope with a
-      malformed field has no bytes to sign.
-- [ ] Existing trust and apply vectors and tests pass unchanged.
-- [ ] A second claim of an approved recipe is refused `AlreadyClaimed`.
-- [ ] A recipe request is refused `Busy` while any request awaits a verdict,
-      and admitted while another recipe is running.
-- [ ] The fifth concurrent recipe is refused; a second run of a non-parallel
-      recipe is refused; a parallel one is admitted.
-- [ ] A `trust` request is admitted while a recipe runs and refused while an
-      `apply` is unfinished.
-
-### Testing and review
-
-- Tests: unit tests in `src/job.rs` and `src/scope.rs`; the vectors test.
-- Verify with: the project checks.
-- Review focus: every match that gained an arm; that the relaxed busy rule
-  cannot let two requests wait for a verdict at once; that trust and apply
-  behave exactly as before.
-
-### Session sizing
-
-Files to start: the design, `src/job.rs`, `src/scope.rs`, `src/gate.rs`,
-`tests/job_vectors.rs`. `src/job.rs` is 2,216 lines, most of it tests. Safe
-split: steps 1 and 2 (the scope) can close alone if the state-machine work
-grows.
-
-### Evidence and findings
-
-Status: pending. Evidence: `docs/evidence/M1.md`. Notebook:
-`docs/notebook/M1.md`.
+- Recipe jobs cannot be created yet; placeholders marked
+  `// recipes: M4 wires this` stand in for pushes, the wire scope, ledger
+  kinds and the approve-page test. → M4, B7
+- The runner loop assumes one job at a time. → B8
+- The approver app's vector copy is behind. → B1
 
 ## M2 — Runner: recipe definitions, parameters, scope
 
@@ -536,6 +521,9 @@ Status: pending. Evidence: `docs/evidence/M8.md`. Notebook:
 
 - [ ] Every requirement R1 to R13 has a passing check named in the evidence
       file.
+- [ ] Each rollout rule has a passing check named in the evidence file,
+      including an upgrade and a rollback of both programs on the test
+      deployment with a window open and a Terraform job trusted.
 - [ ] The Linux run is recorded, or the milestone stays `blocked` with the
       reason.
 - [ ] The docs describe what was built, and nothing in them names a real
@@ -557,19 +545,29 @@ The current obligations list.
 
 | ID | Obligation | Source | Status |
 |----|------------|--------|--------|
-| B1 | The approver app shows and signs a recipe scope. It lives in its own repository and vendors `tests/fixtures/job-scope-vectors.json`. Until then the web approve page is the approver for recipes. | design, Risks | open |
+| B1 | The approver app shows and signs a recipe scope. It lives in its own repository and vendors `tests/fixtures/job-scope-vectors.json`. Until then the web approve page is the approver for recipes. Since M1 the daemon's copy of that file has two recipe vectors the app's copy lacks, so the app's comparison check fails until the file is copied and the app skips or handles the `recipe` kind. | design, Risks; M1 review F4 | open |
 | B2 | Runner-side approval verification for `trust` and `apply`. | design, Later | optional |
 | B3 | Phone-approved writes into the secrets manager. | design, Later; operator 2026-12-07 "Design it later" | deferred: needs its own design |
 | B4 | A hosted daemon: container packaging and a deploy guide. | the conversation that led to this plan | deferred: after M5 |
 | B5 | The estate's own recipes, the recipe vault and the runner's service account. These belong in the operator's private infrastructure repository, not here. | design, Decisions | open, outside this repository |
 | B6 | Agents were still handing Terraform to the operator: the estate's instruction files do not say when to use the runner, and one apply failed at `init`. Fixes belong in the private infrastructure repository. | design, "What this does not cover" | open, outside this repository |
+| B7 | M4 must remove every `// recipes: M4 wires this` placeholder before it closes: recipe push kinds with their own wording (today a recipe would be pushed as "A plan was applied."); a wire form for the recipe scope, so the pending view shows a waiting recipe and `runner_claim` stops refusing one; final ledger kind names; the approve-page test no longer skipping recipe vectors; the daemon calling `Jobs::set_recipes` from a `[recipes.<name>]` table that carries `runner` and `parallel`. Record the `parallel` field in the design. | M1 limitations; M1 review F2, F3 | open, blocks M4's completion |
+| B8 | The runner loop treats any poll answer other than its approved job as the end of that job, and will be handed the same approved job on every poll until it claims it. M7 must replace both assumptions when the runner runs several jobs. | M1 review F1 | open, blocks M7's completion |
 
 ## Next session
 
-- Current milestone and status: none started. M1 is next.
-- Completed work and evidence: the design and this plan.
-- Remaining decisions: none blocking M1.
-- Current obligations: the [backlog](#backlog); none bears on M1.
-- Resume action: begin M1 on a new branch `recipes-m1` from `origin/main`.
-- Read first: the design; this plan's Conventions and M1; `src/job.rs`,
-  `src/scope.rs`, `src/gate.rs`.
+- Current milestone and status: M1 complete. M2 is next.
+- Completed work and evidence: [M1 evidence](../../evidence/M1.md).
+- Commits for M1: `eab2171`, `9831f83`, and the checkpoint commit
+  `recipes: M1 — scope format and job state machine`, on branch `recipes-m1`.
+  No uncommitted milestone work.
+- Remaining decisions: none blocking M2.
+- Current obligations: the [backlog](#backlog). None bears on M2; B7 binds
+  M4 and B8 binds M7.
+- Context boundary: normal completion.
+- Resume action: once `recipes-m1` is merged, begin M2 on a new branch
+  `recipes-m2` from `origin/main`.
+- Read first: the design; this plan's Conventions and M2; the
+  [notebook index](../../notebook/index.md); `src/runner/config.rs`,
+  `src/runner/schema.rs`, `src/runner/exec/secret.rs`, and `RecipeScope` in
+  `src/scope.rs`.

@@ -153,12 +153,18 @@ impl From<&Event> for LedgerEntry {
     }
 }
 
-/// `trust` or `apply` for a job's `kind`, the only two `JobKind::name`
-/// returns.
-fn job_kind(kind: &str, trust: &'static str, apply: &'static str) -> &'static str {
+/// The name for a job's `kind`, one of the three `JobKind::name` returns.
+/// The recipe names are placeholders until M4 settles them.
+fn job_kind(
+    kind: &str,
+    trust: &'static str,
+    apply: &'static str,
+    recipe: &'static str,
+) -> &'static str {
     match kind {
         "trust" => trust,
         "apply" => apply,
+        "recipe" => recipe,
         other => {
             debug_assert!(false, "unknown job kind {other:?}");
             apply
@@ -181,7 +187,12 @@ impl From<&JobEvent> for LedgerEntry {
                 at,
                 ..
             } => (
-                job_kind(kind, "trust_requested", "apply_requested"),
+                job_kind(
+                    kind,
+                    "trust_requested",
+                    "apply_requested",
+                    "recipe_requested",
+                ),
                 project,
                 at,
                 id,
@@ -192,7 +203,7 @@ impl From<&JobEvent> for LedgerEntry {
                 kind,
                 at,
             } => (
-                job_kind(kind, "review_started", "plan_started"),
+                job_kind(kind, "review_started", "plan_started", "recipe_started"),
                 project,
                 at,
                 id,
@@ -203,7 +214,7 @@ impl From<&JobEvent> for LedgerEntry {
                 kind,
                 at,
             } => (
-                job_kind(kind, "trust_waiting", "apply_waiting"),
+                job_kind(kind, "trust_waiting", "apply_waiting", "recipe_waiting"),
                 project,
                 at,
                 id,
@@ -215,6 +226,10 @@ impl From<&JobEvent> for LedgerEntry {
             JobEvent::Trusted { id, project, at } => ("trusted", project, at, id),
             JobEvent::Applied { id, project, at } => ("applied", project, at, id),
             JobEvent::ApplyFailed { id, project, at } => ("apply_failed", project, at, id),
+            // recipes: M4 wires this
+            JobEvent::Ran { id, project, at } => ("recipe_ran", project, at, id),
+            // recipes: M4 wires this
+            JobEvent::RecipeFailed { id, project, at } => ("recipe_failed", project, at, id),
             JobEvent::OutcomeUnknown { id, project, at } => ("outcome_unknown", project, at, id),
             JobEvent::Declined { id, project, at } => ("job_declined", project, at, id),
             JobEvent::TimedOut { id, project, at } => ("job_timed_out", project, at, id),

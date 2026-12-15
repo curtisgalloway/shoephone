@@ -84,6 +84,7 @@ const withChallenge = async (job, bytes) => {
 (async () => {
   let applyIndex = 0;
   for (const v of V.vectors) {
+    if (v.kind === 'recipe') continue; // recipes: M4 wires this
     const bytes = v.kind === 'trust' ? trustBytes(v.scope, v.nonce) : applyBytes(v.scope, v.nonce);
     assert.equal(bytes, v.bytes_to_sign, v.name);
     assert.equal(await sha(bytes), v.challenge_sha256_hex, v.name);

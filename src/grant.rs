@@ -77,6 +77,8 @@ pub struct Policy {
     /// one-job slot. Above three Terraform timeouts, so a running apply is
     /// not cut short.
     pub claim_ttl: Duration,
+    /// How many recipe jobs may be `Approved` or `Claimed` at once.
+    pub max_running_recipes: usize,
 }
 
 impl Default for Policy {
@@ -93,6 +95,7 @@ impl Default for Policy {
             approval_ttl: Duration::from_secs(5 * 60),
             max_plan_age: Duration::from_secs(15 * 60),
             claim_ttl: Duration::from_secs(3 * 60 * 60),
+            max_running_recipes: 4,
         }
     }
 }
@@ -252,6 +255,8 @@ pub enum Refusal {
     KeyMismatch,
     /// No Terraform project of that name is configured.
     UnknownProject,
+    /// No recipe of that name is configured.
+    UnknownRecipe,
     /// No attest service of that name is configured.
     UnknownService,
     /// An attest statement that is not safe to show and sign.
@@ -296,6 +301,7 @@ impl fmt::Display for Refusal {
             Refusal::NoWindow => write!(f, "no approved window for that host"),
             Refusal::KeyMismatch => write!(f, "window was approved for a different key"),
             Refusal::UnknownProject => write!(f, "no Terraform project with that name"),
+            Refusal::UnknownRecipe => write!(f, "no recipe with that name"),
             Refusal::UnknownService => write!(f, "no attest service with that name"),
             Refusal::MalformedStatement => write!(
                 f,

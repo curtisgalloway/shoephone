@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Curtis Galloway
 // SPDX-License-Identifier: Apache-2.0
-//! The shared trust and apply scope vectors, checked against this daemon's
+//! The shared trust, apply and recipe scope vectors, checked against this daemon's
 //! own derivation.
 //!
 //! Same contract as `tests/vectors.rs`: the approver app derives the same
@@ -11,7 +11,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use shoephone::scope::{
-    Action, ApplyScope, BaselineStatus, Counts, TrustScope, address_text, challenge_of,
+    Action, ApplyScope, BaselineStatus, Counts, RecipeScope, TrustScope, address_text, challenge_of,
 };
 
 #[derive(serde::Deserialize)]
@@ -38,7 +38,7 @@ fn doc() -> Doc {
     );
     let text = std::fs::read_to_string(path).expect("vector file");
     let doc: Doc = serde_json::from_str(&text).expect("vector json");
-    assert!(doc.vectors.len() >= 5, "expected at least five vectors");
+    assert!(doc.vectors.len() >= 7, "expected at least seven vectors");
     doc
 }
 
@@ -59,6 +59,16 @@ fn n(v: &serde_json::Value, key: &str) -> u32 {
 
 fn b(v: &serde_json::Value, key: &str) -> bool {
     v[key].as_bool().unwrap_or_else(|| panic!("{key}"))
+}
+
+fn recipe_scope(sc: &serde_json::Value) -> RecipeScope {
+    RecipeScope {
+        recipe: s(sc, "recipe"),
+        definition: s(sc, "definition"),
+        args: s(sc, "args"),
+        tree: opt(sc, "tree"),
+        runner_nonce: s(sc, "runner_nonce"),
+    }
 }
 
 fn bytes_of(v: &Vector) -> Vec<u8> {
@@ -105,6 +115,13 @@ fn bytes_of(v: &Vector) -> Vec<u8> {
                 },
                 addresses: s(sc, "addresses"),
             };
+            assert!(scope.is_well_formed(), "{} is not well formed", v.name);
+            scope
+                .bytes_to_sign(&v.nonce)
+                .expect("vector is well formed")
+        }
+        "recipe" => {
+            let scope = recipe_scope(sc);
             assert!(scope.is_well_formed(), "{} is not well formed", v.name);
             scope
                 .bytes_to_sign(&v.nonce)
@@ -179,5 +196,39 @@ fn recorded_address_digests_match_the_recorded_address_texts() {
             .collect();
         let v = d.vectors.iter().find(|v| v.name == name).unwrap();
         assert_eq!(hex, v.scope["addresses"].as_str().unwrap());
+    }
+}
+
+#[test]
+fn a_recipe_vector_with_a_malformed_field_has_no_bytes_to_sign() {
+    let d = doc();
+    let recipes: Vec<&Vector> = d.vectors.iter().filter(|v| v.kind == "recipe").collect();
+    assert!(
+        recipes.len() >= 2,
+        "expected a recipe vector with and without a tree"
+    );
+    for v in recipes {
+        let good = recipe_scope(&v.scope);
+        assert!(good.bytes_to_sign(&v.nonce).is_some(), "{}", v.name);
+        let mut bad = good.clone();
+        bad.recipe = format!("{}\nargs=none", good.recipe);
+        assert_eq!(bad.bytes_to_sign(&v.nonce), None, "{}: recipe", v.name);
+        let mut bad = good.clone();
+        bad.definition = good.definition.to_uppercase();
+        assert_eq!(bad.bytes_to_sign(&v.nonce), None, "{}: definition", v.name);
+        let mut bad = good.clone();
+        bad.args = "abc".into();
+        assert_eq!(bad.bytes_to_sign(&v.nonce), None, "{}: args", v.name);
+        let mut bad = good.clone();
+        bad.tree = Some("none".into());
+        assert_eq!(bad.bytes_to_sign(&v.nonce), None, "{}: tree", v.name);
+        let mut bad = good.clone();
+        bad.runner_nonce = String::new();
+        assert_eq!(
+            bad.bytes_to_sign(&v.nonce),
+            None,
+            "{}: runner nonce",
+            v.name
+        );
     }
 }
