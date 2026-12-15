@@ -661,7 +661,8 @@ impl Runner {
 
     /// For integration tests only: make every pending job look older on
     /// either clock, or make the wall clock look stepped back. There is no
-    /// way to make a job look younger.
+    /// way to make a job look younger: [`Runner::age`] never reports a wall
+    /// age below the real one.
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn test_hooks_clocks(&mut self, clocks: TestClocks) {
         self.test_clocks = clocks;
@@ -673,12 +674,22 @@ impl Runner {
     fn age(&self, p: &Pending) -> (Duration, Option<Duration>) {
         let monotonic = p.submitted.elapsed();
         let now = SystemTime::now();
+        let wall = now.duration_since(p.submitted_wall).ok();
         #[cfg(any(test, feature = "test-hooks"))]
-        let (monotonic, now) = (
-            monotonic + self.test_clocks.monotonic,
-            now + self.test_clocks.wall - self.test_clocks.wall_back,
-        );
-        (monotonic, now.duration_since(p.submitted_wall).ok())
+        let (monotonic, wall) = {
+            // The shifted reading can add age or show a step backward. A
+            // step back smaller than the real age would read as a younger
+            // job, so the real age is the floor.
+            let shifted = (now + self.test_clocks.wall - self.test_clocks.wall_back)
+                .duration_since(p.submitted_wall)
+                .ok();
+            let wall = match (wall, shifted) {
+                (Some(real), Some(shifted)) => Some(real.max(shifted)),
+                _ => None,
+            };
+            (monotonic + self.test_clocks.monotonic, wall)
+        };
+        (monotonic, wall)
     }
 
     /// For integration tests only: make the next request to `path` fail.

@@ -375,8 +375,12 @@ age cannot be known and the approval is refused too: **a clock stepped
 backward while an approval is pending costs that approval**, and one
 stepped forward by more than the limit does as well. The request has to be
 made and approved again. The daemon's own timeouts are shorter (a request waits 5
-minutes for its verdict by default), but the runner does not rely on them:
-without its own limit a daemon could hold a real approval and hand it over
+minutes for its verdict by default), but the runner does not rely on them. If
+the daemon's `[policy] approval_ttl_minutes` is raised, raise
+`max_age_minutes` to at least that wait plus the time an approved job may
+wait for its claim, or an approval given late in the wait is refused as too
+old after the person has tapped. The runner keeps its own limit because
+without one a daemon could hold a real approval and hand it over
 hours later, at a time of its choosing. A runner restart drops every
 pending job in any case, so an approval never outlives the runner process
 that submitted its scope. User

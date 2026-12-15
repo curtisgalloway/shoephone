@@ -145,9 +145,11 @@ pub struct ApprovalConfig {
     #[serde(default)]
     pub allow_synced_credentials: bool,
     /// How long after the runner submitted a scope an approval of it is
-    /// still acted on. The runner measures this itself, on its own
-    /// monotonic clock, from the submit to the claim's answer; it does not
-    /// depend on the daemon's timeouts. Default 15; 0 is refused.
+    /// still acted on. The runner measures this itself, from the submit to
+    /// the claim's answer, on its own monotonic clock and its wall clock,
+    /// either one refusing; a wall clock that reads earlier than it did at
+    /// the submit refuses too. It does not depend on the daemon's timeouts.
+    /// Default 15; 0 is refused.
     #[serde(default = "default_approval_max_age_minutes")]
     pub max_age_minutes: u32,
 }
