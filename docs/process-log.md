@@ -225,3 +225,18 @@ plan's backlog, not here.
 - Fix belongs in: the `project-plan` skill's design checklist could ask,
   for anything shown beside a signature, which shown fields the signer's
   device can check itself.
+
+## 2026-12-14T19:42-08:00 — A copied function brought its gap along
+
+- Chapter: M4b.
+- What happened: the recipe orphan path was written by copying Terraform's
+  and changing the result names. The review found a gap in the copy that
+  the original has too: a claim journaled, its answer lost, and no state
+  left to look at the job again. Nobody had found it in the original.
+- Cost: one review finding (medium) and about ten minutes to fix; the
+  original stays as a backlog item.
+- Would have prevented it: when copying a function that handles a lost
+  reply, walk each of its error returns and ask what will look at this
+  again, before changing anything else.
+- Fix belongs in: the agent's own practice; the review's correctness arm
+  already asks it.

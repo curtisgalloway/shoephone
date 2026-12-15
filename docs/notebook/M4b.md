@@ -167,3 +167,37 @@ All thirty temporary changes fail a test. The records (evidence, plan,
 Open: the closing review, which the orchestrating session runs; then the
 fixes, the recheck and the checkpoint commit. Not a closing entry: the
 milestone is not complete.
+
+## 2026-12-14T19:40-08:00 — Observation
+
+The review came back: eight verified findings, seven distinct, one medium.
+The branch had been rebased onto `main` meanwhile, so the hashes in the
+entries above are from before it (`f017118` is now `526bf76`). The medium
+one is real and is a copy: `orphan_recipe` was written beside Terraform's
+`orphan` and took its shape, including the gap where a claim is journaled,
+its answer is lost, and nothing is left to look at the job again.
+
+## 2026-12-14T19:42-08:00 — Decision
+
+How a lost orphan claim is settled. The runner keeps the recipe's name and
+the job in memory and, at the top of each pass, asks the daemon for the
+job's status: claimed means the claim arrived, so it is reported failed
+with nothing run; approved means it did not, and the next poll hands the
+job out again; anything else closes the journal entry. Weighed: retrying
+the claim blindly, which the daemon refuses as already claimed and which
+says nothing about a job that ended another way. Memory is enough: a
+restart reads the journal and reports the open claim itself. Terraform's
+`orphan` keeps its gap by the orchestrating session's decision (backlog
+B23).
+
+## 2026-12-14T19:48-08:00 — Closing
+
+M4b is complete. The fixes are in `d965fa6`; the four checks pass there
+(581 passed, 0 failed, 1 ignored) and the library test subset passed
+25 of 25 runs. Six more temporary changes, one or two for each fix, each
+fail a test. One fix could not be watched working: the page keeps an
+argument's spaces by a style rule, and the test harness has no layout
+engine, so the test checks the rule and the text and says so. Accepted and
+documented: a recipe table that the tighter rules refuse stops the whole
+runner from loading, so `RUNNER.md` says to run `check-config` first.
+Next: M5, the runner verifies the approval itself.
