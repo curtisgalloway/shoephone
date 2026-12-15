@@ -73,6 +73,15 @@ pub enum Push {
     JobApproved,
     /// A trust or apply was cancelled from the page.
     JobKilled,
+    /// A runner began checking a recipe request.
+    RecipeStarted,
+    /// A recipe's command is waiting for the approver.
+    RecipeWaiting,
+    /// A recipe's command ran and exited 0.
+    RecipeRan,
+    /// A recipe's command ran and failed, or could not be started after it
+    /// was approved.
+    RecipeFailed,
 }
 
 impl Push {
@@ -97,10 +106,14 @@ impl Push {
             Push::JobRequested => "job_requested",
             Push::JobApproved => "job_approved",
             Push::JobKilled => "job_killed",
+            Push::RecipeStarted => "recipe_started",
+            Push::RecipeWaiting => "recipe_waiting",
+            Push::RecipeRan => "recipe_ran",
+            Push::RecipeFailed => "recipe_failed",
         }
     }
 
-    pub const ALL: [Push; 17] = [
+    pub const ALL: [Push; 21] = [
         Push::RequestWaiting,
         Push::WindowOpened,
         Push::WindowKilled,
@@ -118,6 +131,10 @@ impl Push {
         Push::JobRequested,
         Push::JobApproved,
         Push::JobKilled,
+        Push::RecipeStarted,
+        Push::RecipeWaiting,
+        Push::RecipeRan,
+        Push::RecipeFailed,
     ];
 
     fn body(self) -> &'static str {
@@ -139,16 +156,20 @@ impl Push {
             Push::JobRequested => "A request was filed.",
             Push::JobApproved => "A request was approved.",
             Push::JobKilled => "A request was cancelled.",
+            Push::RecipeStarted => "A command request is being checked.",
+            Push::RecipeWaiting => "A command is waiting for your approval.",
+            Push::RecipeRan => "A command ran.",
+            Push::RecipeFailed => "A command failed.",
         }
     }
 
-    /// Only a request, a code change or a plan waiting on the person asks
-    /// for them. Everything else is the audit record: it should land on the
-    /// phone, not interrupt.
+    /// Only a request, a code change, a plan or a command waiting on the
+    /// person asks for them. Everything else is the audit record: it should
+    /// land on the phone, not interrupt.
     fn is_record(self) -> bool {
         !matches!(
             self,
-            Push::RequestWaiting | Push::TrustWaiting | Push::ApplyWaiting
+            Push::RequestWaiting | Push::TrustWaiting | Push::ApplyWaiting | Push::RecipeWaiting
         )
     }
 
@@ -165,12 +186,16 @@ impl Push {
     /// notification never alerts on a watch.
     fn interruption_level(self) -> &'static str {
         match self {
-            Push::RequestWaiting | Push::TrustWaiting | Push::ApplyWaiting => "time-sensitive",
+            Push::RequestWaiting
+            | Push::TrustWaiting
+            | Push::ApplyWaiting
+            | Push::RecipeWaiting => "time-sensitive",
             Push::WindowOpened
             | Push::WindowKilled
             | Push::JobApproved
             | Push::JobKilled
             | Push::ApplyFailed
+            | Push::RecipeFailed
             | Push::OutcomeUnknown => "active",
             Push::CertificateIssued
             | Push::RequestDeclined
@@ -179,6 +204,8 @@ impl Push {
             | Push::PlanStarted
             | Push::PlanRefused
             | Push::Applied
+            | Push::RecipeStarted
+            | Push::RecipeRan
             | Push::JobRequested => "passive",
         }
     }
@@ -202,6 +229,10 @@ impl Push {
             Push::JobRequested => "inbox_tray",
             Push::JobApproved => "thumbsup",
             Push::JobKilled => "no_entry_sign",
+            Push::RecipeStarted => "mag",
+            Push::RecipeWaiting => "scroll",
+            Push::RecipeRan => "checkered_flag",
+            Push::RecipeFailed => "rotating_light",
         }
     }
 }
@@ -826,9 +857,14 @@ mod tests {
         let interrupting: Vec<Push> = Push::ALL.into_iter().filter(|p| !p.is_record()).collect();
         assert_eq!(
             interrupting,
-            [Push::RequestWaiting, Push::TrustWaiting, Push::ApplyWaiting]
+            [
+                Push::RequestWaiting,
+                Push::TrustWaiting,
+                Push::ApplyWaiting,
+                Push::RecipeWaiting
+            ]
         );
-        for push in [Push::TrustWaiting, Push::ApplyWaiting] {
+        for push in [Push::TrustWaiting, Push::ApplyWaiting, Push::RecipeWaiting] {
             assert_eq!(
                 Apns::payload(push, 1)["aps"]["interruption-level"],
                 "time-sensitive",
@@ -894,6 +930,52 @@ mod tests {
         for push in Push::ALL {
             assert!(!push.body().contains("deploy"), "{push:?}");
         }
+    }
+
+    #[test]
+    fn recipe_pushes_have_their_own_kinds_and_wording() {
+        for (push, kind, body, level) in [
+            (
+                Push::RecipeStarted,
+                "recipe_started",
+                "A command request is being checked.",
+                "passive",
+            ),
+            (
+                Push::RecipeWaiting,
+                "recipe_waiting",
+                "A command is waiting for your approval.",
+                "time-sensitive",
+            ),
+            (Push::RecipeRan, "recipe_ran", "A command ran.", "passive"),
+            (
+                Push::RecipeFailed,
+                "recipe_failed",
+                "A command failed.",
+                "active",
+            ),
+        ] {
+            assert_eq!(push.kind(), kind);
+            assert_eq!(push.body(), body);
+            assert_eq!(
+                Apns::payload(push, 0)["aps"]["interruption-level"],
+                level,
+                "{push:?}"
+            );
+            // A recipe is not a Terraform plan and its push never says so.
+            for word in ["plan", "Plan", "applied", "code change"] {
+                assert!(!push.body().contains(word), "{push:?} says {word:?}");
+            }
+        }
+        // Only the waiting one asks; the others are records.
+        assert!(!Push::RecipeWaiting.is_record());
+        assert_eq!(Apns::collapse_id(Push::RecipeWaiting), Some("scroll"));
+        for push in [Push::RecipeStarted, Push::RecipeRan, Push::RecipeFailed] {
+            assert!(push.is_record(), "{push:?}");
+            assert_eq!(Apns::collapse_id(push), None, "{push:?}");
+        }
+        let tags: std::collections::BTreeSet<&str> = Push::ALL.iter().map(|p| p.tags()).collect();
+        assert_eq!(tags.len(), Push::ALL.len(), "collapse ids must be distinct");
     }
 
     #[test]

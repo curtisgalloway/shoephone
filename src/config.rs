@@ -77,6 +77,25 @@ pub struct Config {
     /// refused before anyone is asked.
     #[serde(default)]
     pub attest: BTreeMap<String, AttestServiceConfig>,
+    /// Recipes an agent may ask for, each served by exactly one configured
+    /// runner. The definition stays on the runner; the daemon knows only
+    /// the name, who serves it, and whether runs of it may overlap. A
+    /// request for a recipe not listed here is refused before it is queued.
+    #[serde(default)]
+    pub recipes: BTreeMap<String, RecipeConfig>,
+}
+
+/// One recipe, as the daemon knows it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecipeConfig {
+    /// Name of an entry in `[runners]`.
+    pub runner: String,
+    /// Whether a second run may be approved while one is still running.
+    /// Off by default. The runner's own definition has the same flag; the
+    /// daemon's copy is what its admission rules use.
+    #[serde(default)]
+    pub parallel: bool,
 }
 
 /// One service that may file attest requests.
@@ -222,6 +241,26 @@ impl Config {
                 ));
             }
         }
+        for (name, recipe) in &self.recipes {
+            if !crate::scope::slug(name) {
+                return Err(format!(
+                    "recipe {name:?} must be 1 to 64 of A-Z a-z 0-9 . _ -"
+                ));
+            }
+            if !self.runners.contains_key(&recipe.runner) {
+                return Err(format!(
+                    "recipe {name:?} names unknown runner {:?}",
+                    recipe.runner
+                ));
+            }
+            // Ledger lines carry one name field for both, and the runner
+            // refuses the same clash in its own configuration.
+            if self.projects.contains_key(name) {
+                return Err(format!(
+                    "recipe {name:?} has the same name as a project; rename one"
+                ));
+            }
+        }
         for (name, service) in &self.attest {
             if !crate::scope::slug(name) {
                 return Err(format!(
@@ -260,6 +299,23 @@ impl Config {
             keys.insert(name.clone(), key);
         }
         Ok(keys)
+    }
+
+    /// The configured recipes in the form [`crate::job::Jobs::set_recipes`]
+    /// takes.
+    pub fn recipe_infos(&self) -> BTreeMap<String, crate::job::RecipeInfo> {
+        self.recipes
+            .iter()
+            .map(|(name, r)| {
+                (
+                    name.clone(),
+                    crate::job::RecipeInfo {
+                        runner: r.runner.clone(),
+                        parallel: r.parallel,
+                    },
+                )
+            })
+            .collect()
     }
 
     /// The names of the configured attest services.
@@ -389,6 +445,53 @@ web01 = "agent-admin:web01"
         let extra = format!("{ok}\nsurprise = 1\n");
         assert!(toml::from_str::<Config>(&extra).is_err());
         let extra = ok.replace("runner = \"r1\"", "runner = \"r1\"\nsurprise = 1");
+        assert!(toml::from_str::<Config>(&extra).is_err());
+    }
+
+    #[test]
+    fn recipes_are_checked_like_projects() {
+        let key = ssh_key::PrivateKey::random(
+            &mut ssh_key::rand_core::OsRng,
+            ssh_key::Algorithm::Ed25519,
+        )
+        .unwrap()
+        .public_key()
+        .to_openssh()
+        .unwrap();
+        let base = format!("{MINIMAL}\n[runners.r1]\npublic_key = \"{key}\"\n");
+        let c: Config = toml::from_str(&base).unwrap();
+        c.validate().unwrap();
+        assert!(c.recipes.is_empty(), "no table, no recipes");
+        assert!(c.recipe_infos().is_empty());
+
+        let ok = format!(
+            "{base}\n[recipes.dns-record-delete]\nrunner = \"r1\"\n\n\
+             [recipes.backup-snapshot]\nrunner = \"r1\"\nparallel = true\n"
+        );
+        let c: Config = toml::from_str(&ok).unwrap();
+        c.validate().unwrap();
+        let infos = c.recipe_infos();
+        assert_eq!(infos["dns-record-delete"].runner, "r1");
+        assert!(!infos["dns-record-delete"].parallel, "off by default");
+        assert!(infos["backup-snapshot"].parallel);
+
+        let bad = ok.replace("runner = \"r1\"\nparallel", "runner = \"r2\"\nparallel");
+        let c: Config = toml::from_str(&bad).unwrap();
+        let err = c.validate().unwrap_err();
+        assert!(err.contains("unknown runner"), "{err}");
+
+        let bad = format!("{base}\n[recipes.\"a b\"]\nrunner = \"r1\"\n");
+        let c: Config = toml::from_str(&bad).unwrap();
+        let err = c.validate().unwrap_err();
+        assert!(err.contains("recipe \"a b\""), "{err}");
+
+        let clash =
+            format!("{base}\n[projects.net]\nrunner = \"r1\"\n\n[recipes.net]\nrunner = \"r1\"\n");
+        let c: Config = toml::from_str(&clash).unwrap();
+        let err = c.validate().unwrap_err();
+        assert!(err.contains("same name as a project"), "{err}");
+
+        let extra = format!("{ok}surprise = 1\n");
         assert!(toml::from_str::<Config>(&extra).is_err());
     }
 

@@ -5,6 +5,8 @@
 //! Nothing here is trusted by the daemon: every field is validated against
 //! policy and the principal table before it influences anything.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 /// `POST /api/request`
@@ -252,8 +254,9 @@ pub struct PendingView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobPendingView {
     pub id: u64,
+    /// The project, or for a recipe job the recipe's name.
     pub project: String,
-    /// `trust` or `apply`.
+    /// `trust`, `apply` or `recipe`.
     pub kind: String,
     pub match_code: String,
     pub nonce: String,
@@ -378,7 +381,148 @@ pub struct ApplyBody {
     pub context: Option<String>,
 }
 
-/// The reply to `trust` and `apply`.
+/// Largest parameters text, in bytes, that `POST /api/run` accepts. The
+/// runner's own limit is the same number.
+pub const MAX_PARAMS_BYTES: usize = 16 * 1024;
+
+/// `POST /api/run`: ask the approver to let one named recipe run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunBody {
+    /// A recipe in the daemon's `[recipes]` table.
+    pub recipe: String,
+    /// The parameter values: one `name=value` line each, at most
+    /// [`MAX_PARAMS_BYTES`]. The daemon does not read it; the recipe's
+    /// runner checks every value against its own definition. Never
+    /// ledgered, pushed or returned.
+    #[serde(default)]
+    pub params: String,
+    /// Why, in a sentence the person can judge. Required; display only.
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub requester: String,
+    #[serde(default)]
+    pub context: Option<String>,
+}
+
+/// One declared parameter of a recipe, as the runner's catalog describes it.
+/// Display data: the runner checks values against its own definition.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParamView {
+    pub name: String,
+    /// `string`, `number` or `bool`.
+    #[serde(rename = "type")]
+    pub ty: String,
+    /// A string: the pattern the whole value must match.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern: Option<String>,
+    /// A string: the allowed values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub one_of: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_len: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    /// A number: whether it must be whole.
+    #[serde(default)]
+    pub integer: bool,
+    #[serde(default)]
+    pub allow_leading_dash: bool,
+}
+
+/// One recipe in a runner's catalog.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CatalogRecipe {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// The definition digest, 64 lowercase hex characters.
+    pub definition: String,
+    /// How long one run may take. The daemon lists a recipe only when this
+    /// is below its claim lifetime.
+    pub timeout_minutes: u32,
+    #[serde(default)]
+    pub params: Vec<ParamView>,
+}
+
+/// Most recipes one catalog upload may carry.
+pub const MAX_CATALOG_RECIPES: usize = 256;
+
+/// `POST /api/runner/recipes`: everything the runner can run, replacing
+/// what it sent before. A runner endpoint, signed like the others.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogBody {
+    pub recipes: Vec<CatalogRecipe>,
+}
+
+/// A catalog entry the daemon did not list, and why: `not_configured` (no
+/// `[recipes.<name>]` table names it), `other_runner` (the table names
+/// another runner) or `timeout_too_long`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogUnlisted {
+    pub name: String,
+    pub why: String,
+}
+
+/// The reply to a catalog upload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogReply {
+    /// The recipes agents can now ask for, sorted.
+    pub listed: Vec<String>,
+    pub unlisted: Vec<CatalogUnlisted>,
+    /// Recipes the daemon's configuration gives this runner that the
+    /// catalog did not name, sorted. Requests for them are refused.
+    pub missing: Vec<String>,
+}
+
+/// Response header on a runner's poll: present, with the value
+/// [`CATALOG_WANTED`], while the daemon has recipes configured for that
+/// runner and holds no catalog from it (it restarted, or none was sent).
+pub const CATALOG_HEADER: &str = "shoephone-recipe-catalog";
+pub const CATALOG_WANTED: &str = "wanted";
+
+/// One recipe an agent may ask for, in `GET /api/recipes`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecipeView {
+    pub name: String,
+    pub description: String,
+    pub params: Vec<ParamView>,
+    pub definition: String,
+    pub timeout_minutes: u32,
+    /// Whether a second run may be approved while one is running.
+    pub parallel: bool,
+}
+
+/// `GET /api/recipes`: the recipes that can be asked for now, sorted by
+/// name. A recipe the daemon configures but whose runner has not listed it
+/// is absent. Names and declarations only; no secret name or value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecipesReply {
+    pub recipes: Vec<RecipeView>,
+}
+
+/// Most result fields a recipe run may report, and the longest value.
+pub const MAX_RUN_FIELDS: usize = 16;
+pub const MAX_RUN_VALUE_CHARS: usize = 256;
+
+/// What one recipe run reported: numbers and declared fields, never
+/// anything the command printed.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RunView {
+    /// The command's exit status; absent when a signal ended it or it was
+    /// never started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_status: Option<i32>,
+    pub duration_ms: u64,
+    /// Declared result fields that passed the runner's filter. Empty unless
+    /// the command exited 0.
+    #[serde(default)]
+    pub fields: BTreeMap<String, String>,
+}
+
+/// The reply to `trust`, `apply` and `run`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobReply {
     pub id: u64,
@@ -388,24 +532,30 @@ pub struct JobReply {
     pub expires: u64,
 }
 
-/// `GET /api/job/{id}`. Never carries a manifest value or an archive.
+/// `GET /api/job/{id}`. Never carries a manifest value, an archive, a
+/// recipe's parameters or anything a command printed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JobStatus {
     pub id: u64,
+    /// The project, or for a recipe job the recipe's name.
     pub project: String,
-    /// `trust` or `apply`.
+    /// `trust`, `apply` or `recipe`.
     pub kind: String,
     /// `queued`, `working`, `waiting`, `approved`, `claimed` or `done`.
     pub state: String,
-    /// Set when `state` is `done`: `trusted`, `applied`, `refused`,
-    /// `plan_failed`, `apply_failed`, `outcome_unknown`, `declined`,
-    /// `timed_out` or `killed`.
+    /// Set when `state` is `done`: `trusted`, `applied`, `ran`, `refused`,
+    /// `plan_failed`, `apply_failed`, `recipe_failed`, `outcome_unknown`,
+    /// `declined`, `timed_out` or `killed`.
     #[serde(default)]
     pub result: Option<String>,
     #[serde(default)]
     pub failure: Option<FailureView>,
     #[serde(default)]
     pub summary: Option<SummaryView>,
+    /// A recipe job that ran: the exit status, the run time and the
+    /// declared result fields. Absent for every other job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunView>,
 }
 
 /// Why a job did not complete, in the runner's words.
@@ -483,12 +633,45 @@ pub struct ApplyScopeWire {
     pub addresses: String,
 }
 
+/// The wire form of [`crate::scope::RecipeScope`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecipeScopeWire {
+    pub recipe: String,
+    pub definition: String,
+    pub args: String,
+    #[serde(default)]
+    pub tree: Option<String>,
+    pub runner_nonce: String,
+}
+
 /// The wire form of [`crate::job::JobScope`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum JobScopeWire {
     Trust(TrustScopeWire),
     Apply(ApplyScopeWire),
+    Recipe(RecipeScopeWire),
+}
+
+/// Most arguments a recipe display may carry, the longest one in bytes, and
+/// the most secret names.
+pub const MAX_DISPLAY_ARGS: usize = 64;
+pub const MAX_DISPLAY_ARG_BYTES: usize = 4096;
+pub const MAX_DISPLAY_SECRETS: usize = 64;
+
+/// What the approver reads for a recipe. `args` is the rendered argument
+/// list whose digest is the scope's `args`; the daemon checks that. The
+/// description and the secret names are covered only through the
+/// definition digest, which the approver cannot recompute, so the daemon
+/// holds them to the rules for text a person reads.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RecipeDisplay {
+    #[serde(default)]
+    pub description: String,
+    pub args: Vec<String>,
+    /// Names of the secrets the command receives. Never a value.
+    #[serde(default)]
+    pub secrets: Vec<String>,
 }
 
 /// What the approver needs in order to recompute the digests in a scope.
@@ -521,6 +704,10 @@ pub struct DisplayWire {
     /// [`MAX_WARNINGS`]. Non-zero only with exactly that many present.
     #[serde(default)]
     pub warnings_omitted: u32,
+    /// A recipe: what the command is. Absent, and not written, for a trust
+    /// or an apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<RecipeDisplay>,
 }
 
 /// One reviewer warning as the approver sees it. `kind` is one of
@@ -564,14 +751,20 @@ pub const MAX_WARNINGS: usize = 200;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunnerJob {
     pub id: u64,
+    /// The project, or for a recipe job the recipe's name.
     pub project: String,
-    /// `trust` or `apply`.
+    /// `trust`, `apply` or `recipe`. A runner that does not know a kind
+    /// refuses the job.
     pub kind: String,
     /// `working` or `approved`.
     pub state: String,
     /// An apply: the agent's manifest text.
     #[serde(default)]
     pub manifest: Option<String>,
+    /// A recipe: the agent's parameters text, `name=value` lines. Absent,
+    /// and not written, for a trust or an apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<String>,
     pub allow_destroy: bool,
     /// The project's currently trusted candidate, if any.
     #[serde(default)]
@@ -599,12 +792,19 @@ pub struct RefuseBody {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FinishBody {
     pub id: u64,
-    /// `trusted`, `applied`, `apply_failed` or `outcome_unknown`.
+    /// `trusted`, `applied`, `apply_failed`, `ran`, `recipe_failed` or
+    /// `outcome_unknown`.
     pub result: String,
     #[serde(default)]
     pub failure: Option<FailureView>,
     /// Needed only when the daemon no longer knows the job (it restarted
-    /// mid-apply), so an `outcome_unknown` can still be recorded.
+    /// mid-apply), so an `outcome_unknown` can still be recorded. For a
+    /// recipe job, the recipe's name.
     #[serde(default)]
     pub project: Option<String>,
+    /// A recipe: required with `ran` (exit status 0), optional with
+    /// `recipe_failed` (absent when nothing was started, and never with
+    /// fields). Refused with any other result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunView>,
 }

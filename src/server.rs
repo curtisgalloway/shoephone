@@ -50,7 +50,7 @@ use crate::job::{
 };
 use crate::notify::{Apns, Delivery, Notifier, Push};
 use crate::runner_auth::{self, Verifier};
-use crate::scope::{self, Action, ApplyScope, BaselineStatus, Counts, TrustScope};
+use crate::scope::{self, Action, ApplyScope, BaselineStatus, Counts, RecipeScope, TrustScope};
 use crate::store::{self, Device, EnrollCode, LedgerEntry, Store, TrustRecord};
 
 pub const PAGE: &str = include_str!("../assets/approve.html");
@@ -112,6 +112,15 @@ struct Inner {
     verifier: Verifier,
     /// What the requester said about itself, sanitized, by job id.
     job_meta: HashMap<u64, JobMeta>,
+    /// What each runner says it can run, by runner name, as it last
+    /// uploaded it and already checked. Only entries for recipes the
+    /// configuration gives that runner are kept. In memory only: after a
+    /// restart the daemon asks each runner again (see [`CATALOG_HEADER`]).
+    catalogs: BTreeMap<String, Vec<CatalogRecipe>>,
+    /// What each finished recipe run reported, by job id, for
+    /// `GET /api/job`: an exit status, a duration and the declared result
+    /// fields. Never ledgered or pushed. Dropped with the job.
+    runs: HashMap<u64, RunView>,
     /// Attest requests: the one waiting, and finished ones for a while so
     /// their requester can collect the result. In memory only, like jobs.
     attests: Attests,
@@ -142,6 +151,8 @@ impl Inner {
             trusted: BTreeMap::new(),
             verifier: Verifier::new(BTreeMap::new()),
             job_meta: HashMap::new(),
+            catalogs: BTreeMap::new(),
+            runs: HashMap::new(),
             attests: Attests::new(),
             saved: None,
         }
@@ -153,8 +164,9 @@ const STATE_VERSION: u32 = 1;
 
 /// What the daemon saves so a restart keeps the open windows: the grant
 /// state, and the Live Activity token of each window so its `end` push can
-/// still be sent. Terraform jobs, WebAuthn ceremonies in progress and the
-/// signed-certificate cache are not saved; a restart drops those, as before.
+/// still be sent. Terraform and recipe jobs, the runners' recipe catalogs,
+/// WebAuthn ceremonies in progress and the signed-certificate cache are not
+/// saved; a restart drops those, as before.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct SavedState {
     version: u32,
@@ -361,6 +373,7 @@ impl Daemon {
                 .collect(),
         );
         let mut jobs = jobs;
+        jobs.set_recipes(config.recipe_infos());
         let mut trusted = BTreeMap::new();
         for dropped in store.reconcile_trusted()? {
             eprintln!(
@@ -416,6 +429,8 @@ impl Daemon {
                 trusted,
                 verifier,
                 job_meta: HashMap::new(),
+                catalogs: BTreeMap::new(),
+                runs: HashMap::new(),
                 attests: Attests::new(),
                 saved: None,
             }),
@@ -754,6 +769,11 @@ impl Daemon {
                 "/api/apply",
                 post(apply).layer(DefaultBodyLimit::max(APPLY_BODY_LIMIT)),
             )
+            .route(
+                "/api/run",
+                post(run).layer(DefaultBodyLimit::max(RUN_BODY_LIMIT)),
+            )
+            .route("/api/recipes", get(recipes))
             .route("/api/job/{id}", get(job))
             .route("/api/attest", post(attest))
             .route("/api/attest/{id}", get(attest_poll))
@@ -762,6 +782,10 @@ impl Daemon {
             .route(
                 "/api/runner/submit",
                 post(runner_submit).layer(DefaultBodyLimit::max(SUBMIT_BODY_LIMIT)),
+            )
+            .route(
+                "/api/runner/recipes",
+                post(runner_recipes).layer(DefaultBodyLimit::max(CATALOG_BODY_LIMIT)),
             )
             .route("/api/runner/refuse", post(runner_refuse))
             .route("/api/runner/claim", post(runner_claim))
@@ -790,6 +814,13 @@ const TRUST_BODY_LIMIT: usize = MAX_ARCHIVE_BYTES / 3 * 4 + 4 * 1024 + 4;
 /// Request body limit for `apply`: a manifest of 64 KiB can double in size
 /// once JSON-escaped, so leave room for that and the other fields.
 const APPLY_BODY_LIMIT: usize = MAX_MANIFEST_BYTES * 2 + 16 * 1024;
+
+/// Request body limit for `run`: the parameters text can double in size
+/// once JSON-escaped, plus the other fields.
+const RUN_BODY_LIMIT: usize = MAX_PARAMS_BYTES * 2 + 16 * 1024;
+
+/// Request body limit for a runner's catalog upload.
+const CATALOG_BODY_LIMIT: usize = 1024 * 1024;
 
 type App = State<Arc<Daemon>>;
 
@@ -849,19 +880,26 @@ fn push_for(event: &Event) -> Push {
 }
 
 /// Every job event becomes a push too, so the audit rule holds for
-/// Terraform jobs as it does for SSH windows. Exhaustive for the same
-/// reason as [`push_for`]. Only a `Waiting` job interrupts; a filed request
-/// is a quiet record, because nobody is asked until a plan is ready.
-/// `kind` is `"trust"`, `"apply"` or `"recipe"`.
+/// Terraform and recipe jobs as it does for SSH windows. Exhaustive for the
+/// same reason as [`push_for`]. Only a `Waiting` job interrupts; a filed
+/// request is a quiet record, because nobody is asked until a plan or a
+/// command is ready. `kind` is `"trust"`, `"apply"` or `"recipe"`.
+///
+/// A recipe has its own pushes where the Terraform wording would be wrong
+/// (started, waiting, ran, failed). The events that carry no kind (filed,
+/// approved, refused, declined, timed out, killed, unknown outcome) share
+/// one push across the job kinds, worded to fit all three.
 fn push_for_job(event: &JobEvent) -> Push {
     match event {
         JobEvent::Requested { .. } => Push::JobRequested,
-        JobEvent::Started { .. } => Push::PlanStarted,
+        JobEvent::Started { kind, .. } => match *kind {
+            "recipe" => Push::RecipeStarted,
+            _ => Push::PlanStarted,
+        },
         JobEvent::Waiting { kind, .. } => match *kind {
             "trust" => Push::TrustWaiting,
             "apply" => Push::ApplyWaiting,
-            // recipes: M4 wires this
-            "recipe" => Push::ApplyWaiting,
+            "recipe" => Push::RecipeWaiting,
             other => {
                 // `JobKind::name` returns only the three above.
                 debug_assert!(false, "unknown job kind {other:?}");
@@ -873,10 +911,8 @@ fn push_for_job(event: &JobEvent) -> Push {
         JobEvent::Applied { .. } => Push::Applied,
         JobEvent::Trusted { .. } => Push::Trusted,
         JobEvent::ApplyFailed { .. } => Push::ApplyFailed,
-        // recipes: M4 wires this
-        JobEvent::Ran { .. } => Push::Applied,
-        // recipes: M4 wires this
-        JobEvent::RecipeFailed { .. } => Push::ApplyFailed,
+        JobEvent::Ran { .. } => Push::RecipeRan,
+        JobEvent::RecipeFailed { .. } => Push::RecipeFailed,
         JobEvent::OutcomeUnknown { .. } => Push::OutcomeUnknown,
         JobEvent::Declined { .. } => Push::RequestDeclined,
         JobEvent::TimedOut { .. } => Push::RequestTimedOut,
@@ -996,7 +1032,7 @@ async fn status(State(d): App) -> Reply<StatusReply> {
             inner
                 .jobs
                 .active(now)
-                .map(|j| job_status(j, inner.summaries.get(&j.id))),
+                .map(|j| job_status(j, inner.summaries.get(&j.id), inner.runs.get(&j.id))),
             inner.devices.iter().filter_map(approver_key).collect(),
         )
     });
@@ -1259,7 +1295,8 @@ fn file_job(
 /// Drop what the daemon keeps beside a job once the job has moved past the
 /// stage that needs it: the archive once the job is neither `Queued` nor
 /// `Working`, the display once it is not `Waiting`, the claimed trust scope
-/// once it is not `Claimed`, and the requester notes once it is over.
+/// once it is not `Claimed`, the requester notes once it is over, and the
+/// apply summary and the recipe run's report once the job itself is gone.
 fn prune_jobs(inner: &mut Inner, now: SystemTime) {
     let ids: HashSet<u64> = inner
         .archives
@@ -1267,6 +1304,7 @@ fn prune_jobs(inner: &mut Inner, now: SystemTime) {
         .chain(inner.job_meta.keys())
         .chain(inner.displays.keys())
         .chain(inner.summaries.keys())
+        .chain(inner.runs.keys())
         .chain(inner.claimed.keys())
         .copied()
         .collect();
@@ -1294,6 +1332,7 @@ fn prune_jobs(inner: &mut Inner, now: SystemTime) {
         }
         if inner.jobs.job(now, id).is_none() {
             inner.summaries.remove(&id);
+            inner.runs.remove(&id);
         }
     }
 }
@@ -1417,6 +1456,110 @@ async fn apply(State(d): App, Json(body): Json<ApplyBody>) -> Reply<JobReply> {
     }))
 }
 
+/// The catalog entry for the recipe `name`, if it can be asked for now.
+/// Refuses, in this order: a recipe the configuration does not list
+/// (`unknown_recipe`); one its runner has not listed in a catalog since this
+/// daemon started (`recipe_unavailable`), which is every recipe of a runner
+/// that does not know recipes; and one whose timeout is not below the
+/// claim lifetime (`recipe_timeout_too_long`), because the daemon would
+/// report such a run `outcome_unknown` while it was still going.
+fn recipe_entry<'a>(
+    d: &Daemon,
+    inner: &'a Inner,
+    policy: &Policy,
+    name: &str,
+) -> Result<&'a CatalogRecipe, Fail> {
+    let configured = d.config.recipes.get(name).ok_or(Refusal::UnknownRecipe)?;
+    let entry = inner
+        .catalogs
+        .get(&configured.runner)
+        .and_then(|catalog| catalog.iter().find(|r| r.name == name))
+        .ok_or_else(|| {
+            Fail::new(
+                StatusCode::CONFLICT,
+                "recipe_unavailable",
+                "the recipe's runner has not listed it; nothing can run it now",
+            )
+        })?;
+    if !timeout_fits(entry.timeout_minutes, policy) {
+        return Err(Fail::new(
+            StatusCode::CONFLICT,
+            "recipe_timeout_too_long",
+            "the recipe's timeout is not below the daemon's claim lifetime",
+        ));
+    }
+    Ok(entry)
+}
+
+/// Whether a run of `timeout_minutes` ends before a claimed job lapses.
+fn timeout_fits(timeout_minutes: u32, policy: &Policy) -> bool {
+    Duration::from_secs(u64::from(timeout_minutes) * 60) < policy.claim_ttl
+}
+
+/// `POST /api/run`: ask for one run of a named recipe. Unauthenticated like
+/// `trust` and `apply`: it shares the gate, the body is bounded, and
+/// nothing runs without the approver's signature. Refused before anything
+/// is queued, ledgered or pushed: an unknown or unavailable recipe, then
+/// whatever admission and the gate refuse, then an oversized parameters
+/// text. The daemon does not read the parameters; the runner checks them.
+async fn run(State(d): App, Json(body): Json<RunBody>) -> Reply<JobReply> {
+    let (now, policy) = (now(), d.config.policy());
+    d.audited(|inner| {
+        recipe_entry(&d, inner, &policy, &body.recipe)?;
+        inner.jobs.tick(now, inner.grants.gate_mut(), &policy);
+        prune_jobs(inner, now);
+        inner
+            .jobs
+            .precheck_recipe(now, inner.grants.gate_mut(), &policy, &body.recipe)
+            .map_err(Fail::from)
+    })?;
+    if body.params.len() > MAX_PARAMS_BYTES {
+        return Err(too_large("params_too_large", "the parameters text"));
+    }
+    let (job, expires) = file_job(
+        &d,
+        &body.recipe,
+        JobKind::Recipe {
+            params: body.params,
+        },
+        None,
+        &body.reason,
+        &body.requester,
+        body.context.as_deref(),
+    )?;
+    Ok(Json(JobReply {
+        id: job.id,
+        match_code: job.match_code,
+        expires,
+    }))
+}
+
+/// `GET /api/recipes`: what an agent may ask for now. Unauthenticated and
+/// read-only. Built from the configuration and the runners' catalogs:
+/// names, descriptions, parameter declarations, digests. A catalog has no
+/// field for a secret's name or value, so none can appear here.
+async fn recipes(State(d): App) -> Reply<RecipesReply> {
+    let policy = d.config.policy();
+    let recipes = d.with(|inner| {
+        d.config
+            .recipes
+            .iter()
+            .filter_map(|(name, configured)| {
+                let entry = recipe_entry(&d, inner, &policy, name).ok()?;
+                Some(RecipeView {
+                    name: name.clone(),
+                    description: entry.description.clone(),
+                    params: entry.params.clone(),
+                    definition: entry.definition.clone(),
+                    timeout_minutes: entry.timeout_minutes,
+                    parallel: configured.parallel,
+                })
+            })
+            .collect()
+    });
+    Ok(Json(RecipesReply { recipes }))
+}
+
 fn result_name(r: &JobResult) -> &'static str {
     match r {
         JobResult::Trusted => "trusted",
@@ -1424,9 +1567,7 @@ fn result_name(r: &JobResult) -> &'static str {
         JobResult::Refused(_) => "refused",
         JobResult::PlanFailed(_) => "plan_failed",
         JobResult::ApplyFailed(_) => "apply_failed",
-        // recipes: M4 wires this
         JobResult::Ran => "ran",
-        // recipes: M4 wires this
         JobResult::RecipeFailed(_) => "recipe_failed",
         JobResult::OutcomeUnknown => "outcome_unknown",
         JobResult::Declined => "declined",
@@ -1436,13 +1577,14 @@ fn result_name(r: &JobResult) -> &'static str {
 }
 
 /// The agent's view of a job. It names the state and the result and nothing
-/// else about the contents: no manifest, no archive.
-fn job_status(job: &Job, summary: Option<&SummaryView>) -> JobStatus {
+/// else about the contents: no manifest, no archive, no recipe parameter.
+/// `run` is a finished recipe run's report, which holds only what the
+/// runner's filter let through.
+fn job_status(job: &Job, summary: Option<&SummaryView>, run: Option<&RunView>) -> JobStatus {
     let (kind, state, result) = (
         match job.kind {
             JobKind::Trust { .. } => "trust",
             JobKind::Apply { .. } => "apply",
-            // recipes: M4 wires this
             JobKind::Recipe { .. } => "recipe",
         },
         match &job.state {
@@ -1466,11 +1608,19 @@ fn job_status(job: &Job, summary: Option<&SummaryView>) -> JobStatus {
         result,
         failure: match &job.state {
             JobState::Done(
-                JobResult::Refused(f) | JobResult::PlanFailed(f) | JobResult::ApplyFailed(f),
+                JobResult::Refused(f)
+                | JobResult::PlanFailed(f)
+                | JobResult::ApplyFailed(f)
+                | JobResult::RecipeFailed(f),
             ) => Some(failure_view(f)),
             _ => None,
         },
         summary: summary.cloned(),
+        // Shown only for a recipe that ran to an end the runner reported.
+        run: match &job.state {
+            JobState::Done(JobResult::Ran | JobResult::RecipeFailed(_)) => run.cloned(),
+            _ => None,
+        },
     }
 }
 
@@ -1482,7 +1632,7 @@ async fn job(State(d): App, Path(id): Path<u64>) -> Reply<JobStatus> {
         inner
             .jobs
             .job(now, id)
-            .map(|j| job_status(j, inner.summaries.get(&j.id)))
+            .map(|j| job_status(j, inner.summaries.get(&j.id), inner.runs.get(&j.id)))
     });
     status
         .map(Json)
@@ -1650,7 +1800,6 @@ fn job_pending_view(inner: &mut Inner, now: SystemTime, policy: &Policy) -> Opti
         kind: match job.kind {
             JobKind::Trust { .. } => "trust",
             JobKind::Apply { .. } => "apply",
-            // recipes: M4 wires this
             JobKind::Recipe { .. } => "recipe",
         }
         .to_owned(),
@@ -1661,7 +1810,7 @@ fn job_pending_view(inner: &mut Inner, now: SystemTime, policy: &Policy) -> Opti
         context: meta.and_then(|m| m.context.clone()),
         created: store::unix(job.created),
         expires: store::unix(*since + policy.approval_ttl),
-        scope: scope_to_wire(scope)?,
+        scope: scope_to_wire(scope),
         display: inner.displays.get(&job.id).cloned().unwrap_or_default(),
     })
 }
@@ -2385,13 +2534,19 @@ fn scope_from_wire(w: JobScopeWire) -> Result<JobScope, Fail> {
             },
             addresses: a.addresses,
         }),
+        JobScopeWire::Recipe(r) => JobScope::Recipe(RecipeScope {
+            recipe: r.recipe,
+            definition: r.definition,
+            args: r.args,
+            tree: r.tree,
+            runner_nonce: r.runner_nonce,
+        }),
     })
 }
 
-/// The wire form of `s`, or `None` for a recipe scope, which has no wire form
-/// until M4.
-fn scope_to_wire(s: &JobScope) -> Option<JobScopeWire> {
-    Some(match s {
+/// The wire form of `s`.
+fn scope_to_wire(s: &JobScope) -> JobScopeWire {
+    match s {
         JobScope::Trust(t) => JobScopeWire::Trust(TrustScopeWire {
             project: t.project.clone(),
             baseline: t.baseline.clone(),
@@ -2421,9 +2576,14 @@ fn scope_to_wire(s: &JobScope) -> Option<JobScopeWire> {
             },
             addresses: a.addresses.clone(),
         }),
-        // recipes: M4 wires this
-        JobScope::Recipe(_) => return None,
-    })
+        JobScope::Recipe(r) => JobScopeWire::Recipe(RecipeScopeWire {
+            recipe: r.recipe.clone(),
+            definition: r.definition.clone(),
+            args: r.args.clone(),
+            tree: r.tree.clone(),
+            runner_nonce: r.runner_nonce.clone(),
+        }),
+    }
 }
 
 /// Parse `"{action} {address}\n"` lines; `None` unless the text is exactly
@@ -2561,6 +2721,9 @@ fn check_consistency(scope: &JobScopeWire, display: &DisplayWire) -> Result<(), 
             {
                 return Err(inconsistent("a trust display carries apply-only fields"));
             }
+            if display.recipe.is_some() {
+                return Err(inconsistent("a trust display carries recipe-only fields"));
+            }
             check_warnings(&display.warnings, display.warnings_omitted)?;
             if display.external {
                 if display.diff.is_some() {
@@ -2596,6 +2759,9 @@ fn check_consistency(scope: &JobScopeWire, display: &DisplayWire) -> Result<(), 
                 || display.warnings_omitted != 0
             {
                 return Err(inconsistent("an apply display carries trust-only fields"));
+            }
+            if display.recipe.is_some() {
+                return Err(inconsistent("an apply display carries recipe-only fields"));
             }
             let manifest = display
                 .manifest
@@ -2654,6 +2820,82 @@ fn check_consistency(scope: &JobScopeWire, display: &DisplayWire) -> Result<(), 
                 ));
             }
         }
+        JobScopeWire::Recipe(r) => {
+            if display.diff.is_some()
+                || display.external
+                || display.verify_command.is_some()
+                || !display.warnings.is_empty()
+                || display.warnings_omitted != 0
+                || display.manifest.is_some()
+                || display.baseline_manifest.is_some()
+                || display.address_text.is_some()
+            {
+                return Err(inconsistent(
+                    "a recipe display carries trust-only or apply-only fields",
+                ));
+            }
+            let shown = display
+                .recipe
+                .as_ref()
+                .ok_or_else(|| inconsistent("the display carries no recipe"))?;
+            check_recipe_display(shown)?;
+            if crate::runner::recipe::args_digest(&shown.args) != r.args {
+                return Err(inconsistent(
+                    "the arguments digest does not match the display",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// True for one line of text a person can read safely: no control,
+/// invisible or text-direction character, and at most `max` characters.
+/// Empty is allowed.
+fn readable(text: &str, max: usize) -> bool {
+    text.chars().count() <= max && !text.chars().any(crate::runner::tree::is_hostile_char)
+}
+
+/// `^[a-z_][a-z0-9_]{0,63}$`: the runner's rule for a parameter or result
+/// field name.
+fn plain_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    (1..=64).contains(&b.len())
+        && (b[0].is_ascii_lowercase() || b[0] == b'_')
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+}
+
+/// Check what the approver will read for a recipe. The arguments are tied to
+/// the signed scope by their digest, so they cannot be cleaned up here; an
+/// argument that could mislead a reader is refused instead. The description
+/// and the secret names are signed over only through the definition digest,
+/// so they are held to the same rule.
+fn check_recipe_display(shown: &RecipeDisplay) -> Result<(), Fail> {
+    if !readable(&shown.description, 200) {
+        return Err(inconsistent("a recipe display has an unusable description"));
+    }
+    if shown.args.len() > MAX_DISPLAY_ARGS {
+        return Err(inconsistent("a recipe display carries too many arguments"));
+    }
+    if shown
+        .args
+        .iter()
+        .any(|a| a.len() > MAX_DISPLAY_ARG_BYTES || !readable(a, MAX_DISPLAY_ARG_BYTES))
+    {
+        return Err(inconsistent("a recipe display has an unusable argument"));
+    }
+    if shown.secrets.len() > MAX_DISPLAY_SECRETS {
+        return Err(inconsistent(
+            "a recipe display carries too many secret names",
+        ));
+    }
+    if shown
+        .secrets
+        .iter()
+        .any(|s| s.is_empty() || !readable(s, 256))
+    {
+        return Err(inconsistent("a recipe display has an unusable secret name"));
     }
     Ok(())
 }
@@ -2692,14 +2934,13 @@ fn refresh_trusted(d: &Daemon, inner: &mut Inner) -> Result<(), Fail> {
 }
 
 fn runner_job(job: &Job, trusted: &BTreeMap<String, TrustRecord>) -> RunnerJob {
-    let (kind, manifest, allow_destroy) = match &job.kind {
-        JobKind::Trust { .. } => ("trust", None, false),
+    let (kind, manifest, params, allow_destroy) = match &job.kind {
+        JobKind::Trust { .. } => ("trust", None, None, false),
         JobKind::Apply {
             manifest,
             allow_destroy,
-        } => ("apply", Some(manifest.clone()), *allow_destroy),
-        // recipes: M4 wires this
-        JobKind::Recipe { .. } => ("recipe", None, false),
+        } => ("apply", Some(manifest.clone()), None, *allow_destroy),
+        JobKind::Recipe { params } => ("recipe", None, Some(params.clone()), false),
     };
     RunnerJob {
         id: job.id,
@@ -2711,12 +2952,22 @@ fn runner_job(job: &Job, trusted: &BTreeMap<String, TrustRecord>) -> RunnerJob {
         }
         .to_owned(),
         manifest,
+        params,
         allow_destroy,
+        // A recipe shares no name with a project, so this is `None` for one.
         trusted: trusted.get(&job.project).cloned(),
     }
 }
 
-async fn runner_poll(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<Option<RunnerJob>> {
+/// The answer to a poll, and whether the daemon wants this runner's recipe
+/// catalog: it has recipes configured for the runner and holds no catalog
+/// from it. The header is never sent to a runner with no recipes
+/// configured, and a runner that does not know it ignores it.
+async fn runner_poll(
+    State(d): App,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(HeaderMap, Json<Option<RunnerJob>>), Fail> {
     let runner = authenticate(&d, &headers, "POST", "/api/runner/poll", &body, None)?;
     let (now, policy) = (now(), d.config.policy());
     d.audited(|inner| {
@@ -2724,8 +2975,137 @@ async fn runner_poll(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<Op
         inner.jobs.tick(now, inner.grants.gate_mut(), &policy);
         prune_jobs(inner, now);
         let job = inner.jobs.poll(now, inner.grants.gate_mut(), &runner);
-        Ok(Json(job.map(|j| runner_job(&j, &inner.trusted))))
+        let mut out = HeaderMap::new();
+        let serves_recipes = d.config.recipes.values().any(|r| r.runner == runner);
+        if serves_recipes && !inner.catalogs.contains_key(&runner) {
+            out.insert(
+                CATALOG_HEADER,
+                axum::http::HeaderValue::from_static(CATALOG_WANTED),
+            );
+        }
+        Ok((out, Json(job.map(|j| runner_job(&j, &inner.trusted)))))
     })
+}
+
+/// Check a catalog a runner uploaded. Everything in it is shown to agents
+/// by `GET /api/recipes`, so every text is held to one readable line and
+/// every list is bounded. One bad entry refuses the whole upload: it means
+/// the runner and the daemon disagree about the format.
+fn check_catalog(catalog: &CatalogBody) -> Result<(), Fail> {
+    let bad = |what: String| Fail::new(StatusCode::BAD_REQUEST, "bad_catalog", what);
+    if catalog.recipes.len() > MAX_CATALOG_RECIPES {
+        return Err(bad("the catalog carries too many recipes".into()));
+    }
+    let mut seen = HashSet::new();
+    for r in &catalog.recipes {
+        if !scope::slug(&r.name) {
+            return Err(bad("a recipe has an unusable name".into()));
+        }
+        let name = &r.name;
+        if !seen.insert(name.as_str()) {
+            return Err(bad(format!("recipe {name} is listed twice")));
+        }
+        if !readable(&r.description, 200) {
+            return Err(bad(format!("recipe {name}: unusable description")));
+        }
+        if r.definition.len() != 64
+            || !r
+                .definition
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(bad(format!("recipe {name}: definition is not a digest")));
+        }
+        if r.timeout_minutes == 0 {
+            return Err(bad(format!("recipe {name}: timeout_minutes is zero")));
+        }
+        if r.params.len() > 32 {
+            return Err(bad(format!("recipe {name}: too many parameters")));
+        }
+        let mut params = HashSet::new();
+        for p in &r.params {
+            if !plain_name(&p.name) || !params.insert(p.name.as_str()) {
+                return Err(bad(format!("recipe {name}: unusable parameter name")));
+            }
+            if !matches!(p.ty.as_str(), "string" | "number" | "bool") {
+                return Err(bad(format!("recipe {name}: unknown parameter type")));
+            }
+            let texts = p.pattern.iter().chain(p.one_of.iter().flatten());
+            if p.one_of.as_ref().is_some_and(|o| o.len() > 64)
+                || texts.into_iter().any(|t| !readable(t, 1024))
+            {
+                return Err(bad(format!("recipe {name}: unusable parameter constraint")));
+            }
+            if [p.min, p.max].iter().flatten().any(|n| !n.is_finite()) {
+                return Err(bad(format!("recipe {name}: unusable parameter bound")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `POST /api/runner/recipes`: a runner says what it can run. Signed like
+/// every runner endpoint. The upload replaces what that runner sent before.
+/// A runner speaks only for the recipes the configuration gives it: an
+/// entry for any other name is not kept, so one runner cannot list, or
+/// replace the listing of, another runner's recipe. The catalog is display
+/// data and an availability signal; the runner still checks every request
+/// against its own definition.
+async fn runner_recipes(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<CatalogReply> {
+    let runner = authenticate(&d, &headers, "POST", "/api/runner/recipes", &body, None)?;
+    let catalog: CatalogBody = parse_body(&body)?;
+    check_catalog(&catalog)?;
+    let policy = d.config.policy();
+    let mut reply = CatalogReply {
+        listed: Vec::new(),
+        unlisted: Vec::new(),
+        missing: Vec::new(),
+    };
+    let mut kept = Vec::new();
+    for entry in catalog.recipes {
+        let why = match d.config.recipes.get(&entry.name) {
+            None => Some("not_configured"),
+            Some(configured) if configured.runner != runner => Some("other_runner"),
+            Some(_) if !timeout_fits(entry.timeout_minutes, &policy) => {
+                eprintln!(
+                    "shoephoned: not listing recipe {:?} from runner {runner:?}: its timeout of {} min is not below the claim lifetime of {} min",
+                    entry.name,
+                    entry.timeout_minutes,
+                    policy.claim_ttl.as_secs() / 60
+                );
+                Some("timeout_too_long")
+            }
+            Some(_) => None,
+        };
+        match why {
+            Some(why) => reply.unlisted.push(CatalogUnlisted {
+                name: entry.name.clone(),
+                why: why.to_owned(),
+            }),
+            None => reply.listed.push(entry.name.clone()),
+        }
+        // An entry with too long a timeout is kept, so a request for it is
+        // refused for that reason and not as merely unavailable.
+        if !matches!(why, Some("not_configured" | "other_runner")) {
+            kept.push(entry);
+        }
+    }
+    reply.listed.sort();
+    reply.unlisted.sort_by(|a, b| a.name.cmp(&b.name));
+    reply.missing = d
+        .config
+        .recipes
+        .iter()
+        .filter(|(name, r)| r.runner == runner && !kept.iter().any(|k| &k.name == *name))
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in &reply.missing {
+        eprintln!(
+            "shoephoned: runner {runner:?} did not list configured recipe {name:?}; requests for it are refused"
+        );
+    }
+    d.with(|inner| inner.catalogs.insert(runner, kept));
+    Ok(Json(reply))
 }
 
 async fn runner_archive(
@@ -2772,7 +3152,7 @@ async fn runner_submit(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<
     check_consistency(&req.scope, &req.display)?;
     let summary = match &req.scope {
         JobScopeWire::Apply(a) => Some(apply_summary(a, &req.display)),
-        JobScopeWire::Trust(_) => None,
+        JobScopeWire::Trust(_) | JobScopeWire::Recipe(_) => None,
     };
     let scope = scope_from_wire(req.scope)?;
     let now = now();
@@ -2837,34 +3217,12 @@ async fn runner_claim(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<J
     let now = now();
     d.audited(|inner| {
         refresh_trusted(&d, inner)?;
-        // recipes: M4 wires this. Until a recipe scope has a wire form, a
-        // recipe job is refused here, before the claim, so the refusal
-        // leaves it approved: a claim is spent once and cannot be given back.
-        if inner
-            .jobs
-            .job(now, req.id)
-            .is_some_and(|j| matches!(j.kind, JobKind::Recipe { .. }))
-        {
-            return Err(Fail::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "recipe_unwired",
-                "recipe jobs have no wire form yet",
-            ));
-        }
         let scope = inner.jobs.claim(now, &runner, req.id)?;
         if let JobScope::Trust(t) = &scope {
             inner.claimed.insert(req.id, t.clone());
         }
         prune_jobs(inner, now);
-        // recipes: M4 wires this
-        let wire = scope_to_wire(&scope).ok_or_else(|| {
-            Fail::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "recipe_unwired",
-                "recipe jobs have no wire form yet",
-            )
-        })?;
-        Ok(Json(wire))
+        Ok(Json(scope_to_wire(&scope)))
     })
 }
 
@@ -2884,8 +3242,12 @@ async fn runner_finish(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<
         ("outcome_unknown", _) => JobResult::OutcomeUnknown,
         ("apply_failed", Some(f)) => JobResult::ApplyFailed(failure_from_view(f)?),
         ("apply_failed", None) => return Err(bad_request("apply_failed needs a failure")),
+        ("ran", _) => JobResult::Ran,
+        ("recipe_failed", Some(f)) => JobResult::RecipeFailed(failure_from_view(f)?),
+        ("recipe_failed", None) => return Err(bad_request("recipe_failed needs a failure")),
         (other, _) => return Err(bad_request(format!("unknown result {other:?}"))),
     };
+    check_run(&req)?;
     let now = now();
     // Only `trusted` goes through `audited`: it changes what a project may
     // apply from, so it is refused up front (`ledger_unavailable`, before
@@ -2906,6 +3268,46 @@ async fn runner_finish(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<
     } else {
         d.with(|inner| finish_other(inner, now, &runner, &req, result))
     }
+}
+
+/// Check the run report a finish carries, before anything changes. It is
+/// served without authentication by `GET /api/job/{id}`, so the daemon
+/// holds it to the runner's own limits whatever the runner sent: `ran`
+/// needs a report with exit status 0; `recipe_failed` may carry one but no
+/// fields; no other result may carry one at all. Each field name is a plain
+/// name and each value one readable line.
+fn check_run(req: &FinishBody) -> Result<(), Fail> {
+    let Some(run) = &req.run else {
+        return match req.result.as_str() {
+            "ran" => Err(bad_request("ran needs a run report")),
+            _ => Ok(()),
+        };
+    };
+    match req.result.as_str() {
+        "ran" if run.exit_status != Some(0) => {
+            return Err(bad_request("ran needs exit status 0"));
+        }
+        "ran" => {}
+        "recipe_failed" if !run.fields.is_empty() => {
+            return Err(bad_request("a failed run reports no fields"));
+        }
+        "recipe_failed" if run.exit_status == Some(0) => {
+            return Err(bad_request("a failed run did not exit 0"));
+        }
+        "recipe_failed" => {}
+        _ => return Err(bad_request("only a recipe result carries a run report")),
+    }
+    if run.fields.len() > MAX_RUN_FIELDS {
+        return Err(bad_request("the run report carries too many fields"));
+    }
+    if run
+        .fields
+        .iter()
+        .any(|(name, value)| !plain_name(name) || !readable(value, MAX_RUN_VALUE_CHARS))
+    {
+        return Err(bad_request("the run report has an unusable field"));
+    }
+    Ok(())
 }
 
 fn finish_failure(e: Refusal) -> Fail {
@@ -2946,6 +3348,15 @@ fn finish_other(
         .jobs
         .finish(now, runner, &project, req.id, result)
         .map_err(finish_failure)?;
+    // `Jobs::finish` takes a recipe result only for a recipe job, so a run
+    // report is never kept beside a trust or an apply. One for a job the
+    // daemon no longer knows (only `outcome_unknown` is taken then, and
+    // `check_run` allows it no report) is never kept either.
+    if let Some(run) = &req.run
+        && inner.jobs.job(now, req.id).is_some()
+    {
+        inner.runs.insert(req.id, run.clone());
+    }
     inner.claimed.remove(&req.id);
     prune_jobs(inner, now);
     Ok(Json(serde_json::json!({})))
@@ -3450,11 +3861,272 @@ mod tests {
                 },
                 Push::RequestTimedOut,
             ),
+            (
+                E::Requested {
+                    id,
+                    project: project.clone(),
+                    kind: "recipe",
+                    reason: "r".into(),
+                    at,
+                },
+                Push::JobRequested,
+            ),
+            (
+                E::Started {
+                    id,
+                    project: project.clone(),
+                    kind: "trust",
+                    at,
+                },
+                Push::PlanStarted,
+            ),
+            (
+                E::Started {
+                    id,
+                    project: project.clone(),
+                    kind: "recipe",
+                    at,
+                },
+                Push::RecipeStarted,
+            ),
+            (
+                E::Waiting {
+                    id,
+                    project: project.clone(),
+                    kind: "recipe",
+                    at,
+                },
+                Push::RecipeWaiting,
+            ),
+            (
+                E::Ran {
+                    id,
+                    project: project.clone(),
+                    at,
+                },
+                Push::RecipeRan,
+            ),
+            (
+                E::RecipeFailed {
+                    id,
+                    project: project.clone(),
+                    at,
+                },
+                Push::RecipeFailed,
+            ),
             (E::Killed { id, project, at }, Push::JobKilled),
         ];
         for (event, expected) in cases {
             assert_eq!(push_for_job(&event), expected, "{event:?}");
         }
+    }
+
+    fn recipe_shown(args: &[&str]) -> RecipeDisplay {
+        RecipeDisplay {
+            description: "Delete one DNS record in the example zone".into(),
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+            secrets: vec!["dns-zone-token".into()],
+        }
+    }
+
+    fn recipe_wire(args: &[String]) -> JobScopeWire {
+        JobScopeWire::Recipe(RecipeScopeWire {
+            recipe: "dns-record-delete".into(),
+            definition: "d".repeat(64),
+            args: crate::runner::recipe::args_digest(args),
+            tree: None,
+            runner_nonce: "e".repeat(64),
+        })
+    }
+
+    #[test]
+    fn a_recipe_display_must_back_the_signed_arguments_digest() {
+        let shown = recipe_shown(&["--name", "old-host", "--type", "A"]);
+        let scope = recipe_wire(&shown.args);
+        let display = DisplayWire {
+            recipe: Some(shown.clone()),
+            ..DisplayWire::default()
+        };
+        check_consistency(&scope, &display).unwrap();
+
+        // One argument changed, or one moved: the digest no longer matches.
+        for args in [
+            vec!["--name", "other-host", "--type", "A"],
+            vec!["--name", "old-host", "--type"],
+            vec!["--name", "old-host", "--type", "A", "--force"],
+            vec!["--nameold-host", "--type", "A"],
+        ] {
+            let display = DisplayWire {
+                recipe: Some(recipe_shown(&args)),
+                ..DisplayWire::default()
+            };
+            let err = check_consistency(&scope, &display).unwrap_err();
+            assert_eq!(err.1.code, "inconsistent_scope", "{args:?}");
+        }
+
+        // No recipe display at all, or one beside another kind's fields.
+        let err = check_consistency(&scope, &DisplayWire::default()).unwrap_err();
+        assert_eq!(err.1.code, "inconsistent_scope");
+        for extra in [
+            DisplayWire {
+                diff: Some("+ x\n".into()),
+                ..DisplayWire::default()
+            },
+            DisplayWire {
+                manifest: Some("{}".into()),
+                ..DisplayWire::default()
+            },
+            DisplayWire {
+                external: true,
+                ..DisplayWire::default()
+            },
+        ] {
+            let display = DisplayWire {
+                recipe: Some(shown.clone()),
+                ..extra
+            };
+            assert!(check_consistency(&scope, &display).is_err());
+        }
+    }
+
+    #[test]
+    fn a_recipe_display_that_could_mislead_a_reader_is_refused() {
+        let ok = recipe_shown(&["--name", "old-host"]);
+        check_recipe_display(&ok).unwrap();
+        check_recipe_display(&RecipeDisplay::default()).unwrap();
+
+        let with = |f: &dyn Fn(&mut RecipeDisplay)| {
+            let mut shown = ok.clone();
+            f(&mut shown);
+            check_recipe_display(&shown).is_err()
+        };
+        // A newline, a text-direction override and a zero-width space.
+        for hostile in ["a\nb", "a\u{202e}b", "a\u{200b}b", "a\u{0}b"] {
+            assert!(with(&|s| s.args.push(hostile.into())), "{hostile:?}");
+            assert!(with(&|s| s.description = hostile.into()), "{hostile:?}");
+            assert!(with(&|s| s.secrets.push(hostile.into())), "{hostile:?}");
+        }
+        assert!(with(&|s| s.secrets.push(String::new())));
+        assert!(with(&|s| s.description = "x".repeat(201)));
+        assert!(with(&|s| s
+            .args
+            .push("x".repeat(MAX_DISPLAY_ARG_BYTES + 1))));
+        assert!(with(&|s| s.args = vec!["x".into(); MAX_DISPLAY_ARGS + 1]));
+        assert!(with(
+            &|s| s.secrets = vec!["x".into(); MAX_DISPLAY_SECRETS + 1]
+        ));
+        assert!(!with(&|s| s.args = vec!["x".into(); MAX_DISPLAY_ARGS]));
+        // An empty argument is a real argument and is allowed.
+        assert!(!with(&|s| s.args.push(String::new())));
+    }
+
+    #[test]
+    fn a_trust_or_apply_display_may_not_carry_a_recipe() {
+        let diff = "+ x\n";
+        let trust = JobScopeWire::Trust(TrustScopeWire {
+            project: "net".into(),
+            baseline: None,
+            candidate: "c".repeat(64),
+            diff: store::sha256_hex(diff),
+            schema: "5".repeat(64),
+            policy_version: 1,
+            files_changed: 1,
+            lines_added: 1,
+            lines_removed: 0,
+            schema_changed: false,
+        });
+        let display = DisplayWire {
+            diff: Some(diff.into()),
+            ..DisplayWire::default()
+        };
+        check_consistency(&trust, &display).unwrap();
+        let display = DisplayWire {
+            recipe: Some(recipe_shown(&[])),
+            ..display
+        };
+        assert!(check_consistency(&trust, &display).is_err());
+    }
+
+    #[test]
+    fn the_scope_wire_form_round_trips_a_recipe() {
+        let scope = JobScope::Recipe(RecipeScope {
+            recipe: "dns-record-delete".into(),
+            definition: "d".repeat(64),
+            args: "a".repeat(64),
+            tree: None,
+            runner_nonce: "e".repeat(64),
+        });
+        let wire = scope_to_wire(&scope);
+        let text = serde_json::to_string(&wire).unwrap();
+        assert!(text.starts_with("{\"kind\":\"recipe\","), "{text}");
+        let back: JobScopeWire = serde_json::from_str(&text).unwrap();
+        assert_eq!(scope_from_wire(back).unwrap(), scope);
+    }
+
+    #[test]
+    fn a_run_report_is_held_to_the_runners_limits() {
+        let finish = |result: &str, run: Option<RunView>| FinishBody {
+            id: 1,
+            result: result.into(),
+            failure: None,
+            project: None,
+            run,
+        };
+        let run = |status: Option<i32>, fields: &[(&str, &str)]| RunView {
+            exit_status: status,
+            duration_ms: 5,
+            fields: fields
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+        };
+        check_run(&finish(
+            "ran",
+            Some(run(Some(0), &[("snapshot", "0a1b2c3d")])),
+        ))
+        .unwrap();
+        check_run(&finish("ran", Some(run(Some(0), &[])))).unwrap();
+        check_run(&finish("recipe_failed", Some(run(Some(3), &[])))).unwrap();
+        check_run(&finish("recipe_failed", Some(run(None, &[])))).unwrap();
+        check_run(&finish("recipe_failed", None)).unwrap();
+        check_run(&finish("applied", None)).unwrap();
+        check_run(&finish("outcome_unknown", None)).unwrap();
+
+        for bad in [
+            finish("ran", None),
+            finish("ran", Some(run(Some(1), &[]))),
+            finish("ran", Some(run(None, &[]))),
+            finish("recipe_failed", Some(run(Some(0), &[]))),
+            finish("recipe_failed", Some(run(Some(2), &[("snapshot", "x")]))),
+            finish("applied", Some(run(Some(0), &[]))),
+            finish("trusted", Some(run(Some(0), &[]))),
+            finish("outcome_unknown", Some(run(Some(0), &[]))),
+            finish("ran", Some(run(Some(0), &[("Bad-Name", "x")]))),
+            finish("ran", Some(run(Some(0), &[("", "x")]))),
+            finish("ran", Some(run(Some(0), &[("snapshot", "a\nb")]))),
+            finish("ran", Some(run(Some(0), &[("snapshot", "a\u{202e}b")]))),
+            finish(
+                "ran",
+                Some(run(
+                    Some(0),
+                    &[("snapshot", &"x".repeat(MAX_RUN_VALUE_CHARS + 1))],
+                )),
+            ),
+        ] {
+            let err = check_run(&bad).unwrap_err();
+            assert_eq!(err.1.code, "bad_request", "{bad:?}");
+        }
+        let many: Vec<(String, String)> = (0..=MAX_RUN_FIELDS)
+            .map(|i| (format!("f{i}"), "x".to_owned()))
+            .collect();
+        let mut report = run(Some(0), &[]);
+        report.fields = many.into_iter().collect();
+        assert!(check_run(&finish("ran", Some(report))).is_err());
+    }
+
+    #[test]
+    fn the_daemons_parameters_limit_is_the_runners() {
+        assert_eq!(MAX_PARAMS_BYTES, crate::runner::recipe::MAX_PARAMS_BYTES);
     }
 
     fn test_webauthn() -> Webauthn {
