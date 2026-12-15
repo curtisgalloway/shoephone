@@ -496,6 +496,65 @@ pub(super) fn recipe_sandbox_supported(bwrap: &Path) -> Result<(), Failure> {
     require_perms(version.as_deref())
 }
 
+/// The most descriptor numbers [`cloexec_each`] will look at.
+const SWEEP_CAP: RawFd = 65_536;
+
+/// One past the highest descriptor number this process can have open now:
+/// its open-file limit, or [`SWEEP_CAP`] when the limit is higher or cannot
+/// be read.
+fn sweep_end() -> RawFd {
+    // SAFETY: rlimit is plain data, and getrlimit only writes to it.
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: limit is valid for writing.
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    if rc != 0 {
+        return SWEEP_CAP;
+    }
+    RawFd::try_from(limit.rlim_cur).map_or(SWEEP_CAP, |n| n.min(SWEEP_CAP))
+}
+
+/// Sets close-on-exec on every open descriptor numbered from `first` up to
+/// but not including `end`, one `fcntl` pair each. Nothing is closed, so a
+/// pipe the standard library still needs in the child keeps working. Only
+/// async-signal-safe calls, no allocation.
+pub(super) fn cloexec_each(first: RawFd, end: RawFd) {
+    for fd in first..end {
+        // SAFETY: fcntl with F_GETFD and F_SETFD only reads and sets a
+        // descriptor's flags, and fails harmlessly on a number not open.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags != -1 && flags & libc::FD_CLOEXEC == 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+}
+
+/// Sets close-on-exec on every open descriptor numbered `first` or above.
+/// On Linux one `close_range` system call does it for all of them (kernel
+/// 5.11 or later); where that is refused, and on other systems,
+/// [`cloexec_each`] walks the numbers below `end`. Only async-signal-safe
+/// calls, no allocation: this runs between fork and exec.
+pub(super) fn cloexec_from(first: RawFd, end: RawFd) {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: close_range with CLOSE_RANGE_CLOEXEC only sets a flag on
+        // this process's own descriptors.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                first as libc::c_uint,
+                libc::c_uint::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if rc == 0 {
+            return;
+        }
+    }
+    cloexec_each(first, end);
+}
+
 /// The two descriptors a recipe's command is started with. Both must be
 /// close-on-exec and numbered above [`RESULT_FD`].
 #[derive(Debug, Clone, Copy)]
@@ -511,7 +570,9 @@ pub(super) struct RecipeFds {
 /// Standard input is `/dev/null`, standard output and standard error are pipes
 /// for the log, and `fds.result` becomes descriptor 3. Under bwrap,
 /// `fds.program` is inherited too, for [`recipe_bwrap_args`]. Nothing else
-/// is inherited.
+/// is inherited: the child marks every other descriptor above 3
+/// close-on-exec before it execs, including ones this process was started
+/// with or that some library opened without the flag.
 pub(super) fn recipe_command(
     cfg: &RunnerConfig,
     launch: Launch,
@@ -549,13 +610,22 @@ pub(super) fn recipe_command(
     if let Some((uid, gid)) = owner {
         cmd.uid(uid).gid(gid);
     }
+    // Worked out here, before the fork: the child may not call getrlimit.
+    let sweep_end = sweep_end();
     // SAFETY: the closure calls only async-signal-safe functions (getuid
-    // and friends, fcntl, dup2) and does not allocate.
+    // and friends, fcntl, dup2, the close_range system call) and does not
+    // allocate.
     unsafe {
         cmd.pre_exec(move || {
             if let Some((uid, gid)) = owner {
                 verify_dropped(uid, gid)?;
             }
+            // Everything above the result descriptor closes at exec,
+            // whoever opened it and however: this process's parent may have
+            // handed it descriptors, and a library may open one, without
+            // close-on-exec. The two descriptors meant for the child are
+            // put in place after this.
+            cloexec_from(RESULT_FD + 1, sweep_end);
             if let Some(fd) = bwrap_fd
                 && libc::fcntl(fd, libc::F_SETFD, 0) == -1
             {

@@ -124,3 +124,21 @@ plan's backlog, not here.
 - Would have prevented it: not applicable; this records that the change
   worked.
 - Fix belongs in: the `orchestrate-milestones` skill, as the M2 entry said.
+
+## 2026-12-14T18:33-08:00 — A test passed on the build machine and failed in CI on inherited descriptors
+
+- Chapter: M3.
+- What happened: a test listed the command's open descriptors and passed
+  locally, where the test process happened to hold no inheritable one. On
+  the CI runner the process held two, and the test failed after the
+  milestone's checkpoint and its review.
+- Cost: a red pull request, one more fix round, and a property claimed in
+  the evidence file ("nothing else is inherited") that the code did not
+  enforce.
+- Would have prevented it: making the test create the condition it guards
+  against (an inheritable descriptor in the parent) instead of relying on
+  the host not to have one. The first run of that test had already shown
+  host differences (the listing program's own descriptors), which was the
+  moment to ask what else differs.
+- Fix belongs in: the agent's own practice, and the `project-plan` skill's
+  verification step (a test of "nothing leaks" must plant the leak).

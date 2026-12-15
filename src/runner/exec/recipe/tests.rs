@@ -8,8 +8,8 @@
 use super::*;
 use crate::runner::config::RecipeConfig;
 use crate::runner::exec::sandbox::{
-    Launch, RESULT_FD, TEST_LAUNCH, hold_fd, recipe_bwrap_args, require_perms, result_fd_held,
-    unprivileged_ids, version_has_perms,
+    Launch, RESULT_FD, TEST_LAUNCH, cloexec_each, hold_fd, recipe_bwrap_args, require_perms,
+    result_fd_held, unprivileged_ids, version_has_perms,
 };
 use crate::runner::exec::secret::Secret;
 use std::fs;
@@ -213,6 +213,10 @@ fn the_command_sees_only_its_declared_environment() {
 #[test]
 fn the_command_inherits_no_descriptor_but_the_standard_three_and_the_result() {
     let fx = fixture();
+    // A descriptor in this process that would be inherited: no
+    // close-on-exec, as one handed down by the runner's parent or opened by
+    // a library can be. The command must not see it.
+    let stray = inheritable_null(100);
     let run = run(&fx, &fx.recipe("ok", &[], ""), LONG).unwrap();
     assert!(run.success());
     let open: BTreeSet<i32> = fx
@@ -226,7 +230,48 @@ fn the_command_inherits_no_descriptor_but_the_standard_three_and_the_result() {
     // descriptors for the job.
     let allowed = BTreeSet::from([0, 1, 2, RESULT_FD, RESULT_FD + 1, RESULT_FD + 2]);
     assert!(open.contains(&RESULT_FD), "{open:?}");
+    assert!(
+        !open.contains(&stray.as_raw_fd()),
+        "the command inherited descriptor {} of the runner's: {open:?}",
+        stray.as_raw_fd()
+    );
     assert!(open.is_subset(&allowed), "{open:?}");
+    // The runner's own copy was only flagged in the child, not here.
+    assert!(!is_cloexec(stray.as_raw_fd()));
+}
+
+/// A descriptor on `/dev/null` numbered `min` or above, without
+/// close-on-exec.
+fn inheritable_null(min: i32) -> OwnedFd {
+    let null = File::open("/dev/null").unwrap();
+    // SAFETY: fcntl on a descriptor we hold; the result is owned only here.
+    let fd = unsafe { libc::fcntl(null.as_raw_fd(), libc::F_DUPFD, min) };
+    assert!(fd >= min);
+    // SAFETY: fd was just created and is owned only here.
+    unsafe { OwnedFd::from_raw_fd(fd) }
+}
+
+fn is_cloexec(fd: i32) -> bool {
+    // SAFETY: F_GETFD only reads the descriptor's flags.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    assert_ne!(flags, -1);
+    flags & libc::FD_CLOEXEC == libc::FD_CLOEXEC
+}
+
+#[test]
+fn the_descriptor_walk_flags_what_is_in_its_range_and_nothing_else() {
+    // The walk is what runs where one system call cannot do it. Two
+    // inheritable descriptors; only the first is in the range.
+    let inside = inheritable_null(120);
+    let outside = inheritable_null(inside.as_raw_fd() + 1);
+    assert!(!is_cloexec(inside.as_raw_fd()) && !is_cloexec(outside.as_raw_fd()));
+    cloexec_each(inside.as_raw_fd(), inside.as_raw_fd() + 1);
+    assert!(is_cloexec(inside.as_raw_fd()));
+    assert!(!is_cloexec(outside.as_raw_fd()));
+    // A range with nothing open in it is passed over.
+    let free = outside.as_raw_fd() + 1;
+    drop(outside);
+    cloexec_each(free - 1, free + 1);
 }
 
 #[test]

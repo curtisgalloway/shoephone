@@ -492,8 +492,9 @@ The current obligations list.
 | B12 | M2's closing review was a self-review by the implementing session, checked by the `review-swarm` quote checker, because that session could not start reviewers. The planned full-tier run (seven reviewers) did not happen. The operator or the orchestrator may run it over `717f9a8..cc0b12d`; M9's whole-change review covers this code in any case. | M2 review | done 2026-12-14: the orchestrator ran it over `717f9a8..bc34f04`; one low finding, fixed (evidence M2) |
 | B13 | `private_dir` in `src/runner/exec/log.rs` fails when two threads create the same log directory at once, so two jobs' first logs can end `log_unavailable`. Not reachable while the runner runs one job at a time. M7 must fix it (it is Terraform-path code) and remove the workaround in the test `several_recipes_at_once_each_get_their_own_fields`. | M3 | open, blocks M7's completion |
 | B14 | A recipe's `timeout_minutes` has no upper bound in the runner, and one longer than the daemon's claim lifetime has the daemon report `outcome_unknown` while the command still runs. M4 wires the daemon's side and must decide: refuse such a recipe, warn at `check-config`, or leave it documented in `RUNNER.md` as it is now. | M2 limitations; M3 | open, blocks M4's completion |
-| B15 | M9's Linux run must include `cargo test bwrap_runs_a_recipe_from_the_verified_bytes -- --ignored`, which has never passed anywhere, and must confirm what M3 could only build: `--perms 0555 --ro-bind-data` mounting the staged program executable at its own path (also over a file under the read-only `/usr`), descriptor 3 reaching the command through bwrap, and a recipe running as its own user as root starts it. Also, from the M3 review: `launch_recipe` reached past its not-root refusal, so that the uid 0 refusal (B9 part a) is shown through a launch and not only at the lookup (F5); and the bwrap version check for `--perms` run against the host's real bwrap, with the installed version recorded (F3). If bwrap cannot do the mount, B9 part (c) reopens. | M3 evidence, bypass list; M3 review F3, F5 | open, blocks M9's completion |
+| B15 | M9's Linux run must include `cargo test bwrap_runs_a_recipe_from_the_verified_bytes -- --ignored`, which has never passed anywhere, and must confirm what M3 could only build: `--perms 0555 --ro-bind-data` mounting the staged program executable at its own path (also over a file under the read-only `/usr`), descriptor 3 reaching the command through bwrap, and a recipe running as its own user as root starts it. Also, from the M3 review: `launch_recipe` reached past its not-root refusal, so that the uid 0 refusal (B9 part a) is shown through a launch and not only at the lookup (F5); and the bwrap version check for `--perms` run against the host's real bwrap, with the installed version recorded (F3). Also, from the CI failure after M3's checkpoint: through real bwrap, the command has only descriptors 0 to 3 open when the runner itself holds an inheritable one, and bwrap still receives the staged program's descriptor after the sweep. If bwrap cannot do the mount, B9 part (c) reopens. | M3 evidence, bypass list; M3 review F3, F5; M3 CI failure | open, blocks M9's completion |
 | B16 | `run_streaming` in `src/runner/exec/sandbox.rs` writes a command's whole output to the log with no size cap, and its reader threads feed a channel with no bound. Terraform's output is known and bounded in practice; a recipe's is not, so a chatty or looping recipe could fill the log disk and the runner's memory for up to its timeout. Before a recipe can be reached, M4 must cap the bytes logged per recipe run (with a truncation marker in the log) and bound the reader channel, either without changing what a Terraform job gets or with a test that proves it unchanged. | M3 review F8 | open, blocks M4's completion |
+| B17 | A Terraform command inherits any descriptor the runner process holds without close-on-exec (one handed down by whatever started the runner, or opened by a library). M3 closed this for recipe commands only, by the orchestrator's decision not to change Terraform's launch. Decide whether `command` in `src/runner/exec/sandbox.rs` should do the same sweep; it would change the path every Terraform job goes through, so it belongs with M7's loop change or M9's verification. | M3 CI failure | optional: the operator decides |
 
 ## Next session
 
@@ -502,15 +503,18 @@ The current obligations list.
   [M2 evidence](../../evidence/M2.md), [M3 evidence](../../evidence/M3.md).
 - Commits for M3, on branch `recipes-m3` (from `origin/main` at `78beb23`):
   `1718e8e` (the implementation), `cda050e` (a test change), `d9a5c9f` (the
-  records before review), `2ec51d0` (review fixes), and the checkpoint
-  commit `recipes: M3 — sandboxed execution and filtered results`. No
+  records before review), `2ec51d0` (review fixes), the checkpoint
+  commit `recipes: M3 — sandboxed execution and filtered results`, the
+  orchestrator's recheck record, and a fix for a CI failure found after
+  the checkpoint, `recipes: M3 — the command inherits only its own
+  descriptors`. No
   uncommitted milestone work. The orchestrating session rechecks the fixes
   and lands the branch.
 - Remaining decisions: none blocking M4. M4 decides its own split (M4a,
   M4b) at its start.
 - Current obligations: the [backlog](#backlog). B7, B9's remaining part,
   B14 and B16 bind M4; B8 and B13 bind M7; B10 binds M8; B11 and B15 bind
-  M9.
+  M9. B17 is optional and the operator's to decide.
 - Context boundary: normal completion, in two sessions with the review
   between them.
 - Resume action: once `recipes-m3` is merged, begin M4 on a new branch
