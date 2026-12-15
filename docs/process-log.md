@@ -44,3 +44,18 @@ plan's backlog, not here.
 - Would have prevented it: the source-tree rule on quoting globs already says
   this; it was not followed.
 - Fix belongs in: the agent's adherence to the existing instruction.
+
+## 2026-12-14T17:40-08:00 — The planned review could not run in the session that did the milestone
+
+- Chapter: M2.
+- What happened: the plan names `review-swarm` for every milestone close.
+  The milestone was run by a session that cannot start subagents, so the
+  seven reviewers the planner chose could not be launched. The session fell
+  back to a self-review and recorded it as one.
+- Cost: the milestone closed on a weaker review than planned, and an
+  optional follow-up (plan backlog B12) to run the independent one.
+- Would have prevented it: the orchestrating session running the review
+  itself on the implementer's branch before the checkpoint commit, or the
+  plan naming a fallback for sessions that cannot delegate.
+- Fix belongs in: the `orchestrate-milestones` skill (say which session runs
+  a review that needs subagents).
