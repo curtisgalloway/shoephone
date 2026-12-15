@@ -31,6 +31,7 @@
   .band { border-radius: 8px; padding: .5rem .8rem; margin: 0 0 .8rem; font-weight: 650; color: white; }
   .band.trust { background: #6d28d9; } .band.apply { background: #0b6bcb; }
   .band.recipe { background: #0f766e; }
+  .job li.argline { display: block; white-space: break-spaces; font-family: ui-monospace, Menlo, monospace; }
   .unsignedpart { border: 2px dashed var(--muted); border-radius: 8px; padding: .2rem .7rem .5rem; margin-top: .9rem; }
   .band.unknown { background: #444; }
   .warn { border: 2px solid var(--no); color: var(--no); border-radius: 8px; padding: .5rem .8rem; margin: 0 0 .8rem; font-weight: 600; }
@@ -676,9 +677,13 @@ function renderApply(j) {
 }
 
 // One argument or secret name as it is shown: in JSON string form, so where
-// it starts and ends, a space at either end and an empty one are all plain
-// to see. JSON writes a typed backslash as two, so typed text cannot pass
-// for an escape.
+// it starts and ends and an empty one are plain to see. JSON writes a typed
+// backslash as two, so typed text cannot pass for an escape. The quotes
+// alone do not show how many spaces there are: a browser draws a run of
+// spaces as one unless told otherwise. So each of these lines has the class
+// `argline`, whose style keeps every space as written (white-space:
+// break-spaces) in a fixed-width font, where two spaces are twice as wide
+// as one.
 // Anything outside printable ASCII breaks the rule for these, and is shown
 // as an escape too, so a look-alike letter cannot pass for the plain one.
 function quoted(text) { return JSON.stringify(String(text)).replace(/[^\x20-\x7e]/gu, uEscape); }
@@ -722,7 +727,7 @@ function renderRecipe(j) {
   signed.append(el('h3', RECIPE_SIGNED),
     kv([['recipe', String(s.recipe)]]),
     section('arguments, one per line (' + args.length + ')',
-      args.length ? lineList(args.map(a => [quoted(a), undefined, true])) : el('p', 'no arguments', 'muted')),
+      args.length ? lineList(args.map(a => [quoted(a), 'argline', true])) : el('p', 'no arguments', 'muted')),
     kv([['definition digest', shortDigest(s.definition)], ['source tree', s.tree ? shortDigest(s.tree) : 'none']]));
   nodes.push(signed);
   const secrets = Array.isArray(r.secrets) ? r.secrets : [];
@@ -730,7 +735,7 @@ function renderRecipe(j) {
   unsigned.append(el('h3', RECIPE_UNSIGNED), el('p', RECIPE_UNSIGNED_NOTE, 'muted'),
     section('description', isText(r.description) ? el('p', visibleDescription(r.description), undefined, true) : el('p', 'none', 'muted')),
     section('secrets the command receives (names only)',
-      secrets.length ? lineList(secrets.map(n => [quoted(n), undefined, true])) : el('p', 'none', 'muted')));
+      secrets.length ? lineList(secrets.map(n => [quoted(n), 'argline', true])) : el('p', 'none', 'muted')));
   nodes.push(unsigned);
   return nodes;
 }

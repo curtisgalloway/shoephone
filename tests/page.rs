@@ -597,6 +597,29 @@ const withChallenge = async (job, bytes) => {
     assert.ok(!parts[0].includes('Rotate the example logs') && !parts[0].includes('dns-zone-token') && !parts[0].includes('description'), parts[0]);
     assert.ok(!parts[1].includes('--name') && !parts[1].includes('stale-host'), parts[1]);
   }
+  // Review finding S-F1: two arguments that differ only in how many spaces
+  // they hold must not look alike. This harness has no layout engine, so it
+  // cannot see what a browser draws. It checks the three things that decide
+  // it: the text handed to the page differs; every argument and secret-name
+  // line carries the class `argline`; and the stylesheet gives that class
+  // `white-space: break-spaces` (every space kept as written) in a
+  // fixed-width font.
+  const liText = async list => {
+    document.createElement = rec;
+    try {
+      const nodes = renderRecipe(await signed(async j => { j.display.recipe.args = list; j.scope.args = await argsDigest(list); }));
+      const lines = [];
+      const walk = n => { if (n.className === 'argline') lines.push(n.textContent); n.children.forEach(walk); };
+      nodes.forEach(walk);
+      return lines;
+    } finally { document.createElement = realCreate; }
+  };
+  const one = await liText(['a b']), two = await liText(['a  b']);
+  assert.deepEqual(one, ['"a b"', '"dns-zone-token"']);
+  assert.deepEqual(two, ['"a  b"', '"dns-zone-token"'], 'the second space reaches the page, on an argline');
+  assert.notEqual(one[0], two[0]);
+  assert.deepEqual(await liText([' lead', 'trail  ']), ['" lead"', '"trail  "', '"dns-zone-token"']);
+  assert.ok(/\.job li\.argline \{[^}]*white-space: break-spaces;[^}]*font-family: ui-monospace/.test(CSS_TEXT), 'spaces are kept as written, in a fixed-width font');
   // The distinction is a class with a border and the words, not a color.
   document.createElement = rec;
   let boxes;

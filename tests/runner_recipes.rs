@@ -323,8 +323,9 @@ impl Fx {
         assert!(left.is_empty(), "job directories left: {left:?}");
     }
 
-    /// The value of the catalog header on a signed poll as `r1`, sent by
-    /// the test and not by the runner under test.
+    /// Whether the answer to a signed poll as `r1` carries the catalog
+    /// header, that is, whether the daemon is asking for a catalog. The poll
+    /// is sent by the test and not by the runner under test.
     async fn daemon_wants_a_catalog(&self) -> bool {
         let (base, key) = (self.base.clone(), self.key.clone());
         blocking(move || {
@@ -899,6 +900,12 @@ struct Between {
     /// Answer the next claim with a scope whose arguments digest is not the
     /// one submitted, as a daemon under someone else's control could.
     swap_claim: Arc<std::sync::atomic::AtomicBool>,
+    /// Pass the next claim on to the daemon and lose its answer: the runner
+    /// gets a 503 for a claim that did arrive.
+    drop_claim_reply: Arc<std::sync::atomic::AtomicBool>,
+    /// Hand out every polled job under this kind, whatever kind it is, as a
+    /// daemon that pairs kinds and names wrongly could.
+    poll_kind: Arc<Mutex<Option<&'static str>>>,
 }
 
 async fn pass_on(State(b): State<Between>, req: Request) -> Response {
@@ -950,6 +957,23 @@ async fn pass_on(State(b): State<Between>, req: Request) -> Response {
         (status, wanted, resp.into_body().read_to_vec().unwrap())
     })
     .await;
+    if parts.uri.path() == "/api/runner/claim" && b.drop_claim_reply.swap(false, Ordering::SeqCst) {
+        return Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .body(Body::empty())
+            .unwrap();
+    }
+    let relabel = *b.poll_kind.lock().unwrap();
+    let answer = match relabel {
+        Some(kind) if parts.uri.path() == "/api/runner/poll" && status == 200 => {
+            let mut job: Value = serde_json::from_slice(&answer).unwrap();
+            if job.is_object() {
+                job["kind"] = json!(kind);
+            }
+            serde_json::to_vec(&job).unwrap()
+        }
+        _ => answer,
+    };
     let answer = if swap && status == 200 {
         let mut scope: Value = serde_json::from_slice(&answer).unwrap();
         scope["args"] = json!("f".repeat(64));
@@ -971,6 +995,8 @@ async fn between(upstream: &str, older: bool) -> (Between, String) {
         uploads: Arc::new(AtomicUsize::new(0)),
         older,
         swap_claim: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        drop_claim_reply: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        poll_kind: Arc::new(Mutex::new(None)),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1030,10 +1056,12 @@ async fn the_catalog_is_sent_again_when_the_daemon_asks() {
     assert_eq!(b.uploads.load(Ordering::SeqCst), 2);
 
     // An upload that cannot be sent is tried again on the next pass, and
-    // does not fail the pass: trust and apply go on meanwhile.
+    // does not fail the pass: a trust is planned on the very pass whose
+    // upload fails a second time.
     drop(runner);
     let cfg = fx.cfg.clone();
     let mut runner = blocking(move || Runner::new(cfg).unwrap()).await;
+    runner.test_hooks_fault("/api/runner/recipes", Fault::Unreachable);
     runner.test_hooks_fault("/api/runner/recipes", Fault::Unreachable);
     let runner = blocking(move || {
         runner.startup().unwrap();
@@ -1041,8 +1069,18 @@ async fn the_catalog_is_sent_again_when_the_daemon_asks() {
     })
     .await;
     assert_eq!(b.uploads.load(Ordering::SeqCst), 2, "the upload never left");
+    let id = fx.trust().await;
+    let runner = step(runner).await;
+    assert_eq!(b.uploads.load(Ordering::SeqCst), 2, "nor did the second");
+    assert_eq!(
+        fx.status(id).await["state"],
+        "waiting",
+        "the trust was planned and submitted on that pass"
+    );
+    fx.approve(id).await;
     let _runner = step(runner).await;
-    assert_eq!(b.uploads.load(Ordering::SeqCst), 3);
+    assert_eq!(b.uploads.load(Ordering::SeqCst), 3, "sent on the next pass");
+    assert_eq!(fx.status(id).await["result"], "trusted");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1143,4 +1181,120 @@ async fn the_start_is_journaled_before_the_command_runs() {
         fx.recipe_record(),
         format!(r#"journal:{{"job":"{id}","phase":"applying","result":null,"kind":"recipe"}}"#)
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_reply_to_an_orphans_claim_does_not_block_the_recipe() {
+    // Review finding S-F3. The runner restarts after the submit, so it has
+    // no arguments for the approval; it claims it to fail it, and the
+    // claim's answer is lost on the way back.
+    let mut fx = Fx::new("orphanlost", true, true).await;
+    let (b, url) = between(&fx.base, false).await;
+    fx.cfg.daemon = url;
+    let runner = fx.runner().await;
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    fx.approve(id).await;
+    drop(runner);
+    let runner = fx.runner().await;
+    b.drop_claim_reply.store(true, Ordering::SeqCst);
+    let (runner, r) = try_step(runner).await;
+    assert!(r.is_err(), "the lost reply is an error to back off on");
+    assert_eq!(fx.status(id).await["state"], "claimed", "the claim arrived");
+    assert_eq!(
+        fx.recipe_journal().unfinished().unwrap(),
+        Some(Unfinished::Claimed {
+            job: id,
+            kind: "recipe".into()
+        })
+    );
+    // The next pass asks the daemon, finds the job claimed, and reports it
+    // failed with nothing run. No restart is needed.
+    let runner = step(runner).await;
+    let st = fx.status(id).await;
+    assert_eq!(st["result"], "recipe_failed", "{st}");
+    assert_eq!(st["failure"]["category"], "plan_lost");
+    assert_eq!(fx.recipe_journal().unfinished().unwrap(), None);
+    assert_eq!(fx.recipe_record(), "", "nothing ran");
+    // The recipe is not blocked: the next request runs.
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    fx.approve(id).await;
+    let _runner = step(runner).await;
+    assert_eq!(fx.status(id).await["result"], "ran");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_whose_kind_does_not_fit_its_name_is_not_claimed() {
+    // Review finding S-F2. The stand-in hands out jobs under the wrong
+    // kind, as a daemon under someone else's control could.
+    let mut fx = Fx::new("mislabeled", true, true).await;
+    let (b, url) = between(&fx.base, false).await;
+    fx.cfg.daemon = url;
+    // An approved recipe, the runner restarted, handed out as an apply.
+    let runner = fx.runner().await;
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    fx.approve(id).await;
+    drop(runner);
+    let runner = fx.runner().await;
+    *b.poll_kind.lock().unwrap() = Some("apply");
+    let runner = step(runner).await;
+    assert_eq!(fx.status(id).await["state"], "approved", "not claimed");
+    assert_eq!(fx.recipe_journal().unfinished().unwrap(), None);
+    assert!(
+        !fx.cfg.state_dir.join("projects").join(RECIPE).exists(),
+        "no project state is made for a recipe's name"
+    );
+    // Handed out truthfully, it is claimed and failed as any orphan is, so
+    // the recipe's journal was never left open.
+    *b.poll_kind.lock().unwrap() = None;
+    let runner = step(runner).await;
+    assert_eq!(fx.status(id).await["failure"]["category"], "plan_lost");
+    assert_eq!(fx.recipe_journal().unfinished().unwrap(), None);
+    drop(runner);
+
+    // The other way round: an approved trust of the project, the runner
+    // restarted, handed out as a recipe.
+    let runner = fx.runner().await;
+    let id = fx.trust().await;
+    let runner = step(runner).await;
+    fx.approve(id).await;
+    drop(runner);
+    let runner = fx.runner().await;
+    *b.poll_kind.lock().unwrap() = Some("recipe");
+    let runner = step(runner).await;
+    assert_eq!(fx.status(id).await["state"], "approved", "not claimed");
+    assert!(!fx.cfg.state_dir.join("recipes/web").exists());
+    // And a new job under the wrong kind is refused before anything runs.
+    *b.poll_kind.lock().unwrap() = None;
+    let runner = step(runner).await;
+    assert_eq!(fx.status(id).await["failure"]["category"], "plan_lost");
+    *b.poll_kind.lock().unwrap() = Some("trust");
+    let id = fx.filed(PARAMS).await;
+    let _runner = step(runner).await;
+    let st = fx.status(id).await;
+    assert_eq!(st["result"], "refused", "{st}");
+    assert_eq!(st["failure"]["category"], "unknown_project");
+    assert_eq!(fx.recipe_record(), "", "nothing ran");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stray_entry_among_the_recipe_journals_does_not_stop_the_runner() {
+    // Review findings S-F4 and S-F6. A regular file where a recipe's state
+    // directory would be: startup passes it over, and Terraform is served.
+    let fx = Fx::new("stray", true, true).await;
+    let recipes = fx.cfg.state_dir.join("recipes");
+    std::fs::create_dir_all(&recipes).unwrap();
+    std::fs::write(recipes.join("restore-marker"), b"not a directory").unwrap();
+    std::fs::write(recipes.join(".hidden.tmp"), b"").unwrap();
+    let runner = fx.runner().await;
+    let runner = fx.trust_then_apply(runner).await;
+    // A real recipe journal beside the stray entries is still recovered.
+    drop(runner);
+    fx.recipe_journal().claim(9_998, "recipe").unwrap();
+    fx.recipe_journal().begin_recipe(9_998).unwrap();
+    let _runner = fx.runner().await;
+    assert_eq!(fx.recipe_journal().unfinished().unwrap(), None);
+    assert!(recipes.join("restore-marker").is_file(), "left as it was");
 }

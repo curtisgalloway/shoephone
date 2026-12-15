@@ -263,6 +263,11 @@ pub struct Runner {
     /// The daemon refused the catalog for good; it is not offered again
     /// until the runner restarts.
     catalog_refused: bool,
+    /// Recipe approvals this process had no arguments for, whose claim was
+    /// journaled and sent and whose answer never came: the recipe's name
+    /// and the job. Each is settled on a later pass (see
+    /// [`Runner::settle_orphans`]).
+    unsettled: Vec<(String, u64)>,
 }
 
 impl fmt::Debug for Runner {
@@ -609,6 +614,7 @@ impl Runner {
             recipes,
             catalog_due: false,
             catalog_refused: false,
+            unsettled: Vec::new(),
         })
     }
 
@@ -758,8 +764,23 @@ impl Runner {
         let mut names = Vec::new();
         for entry in entries {
             let entry = entry.map_err(unreadable)?;
-            if let Some(name) = entry.file_name().to_str() {
-                names.push(name.to_string());
+            // Only a directory with a name a recipe's state can have is a
+            // recipe's state. Anything else here (a stray file, a name that
+            // is not text) is passed over and said so: it must not stop the
+            // runner, which serves Terraform jobs too.
+            let name = entry.file_name();
+            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            match name.to_str() {
+                Some(name)
+                    if is_dir && ProjectPaths::for_recipe(&self.cfg.state_dir, name).is_ok() =>
+                {
+                    names.push(name.to_string());
+                }
+                _ => eprintln!(
+                    "shoephone-runner: {} in {} is not a recipe's state directory; passed over",
+                    name.to_string_lossy().escape_debug(),
+                    dir.display()
+                ),
             }
         }
         names.sort();
@@ -1143,6 +1164,7 @@ impl Runner {
     /// failure is reported to the daemon, not returned.
     pub fn step(&mut self) -> Result<(), String> {
         self.deliver()?;
+        self.settle_orphans()?;
         let job = self.client.poll().map_err(|e| format!("poll: {e}"))?;
         if self.client.take_catalog_wanted() {
             self.catalog_due = true;
@@ -1235,7 +1257,23 @@ impl Runner {
         if j.kind == "recipe" {
             return self.orphan_recipe(j);
         }
-        let journal = self.journal(&j.project);
+        // The daemon is not trusted to pair a kind with a name. A trust or
+        // an apply whose project is one of this runner's recipes is not
+        // claimed: its record would be split between the recipe's journal
+        // and a project's. The approval lapses at the daemon.
+        if self.recipes.contains_key(&j.project) {
+            eprintln!(
+                "shoephone-runner: job {} is a {} for {:?}, which is a recipe here; not claimed",
+                j.id,
+                j.kind.escape_debug(),
+                j.project
+            );
+            return Ok(());
+        }
+        // A project's journal, by the job's kind, whatever the name is.
+        let journal = state_paths(&self.cfg.state_dir, false, &j.project)
+            .ok()
+            .map(|p| Journal::new(&p));
         if let Some(journal) = &journal
             && let Err(e) = journal.claim(j.id, &j.kind)
         {
@@ -1264,6 +1302,15 @@ impl Runner {
     /// is the recipe's own, whether or not the configuration still has the
     /// recipe.
     fn orphan_recipe(&mut self, j: &RunnerJob) -> Result<(), String> {
+        // The other half of the check in `orphan`: a recipe job named after
+        // one of this runner's projects is not claimed.
+        if self.cfg.projects.contains_key(&j.project) {
+            eprintln!(
+                "shoephone-runner: job {} is a recipe named {:?}, which is a project here; not claimed",
+                j.id, j.project
+            );
+            return Ok(());
+        }
         let journal = ProjectPaths::for_recipe(&self.cfg.state_dir, &j.project)
             .ok()
             .map(|p| Journal::new(&p));
@@ -1272,22 +1319,82 @@ impl Runner {
         {
             return Err(format!("journal: {e}"));
         }
+        let known = (j.project.clone(), j.id);
         match self.client.claim(j.id) {
-            Ok(_) => self.report_recipe(
-                &j.project,
-                j.id,
-                "recipe_failed",
-                Some(failure("plan_lost")),
-                None,
-            ),
+            Ok(_) => {
+                self.unsettled.retain(|u| *u != known);
+                self.report_recipe(
+                    &j.project,
+                    j.id,
+                    "recipe_failed",
+                    Some(failure("plan_lost")),
+                    None,
+                )
+            }
             Err(e) if is_permanent(&e) => {
+                self.unsettled.retain(|u| *u != known);
                 if let Some(journal) = &journal {
                     let _ = journal.close(j.id);
                 }
                 Ok(())
             }
-            Err(e) => Err(format!("claim: {e}")),
+            Err(e) => {
+                // It may have arrived. Nothing is pending for this job, so
+                // `check_pending` will never look; remember it, or the
+                // journal entry would stay open and refuse every later
+                // claim of this recipe until a restart.
+                if !self.unsettled.contains(&known) {
+                    self.unsettled.push(known);
+                }
+                Err(format!("claim: {e}"))
+            }
         }
+    }
+
+    /// Settles each recipe claim whose answer was lost (see
+    /// [`Runner::orphan_recipe`]) by asking the daemon what became of the
+    /// job. Claimed: the claim arrived, so the job is reported failed with
+    /// nothing run, as it would have been. Still approved: the claim never
+    /// arrived, and the next poll hands the job out again. Anything else,
+    /// or a job the daemon no longer knows: it ended without this runner,
+    /// and the journal entry is closed. A status that cannot be read leaves
+    /// the job for the next pass. Does nothing, and asks nothing, when no
+    /// such claim is open.
+    fn settle_orphans(&mut self) -> Result<(), String> {
+        let mut open = std::mem::take(&mut self.unsettled).into_iter();
+        while let Some((name, id)) = open.next() {
+            let state = match self.client.job(id) {
+                Ok(status) => status.map(|s| s.state),
+                Err(_) => {
+                    self.unsettled.push((name, id));
+                    continue;
+                }
+            };
+            match state.as_deref() {
+                Some("claimed") => {
+                    let sent = self.report_recipe(
+                        &name,
+                        id,
+                        "recipe_failed",
+                        Some(failure("plan_lost")),
+                        None,
+                    );
+                    if let Err(e) = sent {
+                        // The result is queued and journaled; the rest
+                        // wait for the next pass.
+                        self.unsettled.extend(open);
+                        return Err(e);
+                    }
+                }
+                Some("approved") => self.unsettled.push((name, id)),
+                _ => {
+                    if let Ok(paths) = ProjectPaths::for_recipe(&self.cfg.state_dir, &name) {
+                        let _ = Journal::new(&paths).close(id);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn on_work(&mut self, j: RunnerJob) -> Result<(), String> {

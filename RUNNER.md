@@ -51,7 +51,9 @@ the configuration still has the recipe:
 
 Startup does not finish until the daemon has every one of these (it retries
 with backoff). An unreadable journal stops the runner (exit 3) until the
-operator checks the project, or the recipe's last run, by hand. With no
+operator checks the project, or the recipe's last run, by hand. Anything
+directly under `state_dir/recipes/` that is not a directory is logged and
+passed over; it does not stop the runner. With no
 `state_dir/recipes/` directory, as on a runner that has never run a recipe,
 none of the recipe steps happens.
 
@@ -293,7 +295,14 @@ time.
   the rendered argument list and a nonce of its own) with what the approver
   reads: the description, the argument list and the names of the secrets the
   command receives (each secret reference in `env`, never a value). No
-  secret is resolved yet and nothing has run.
+  secret is resolved yet and nothing has run. **A secret reference is
+  therefore not private.** While a request waits for its verdict, the
+  daemon's pending view shows the display to anyone who can reach the
+  daemon, without a credential, so an agent can read which references a
+  recipe uses. A reference is not a credential and resolves only on the
+  runner; it is shown because it tells the approver which secret a run will
+  use, which the environment variable's name does not. Do not put anything
+  in a reference that must stay unseen.
 - **After the approval.** The job is claimed, and then, in this order: the
   scope the claim returns must equal the one submitted, field for field
   (`scope_mismatch`); the recipe's definition, with its program file as it
@@ -310,6 +319,32 @@ time.
 - **The journal.** `state_dir/recipes/<name>/journal.json` records the claim
   before it is sent, the start before the command runs, and the result with
   its report before `finish` is sent, as a project's journal does.
+- **An approval with nothing behind it.** If the runner restarted after the
+  submit it has no arguments for the approval, so it claims the job and
+  reports it `recipe_failed`, category `plan_lost`, with nothing run. If
+  the answer to that claim is lost, the next pass asks the daemon what
+  became of the job and settles it: failed as above when the claim arrived,
+  claimed again when it did not, and the journal entry closed when the job
+  ended some other way. No restart is needed.
+- **A kind that does not fit its name.** The runner does not trust the
+  daemon to pair a job's kind with its name. An approved trust or apply
+  whose project is one of this runner's recipes, or an approved recipe
+  named after one of its projects, is logged and not claimed, and lapses at
+  the daemon. A new job of that sort is refused (`unknown_project` or
+  `unknown_recipe`).
+
+## Upgrading a runner that has recipe tables
+
+Run `shoephone-runner check-config` with the new binary before restarting
+the service. A configuration is refused whole when one recipe table does
+not pass, and a runner that cannot load its configuration does not start,
+so its Terraform projects stop being served too. This version refuses
+recipe tables that an earlier one loaded: a description with a no-break
+space or another invisible character, a literal argument or a secret
+reference that is not printable ASCII, a reference over 256 characters, and
+a `one_of` with more than 64 values. No released runner ran a recipe before
+this version, so only a table written ahead of it is affected; the fix is
+to edit the table.
 
 ## Going back to an older runner
 
@@ -410,8 +445,10 @@ that does not exist is refused (`recipe_user_unknown`).
   agent. The log keeps at most 8 MiB of one run's output; past that it gets
   one line, `== output truncated: the log limit of 8388608 bytes was
   reached; the rest was not kept`, and the rest is read and thrown away, so
-  the command is neither stopped nor slowed. None of the output is held in
-  the runner's memory beyond 1 MiB in transit. Terraform's log has no such
+  the command is neither stopped nor slowed. None of the output is kept in
+  the runner's memory; at most 18 chunks of 64 KiB (about 1.2 MiB) are in
+  transit at once: 16 waiting for the log and one in each of the two
+  threads that read the command's streams. Terraform's log has no such
   limit, as before.
 - **Result fields.** The command writes `name=value` lines to file
   descriptor 3. A line is reported only when the name is in the recipe's
