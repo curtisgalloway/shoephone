@@ -555,6 +555,47 @@ pub(super) fn cloexec_from(first: RawFd, end: RawFd) {
     cloexec_each(first, end);
 }
 
+/// Finishes one piece of the C library's lazy setup before this process
+/// forks, on macOS, where only the tests start a recipe.
+///
+/// A recipe's command is started with a `pre_exec` step, so the standard
+/// library forks and then execs where it would otherwise ask the system to
+/// spawn. On macOS the forked child first runs the C library's own after-fork
+/// handlers, and the notification library's handler looks up that library's
+/// process-wide state through a run-once gate. If another thread was inside
+/// that gate's first run at the moment of the fork, the child finds the gate
+/// held by a thread it does not have and the C library kills it ("crashed on
+/// child side of fork pre-exec"): the command dies by a signal before it has
+/// run a line. In the test binary other tests' threads make that first call
+/// (a time zone lookup or a name lookup is enough) while these tests fork.
+///
+/// Calling the library once here either does that first run or waits for the
+/// thread that is doing it. Either way it is complete when the call returns,
+/// and it never runs again in this process, so no later fork can meet it half
+/// done. A deployed runner needs none of this: it runs on Linux, where the
+/// sandbox is.
+#[cfg(all(target_os = "macos", any(test, feature = "test-hooks")))]
+fn settle_before_fork() {
+    unsafe extern "C" {
+        fn notify_register_check(name: *const libc::c_char, out_token: *mut libc::c_int) -> u32;
+        fn notify_cancel(token: libc::c_int) -> u32;
+    }
+    static SETTLED: std::sync::Once = std::sync::Once::new();
+    SETTLED.call_once(|| {
+        let mut token: libc::c_int = 0;
+        // SAFETY: the name is a NUL-terminated constant and `token` is valid
+        // for writing; a token that was handed out is given back at once.
+        unsafe {
+            if notify_register_check(c"org.example.shoephone.settle".as_ptr(), &mut token) == 0 {
+                notify_cancel(token);
+            }
+        }
+    });
+}
+
+#[cfg(not(all(target_os = "macos", any(test, feature = "test-hooks"))))]
+fn settle_before_fork() {}
+
 /// The two descriptors a recipe's command is started with. Both must be
 /// close-on-exec and numbered above [`RESULT_FD`].
 #[derive(Debug, Clone, Copy)]
@@ -583,6 +624,7 @@ pub(super) fn recipe_command(
     fds: RecipeFds,
 ) -> Command {
     hold_result_fd();
+    settle_before_fork();
     let RecipeFds {
         program: program_fd,
         result: result_fd,
@@ -696,14 +738,88 @@ pub(super) fn command(
     cmd
 }
 
+/// What [`run_streaming_with`] does with a command's output.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Streaming {
+    /// Most bytes of standard output kept in memory for the caller.
+    keep_stdout: usize,
+    /// Most bytes of output written to the log; `None` for no limit.
+    log_cap: Option<u64>,
+    /// How many chunks the reader threads may have waiting for the loop
+    /// that writes the log; `None` for no limit.
+    queue: Option<usize>,
+}
+
+/// How many 64 KiB chunks may wait between a recipe's reader threads and
+/// the log: 1 MiB. A reader that finds the queue full waits, so what a
+/// recipe prints is held in the pipe, not in the runner's memory.
+const RECIPE_QUEUE_CHUNKS: usize = 16;
+
+impl Streaming {
+    /// Terraform's: every byte goes to the log, up to 16 MiB of the `-json`
+    /// stream is kept, and nothing bounds the queue. As it was before
+    /// recipes existed.
+    pub(super) const TERRAFORM: Streaming = Streaming {
+        keep_stdout: MAX_STDOUT_BYTES,
+        log_cap: None,
+        queue: None,
+    };
+
+    /// A recipe's: at most `log_cap` bytes of output in the log, none of it
+    /// kept in memory, and a bounded queue. A recipe's output has no known
+    /// size, so nothing about it may grow without limit.
+    pub(super) fn recipe(log_cap: u64) -> Streaming {
+        Streaming {
+            keep_stdout: 0,
+            log_cap: Some(log_cap),
+            queue: Some(RECIPE_QUEUE_CHUNKS),
+        }
+    }
+}
+
+/// One chunk from a reader thread: which stream, and the bytes, or `None`
+/// at the stream's end.
+type Chunk = (bool, Option<Vec<u8>>);
+
+/// The sending end of the readers' queue: bounded for a recipe, not for
+/// Terraform.
+#[derive(Clone)]
+enum ChunkSender {
+    Unbounded(mpsc::Sender<Chunk>),
+    Bounded(mpsc::SyncSender<Chunk>),
+}
+
+impl ChunkSender {
+    fn send(&self, chunk: Chunk) -> bool {
+        match self {
+            ChunkSender::Unbounded(tx) => tx.send(chunk).is_ok(),
+            ChunkSender::Bounded(tx) => tx.send(chunk).is_ok(),
+        }
+    }
+}
+
 /// Runs `cmd`, writing stdout and stderr to `log` as they arrive and
 /// keeping at most 16 MiB of stdout. Past `timeout` the whole process
 /// group is killed (bwrap's `--die-with-parent` takes the sandbox with it)
-/// and the result is `terraform_timeout`.
+/// and the result is `terraform_timeout`. Terraform's entry point: every
+/// byte is logged.
 pub(super) fn run_streaming(
+    cmd: Command,
+    log: &mut File,
+    timeout: Duration,
+) -> Result<Output, Failure> {
+    run_streaming_with(cmd, log, timeout, &Streaming::TERRAFORM)
+}
+
+/// [`run_streaming`] with its limits given. With a log limit, the bytes up
+/// to it are written, then one line saying the output was cut, and the rest
+/// is read and thrown away; the command is not stopped or slowed for it,
+/// and the exit line is still written.
+pub(super) fn run_streaming_with(
     mut cmd: Command,
     log: &mut File,
     timeout: Duration,
+    limits: &Streaming,
 ) -> Result<Output, Failure> {
     let mut child = cmd.spawn().map_err(|_| refuse("terraform_unavailable"))?;
     let pid = child.id();
@@ -715,7 +831,16 @@ pub(super) fn run_streaming(
         let _ = writeln!(log, "\n== killed: timeout");
         refuse("terraform_timeout")
     };
-    let (tx, rx) = mpsc::channel::<(bool, Option<Vec<u8>>)>();
+    let (tx, rx) = match limits.queue {
+        None => {
+            let (tx, rx) = mpsc::channel::<Chunk>();
+            (ChunkSender::Unbounded(tx), rx)
+        }
+        Some(chunks) => {
+            let (tx, rx) = mpsc::sync_channel::<Chunk>(chunks);
+            (ChunkSender::Bounded(tx), rx)
+        }
+    };
     let pipes: [(bool, Option<Box<dyn Read + Send>>); 2] = [
         (true, child.stdout.take().map(|p| Box::new(p) as _)),
         (false, child.stderr.take().map(|p| Box::new(p) as _)),
@@ -731,7 +856,7 @@ pub(super) fn run_streaming(
                 match pipe.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if tx.send((is_stdout, Some(buf[..n].to_vec()))).is_err() {
+                        if !tx.send((is_stdout, Some(buf[..n].to_vec()))) {
                             return;
                         }
                     }
@@ -744,15 +869,36 @@ pub(super) fn run_streaming(
     let mut stdout = Vec::new();
     let mut truncated = false;
     let mut log_ok = true;
+    // How many more bytes of output the log takes; `None` for no limit.
+    let mut log_left = limits.log_cap;
+    let mut log_cut = false;
     while open > 0 {
         let left = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(left) {
             Ok((is_stdout, Some(chunk))) => {
-                log_ok = log_ok && log.write_all(&chunk).is_ok();
+                match &mut log_left {
+                    None => log_ok = log_ok && log.write_all(&chunk).is_ok(),
+                    Some(room) => {
+                        let fits =
+                            usize::try_from(*room).map_or(chunk.len(), |r| r.min(chunk.len()));
+                        log_ok = log_ok && log.write_all(&chunk[..fits]).is_ok();
+                        *room -= fits as u64;
+                        if fits < chunk.len() && !log_cut {
+                            log_cut = true;
+                            let cap = limits.log_cap.unwrap_or(0);
+                            log_ok = log_ok
+                                && writeln!(
+                                    log,
+                                    "\n== output truncated: the log limit of {cap} bytes was reached; the rest was not kept"
+                                )
+                                .is_ok();
+                        }
+                    }
+                }
                 // Once one chunk is dropped, keep none after it, so the
                 // kept text is a prefix of the stream with no gap.
                 if is_stdout && !truncated {
-                    if stdout.len() + chunk.len() <= MAX_STDOUT_BYTES {
+                    if stdout.len() + chunk.len() <= limits.keep_stdout {
                         stdout.extend_from_slice(&chunk);
                     } else {
                         truncated = true;

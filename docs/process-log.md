@@ -184,3 +184,59 @@ plan's backlog, not here.
   each wire field, who already writes it and what they put there.
 - Fix belongs in: the `orchestrate-milestones` skill's report format (name
   the existing writers of any field a milestone starts to check).
+
+## 2026-12-14T19:11-08:00 — The operating system had already written down the cause
+
+- Chapter: M4b.
+- What happened: a test failure that came and went (backlog B18) had been
+  measured twice and guessed at once. The guess was wrong. The cause was in
+  the system's own crash reports the whole time, 26 of them, each with the
+  stack that named it. They were opened only after about ten minutes of
+  reasoning about who could have sent a signal.
+- Cost: about ten minutes, and one wrong cause recorded in the backlog by
+  the session before.
+- Would have prevented it: when a child process dies by a signal nobody
+  sent, look for the system's crash report before reasoning about it.
+- Fix belongs in: the agent's own practice; worth a line in the project's
+  notes on debugging the executor tests on macOS.
+
+## 2026-12-14T19:29-08:00 — Temporary changes found a missing test, again
+
+- Chapter: M4b.
+- What happened: of 28 temporary code changes, one made no test fail: the
+  journal entry that says a command has started. The script ran with
+  `--no-fail-fast` and printed each failing test's name this time, as the
+  M4a entry asked, so the result could be read at once.
+- Cost: none; one test was added.
+- Would have prevented it: not applicable; this is the practice working.
+- Fix belongs in: nowhere.
+
+## 2026-12-14T19:30-08:00 — A review arrived in the middle, and fit
+
+- Chapter: M4b.
+- What happened: the orchestrating session ran a security review on one
+  commit while the implementing session was still working, and sent one
+  finding with its decision already made (what to change, what not to
+  change, what to record). It was applied in one commit.
+- Cost: about five minutes.
+- Would have prevented it: not applicable. The finding was about what a
+  design leaves unsigned, which the implementing session had built without
+  remark.
+- Fix belongs in: the `project-plan` skill's design checklist could ask,
+  for anything shown beside a signature, which shown fields the signer's
+  device can check itself.
+
+## 2026-12-14T19:42-08:00 — A copied function brought its gap along
+
+- Chapter: M4b.
+- What happened: the recipe orphan path was written by copying Terraform's
+  and changing the result names. The review found a gap in the copy that
+  the original has too: a claim journaled, its answer lost, and no state
+  left to look at the job again. Nobody had found it in the original.
+- Cost: one review finding (medium) and about ten minutes to fix; the
+  original stays as a backlog item.
+- Would have prevented it: when copying a function that handles a lost
+  reply, walk each of its error returns and ask what will look at this
+  again, before changing anything else.
+- Fix belongs in: the agent's own practice; the review's correctness arm
+  already asks it.

@@ -64,12 +64,18 @@ pub struct Journal {
     pub job: String,
     pub phase: Phase,
     pub result: Option<String>,
-    /// `trust` or `apply`, recorded at the claim.
+    /// `trust`, `apply` or `recipe`, recorded at the claim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     /// The failure to report with `result`, while `Reporting`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<JournalFailure>,
+    /// A recipe's run report to send with `result`, while `Reporting`: an
+    /// exit status, a duration and the declared result fields that passed
+    /// the filter. Never written for a trust or an apply, so their journal
+    /// is the bytes it always was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<crate::api::RunView>,
 }
 
 /// Paths under `state_dir/projects/<name>/`.
@@ -90,6 +96,22 @@ impl ProjectPaths {
                 })
             }
             _ => Err(format!("invalid project name {project:?}")),
+        }
+    }
+
+    /// Paths under `state_dir/recipes/<name>/`, where a recipe's journal
+    /// lives. A tree of its own: a runner from before recipes never reads
+    /// it, and a recipe's record can never sit in a project's directory.
+    /// The same rule for the name as [`ProjectPaths::new`].
+    pub fn for_recipe(state_dir: &Path, recipe: &str) -> Result<ProjectPaths, String> {
+        let mut comps = Path::new(recipe).components();
+        match (comps.next(), comps.next()) {
+            (Some(Component::Normal(c)), None) if c == std::ffi::OsStr::new(recipe) => {
+                Ok(ProjectPaths {
+                    dir: state_dir.join("recipes").join(recipe),
+                })
+            }
+            _ => Err(format!("invalid recipe name {recipe:?}")),
         }
     }
 
@@ -230,6 +252,7 @@ mod tests {
             result: None,
             kind: None,
             failure: None,
+            run: None,
         };
         assert_eq!(
             serde_json::to_string(&j).unwrap(),

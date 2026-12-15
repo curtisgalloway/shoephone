@@ -1138,3 +1138,89 @@ fn plan_stops_between_steps_when_the_job_is_no_longer_wanted() {
         assert!(!fx.path("state/projects/web/plans/7.tfplan").exists());
     }
 }
+
+// ---------------------------------------------------------------------
+// The streaming loop's limits
+
+/// A command that writes `out` bytes of `a` to standard output and `err`
+/// bytes of `b` to standard error.
+fn writer(out: u64, err: u64) -> std::process::Command {
+    use std::os::unix::process::CommandExt as _;
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(format!(
+            "/usr/bin/head -c {out} /dev/zero | /usr/bin/tr '\\0' a; \
+             /usr/bin/head -c {err} /dev/zero | /usr/bin/tr '\\0' b >&2"
+        ))
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0);
+    cmd
+}
+
+fn count(text: &str, byte: u8) -> u64 {
+    text.bytes().filter(|b| *b == byte).count() as u64
+}
+
+#[test]
+fn terraform_output_is_logged_whole_and_kept_whatever_a_recipes_limit_is() {
+    let dir = tempfile::tempdir().unwrap();
+    // More than a recipe's log limit, on Terraform's entry point.
+    let out = recipe::MAX_RECIPE_LOG_BYTES + 1024 * 1024;
+    let err = 70_000;
+    let path = dir.path().join("terraform.log");
+    let mut log = File::create(&path).unwrap();
+    let got = run_streaming(writer(out, err), &mut log, Duration::from_secs(120)).unwrap();
+    assert!(got.success());
+    assert!(!got.truncated);
+    assert_eq!(got.stdout.len() as u64, out, "the whole stream is kept");
+    let text = fs::read_to_string(&path).unwrap();
+    assert_eq!(count(&text, b'a'), out, "every byte is in the log");
+    assert_eq!(count(&text, b'b'), err);
+    assert!(!text.contains("output truncated"));
+    assert!(text.ends_with("\n== exit 0\n"));
+
+    // The same command under a recipe's limits: the log stops at the limit
+    // with one line saying so, and nothing is kept in memory.
+    let path = dir.path().join("recipe.log");
+    let mut log = File::create(&path).unwrap();
+    let limits = sandbox::Streaming::recipe(1_000);
+    let got = sandbox::run_streaming_with(
+        writer(200_000, 200_000),
+        &mut log,
+        Duration::from_secs(120),
+        &limits,
+    )
+    .unwrap();
+    assert!(got.success());
+    assert!(got.stdout.is_empty());
+    let text = fs::read_to_string(&path).unwrap();
+    assert_eq!(text.matches("== output truncated").count(), 1);
+    let kept = text.split("\n== output truncated").next().unwrap();
+    assert_eq!(kept.len(), 1_000, "exactly the limit, then the marker");
+    assert!(kept.bytes().all(|b| b == b'a' || b == b'b'));
+    assert!(text.ends_with("\n== exit 0\n"));
+}
+
+#[test]
+fn only_a_recipe_has_a_log_limit_and_a_bounded_queue() {
+    // Terraform's limits are the ones it had before recipes: no log limit,
+    // no bound on the queue, 16 MiB of the stream kept.
+    let terraform = format!("{:?}", sandbox::Streaming::TERRAFORM);
+    assert_eq!(
+        terraform,
+        "Streaming { keep_stdout: 16777216, log_cap: None, queue: None }"
+    );
+    // A recipe's: its output is kept nowhere but the log, up to the limit,
+    // and at most 16 chunks of 64 KiB wait in memory.
+    let recipe = format!(
+        "{:?}",
+        sandbox::Streaming::recipe(recipe::MAX_RECIPE_LOG_BYTES)
+    );
+    assert_eq!(
+        recipe,
+        "Streaming { keep_stdout: 0, log_cap: Some(8388608), queue: Some(16) }"
+    );
+}

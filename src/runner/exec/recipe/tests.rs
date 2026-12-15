@@ -462,6 +462,36 @@ fn the_filter_keeps_only_declared_names() {
 }
 
 #[test]
+fn the_filter_drops_a_value_the_daemon_would_refuse() {
+    // The daemon holds a reported value to `crate::text::readable` and
+    // answers a finish that breaks it with 400, which would turn a run that
+    // succeeded into an unknown outcome. Each of these passes the pattern
+    // `.*` and the older control-character rule; the filter drops it here,
+    // as it drops a value that fails its pattern, and keeps the rest.
+    let declared = [("note", ".*"), ("id", ".*")];
+    for bad in [
+        "a\u{a0}b",
+        "v\u{fe0f}",
+        "a\u{3000}b",
+        "a\u{2800}b",
+        "a\u{ad}b",
+        "a\u{34f}b",
+    ] {
+        let raw = format!("note={bad}\nid=abc123\n");
+        let (kept, dropped) = filter_results(raw.as_bytes(), &kinds(&declared), &masked(&[]));
+        assert_eq!(kept, fields(&[("id", "abc123")]), "{bad:?}");
+        assert_eq!(dropped, 1, "{bad:?}");
+        // Whatever the filter keeps, the daemon's rule accepts.
+        assert!(kept.values().all(|v| readable(v, MAX_RESULT_VALUE_CHARS)));
+    }
+    // A letter outside ASCII is still a value a person can read.
+    assert_eq!(
+        filtered("note=caf\u{e9}\n".as_bytes(), &declared, &[]),
+        fields(&[("note", "caf\u{e9}")])
+    );
+}
+
+#[test]
 fn the_filter_judges_the_whole_value_against_the_pattern() {
     // The pattern is written without anchors, as the design's example could
     // be. An unanchored search would accept all three bad values.
@@ -1223,4 +1253,71 @@ fn bwrap_runs_a_recipe_from_the_verified_bytes() {
     for hidden in [&fx.cfg.state_dir, &fx.cfg.log_dir] {
         assert!(!recorded.contains(&hidden.display().to_string()));
     }
+}
+
+// ---------------------------------------------------------------------
+// The log limit
+
+/// Runs `recipe` as job 7 with `log_cap` bytes of output allowed in the log.
+fn run_capped(fx: &Fx, recipe: &Recipe, log_cap: u64) -> RecipeRun {
+    no_sandbox();
+    let resolved = resolve_recipe(&fx.cfg, recipe).unwrap();
+    let args = recipe.render(&[]).unwrap();
+    let signed = recipe.definition_digest().unwrap();
+    let dir = fx.job_dir();
+    let job = RecipeJob { id: 7, dir: &dir };
+    run_recipe_capped(
+        &fx.cfg, recipe, &job, &args, &signed, &resolved, LONG, log_cap,
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_recipes_log_stops_at_its_limit_and_says_so() {
+    let fx = fixture();
+    // 300,000 bytes on each stream against a limit of 100,000.
+    let recipe = fx.recipe(
+        "chatter",
+        &["300000"],
+        "[result]\nid = { pattern = \".*\" }\n",
+    );
+    let started = Instant::now();
+    let run = run_capped(&fx, &recipe, 100_000);
+    // The command was neither stopped nor held up, and its field arrives.
+    assert!(run.success(), "{run:?}");
+    assert_eq!(run.result, fields(&[("id", "abc123")]));
+    assert!(started.elapsed() < Duration::from_secs(30));
+
+    let log = fx.log();
+    let output = log.bytes().filter(|b| *b == b'o' || *b == b'e').count();
+    let marker =
+        "== output truncated: the log limit of 100000 bytes was reached; the rest was not kept";
+    assert_eq!(
+        log.matches(marker).count(),
+        1,
+        "one marker, not one per chunk"
+    );
+    // Everything in the log besides the command's output is the lines the
+    // runner writes itself, a few hundred bytes.
+    assert!(log.len() < 100_000 + 2_000, "{}", log.len());
+    assert!(output <= 100_000 + 300, "{output}");
+    assert!(output >= 90_000, "the part that fits is kept: {output}");
+    // The exit line and the result note still follow the marker.
+    let after = &log[log.find(marker).unwrap()..];
+    assert!(after.contains("== exit 0"), "{after}");
+    assert!(after.contains("== result: kept [\"id\"]"), "{after}");
+}
+
+#[test]
+fn a_recipe_under_its_limit_is_logged_whole() {
+    let fx = fixture();
+    let recipe = fx.recipe("chatter", &["5000"], "");
+    let run = run_capped(&fx, &recipe, 100_000);
+    assert!(run.success(), "{run:?}");
+    let log = fx.log();
+    assert!(log.contains(&"o".repeat(5_000)), "all of standard output");
+    assert!(log.contains(&"e".repeat(5_000)), "all of standard error");
+    assert!(!log.contains("output truncated"), "{log}");
+    // The deployed limit is the one `run_recipe` passes.
+    assert_eq!(MAX_RECIPE_LOG_BYTES, 8 * 1024 * 1024);
 }

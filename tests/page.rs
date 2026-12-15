@@ -82,27 +82,29 @@ const withChallenge = async (job, bytes) => {
   return job;
 };
 (async () => {
-  // A job of a kind this page does not know (a recipe, until the page
-  // learns it) is never shown as an apply and cannot be approved here.
+  // A job of a kind this page does not know is never shown as an apply or
+  // under any other kind's name, and cannot be approved here. (A recipe was
+  // such a kind until the page learned it; `page_shows_and_signs_a_recipe`
+  // covers it now.)
   assert.equal(jobLabels('trust').band, 'TRUST NEW CODE');
   assert.equal(jobLabels('apply').band, 'APPLY');
-  for (const kind of ['recipe', 'future', undefined, '']) assert.equal(jobLabels(kind), null, String(kind));
+  for (const kind of ['future', undefined, '', 'constructor', '__proto__']) assert.equal(jobLabels(kind), null, String(kind));
   assert.ok(!/apply/i.test(UNKNOWN_KIND));
   const at = id => document.getElementById(id);
-  const recipeJob = {id: 3, kind: 'recipe', project: 'dns-record-delete', nonce: 'n', reason: 'r', match_code: 'M', expires: 0,
-    scope: {kind: 'recipe', recipe: 'dns-record-delete', definition: 'd'.repeat(64), args: 'a'.repeat(64), tree: null, runner_nonce: 'e'.repeat(64)},
+  const futureJob = {id: 3, kind: 'future', project: 'some-name', nonce: 'n', reason: 'r', match_code: 'M', expires: 0,
+    scope: {kind: 'future', project: 'some-name', recipe: 'some-name', definition: 'd'.repeat(64), args: 'a'.repeat(64), tree: null, runner_nonce: 'e'.repeat(64)},
     display: {recipe: {description: 'x', args: [], secrets: []}}};
-  showJob(recipeJob);
+  showJob(futureJob);
   assert.equal(at('jobband').textContent, 'UNKNOWN REQUEST');
   assert.equal(at('jobband').className, 'band unknown');
-  assert.equal(at('jobheading').textContent, 'A request of kind recipe');
+  assert.equal(at('jobheading').textContent, 'A request of kind future');
   assert.equal(at('jobapprove').textContent, 'Cannot approve here');
-  for (const id of ['jobband', 'jobheading', 'jobapprove']) assert.ok(!/apply/i.test(at(id).textContent), id);
+  for (const id of ['jobband', 'jobheading', 'jobapprove']) assert.ok(!/apply|run/i.test(at(id).textContent), id);
   // Once the hold is over, decline works and approve stays off.
   releasedGen = renderGen; releaseJobButtons();
   assert.equal(at('jobdecline').disabled, false);
   assert.equal(at('jobapprove').disabled, true);
-  await refused({...recipeJob, challenge: 'AAAA'}, 'a recipe job');
+  await refused({...futureJob, challenge: 'AAAA'}, 'a job of an unknown kind');
   // A known kind is as it was.
   showJob({id: 4, kind: 'apply', project: 'p', nonce: 'n', reason: 'r', match_code: 'M', expires: 0, scope: {kind: 'apply', project: 'p'}, display: {}});
   assert.equal(at('jobband').textContent, 'APPLY');
@@ -114,8 +116,7 @@ const withChallenge = async (job, bytes) => {
 
   let applyIndex = 0;
   for (const v of V.vectors) {
-    if (v.kind === 'recipe') continue; // recipes: M4 wires this
-    const bytes = v.kind === 'trust' ? trustBytes(v.scope, v.nonce) : applyBytes(v.scope, v.nonce);
+    const bytes = {trust: trustBytes, apply: applyBytes, recipe: recipeBytes}[v.kind](v.scope, v.nonce);
     assert.equal(bytes, v.bytes_to_sign, v.name);
     assert.equal(await sha(bytes), v.challenge_sha256_hex, v.name);
     if (v.kind === 'apply') {
@@ -427,6 +428,313 @@ fn page_rebuilds_trust_and_apply_bytes() {
         "the page's job verification failed under node:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// The page's recipe view: it rebuilds a recipe scope's bytes as the vectors
+/// have them, recomputes the arguments digest as the runner does, applies the
+/// daemon's display rules before it shows or signs, and signs only what it
+/// showed.
+const RECIPE_HARNESS: &str = r#"
+const assert = require('node:assert/strict');
+const sha = async s => {
+  const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+  return Array.from(new Uint8Array(d), b => b.toString(16).padStart(2, '0')).join('');
+};
+const refused = async (job, what) => {
+  try { await verifyJob(job); } catch (e) {
+    assert.equal(e.message, "the daemon's challenge does not match the request on screen", what);
+    return;
+  }
+  assert.fail('accepted: ' + what);
+};
+const withChallenge = async (job, bytes) => {
+  const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(bytes));
+  job.challenge = b64u.enc(d);
+  return job;
+};
+(async () => {
+  // Every recipe vector: the bytes, and the challenge in both spellings.
+  const recipeVectors = V.vectors.filter(v => v.kind === 'recipe');
+  assert.equal(recipeVectors.length, 2);
+  for (const v of recipeVectors) {
+    const bytes = recipeBytes(v.scope, v.nonce);
+    assert.equal(bytes, v.bytes_to_sign, v.name);
+    assert.equal(await sha(bytes), v.challenge_sha256_hex, v.name);
+    const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(bytes));
+    assert.equal(b64u.enc(d), v.challenge_base64url, v.name);
+    assert.ok(scopeWellFormed({kind: 'recipe', ...v.scope}), v.name);
+  }
+
+  // The arguments digest is the runner's, for every list the Rust side
+  // computed, including an empty list, an empty argument and bytes that are
+  // not ASCII (lengths are in bytes).
+  assert.ok(R.args.length >= 6);
+  for (const {list, digest} of R.args) assert.equal(await argsDigest(list), digest, JSON.stringify(list));
+
+  // The two character rules are the daemon's, code point by code point.
+  let ri = 0;
+  const unseenByRust = cp => {
+    while (ri < R.unseen.length && R.unseen[ri][1] < cp) ri += 1;
+    return ri < R.unseen.length && R.unseen[ri][0] <= cp;
+  };
+  let checked = 0;
+  for (let cp = 0; cp <= 0x10ffff; cp += 1) {
+    if (cp >= 0xd800 && cp <= 0xdfff) continue;
+    const ch = String.fromCodePoint(cp);
+    if (RECIPE_UNSEEN.test(ch) !== unseenByRust(cp)) assert.fail('unseen differs at U+' + cp.toString(16));
+    if (PLAIN_ASCII.test(ch) !== R.plain.includes(cp)) assert.fail('plain ASCII differs at U+' + cp.toString(16));
+    checked += 1;
+  }
+  assert.equal(checked, 0x110000 - 0x800);
+  assert.equal(R.plain.length, 95);
+
+  // A recipe job as the daemon's pending view carries it.
+  const v0 = recipeVectors.find(v => v.scope.tree === null);
+  const args = ['--name', 'stale-host', '--type', 'A'];
+  const mk = async (change) => {
+    const j = {id: 11, kind: 'recipe', project: v0.scope.recipe, nonce: v0.nonce, reason: 'r', match_code: 'M', expires: 0,
+      scope: {kind: 'recipe', ...v0.scope, args: await argsDigest(args)},
+      display: {recipe: {description: 'Rotate the example logs', args: [...args], secrets: ['dns-zone-token']}}};
+    if (change) await change(j);
+    return j;
+  };
+  const signed = async (change) => { const j = await mk(change); return withChallenge(j, recipeBytes(j.scope, j.nonce)); };
+
+  // It signs exactly the vector's bytes, with the arguments digest it
+  // computed itself from what is on screen.
+  const ok = await signed();
+  const bytes = await verifyJob(ok);
+  assert.equal(bytes, v0.bytes_to_sign.replace('args=' + v0.scope.args, 'args=' + await argsDigest(args)));
+  assert.ok(bytes.startsWith('shoephone-recipe-v1\nrecipe=rotate-logs\n'));
+  assert.ok(bytes.endsWith('\nnonce=' + v0.nonce + '\n'));
+  // No arguments and no secrets is a recipe too.
+  assert.ok(await verifyJob(await signed(async j => { j.display.recipe.args = []; j.display.recipe.secrets = []; j.scope.args = await argsDigest([]); })));
+  assert.ok(await verifyJob(await signed(j => { delete j.display.recipe.secrets; })));
+
+  // What is on screen must be what was signed.
+  await refused(await signed(j => { j.display.recipe.args[1] = 'other-host'; }), 'an argument changed');
+  await refused(await signed(j => { j.display.recipe.args.push('--force'); }), 'an argument added');
+  await refused(await signed(j => { j.display.recipe.args = ['--name stale-host', '--type', 'A']; }), 'two arguments joined');
+  await refused(await signed(j => { j.display.recipe.args.pop(); }), 'an argument dropped');
+  await refused(await signed(j => { delete j.display.recipe; }), 'no recipe display');
+  await refused(await signed(j => { j.display.recipe.args = 'x'; }), 'arguments not a list');
+  await refused(await signed(j => { j.display.recipe.args = [1, 2]; }), 'arguments not text');
+  await refused(await signed(j => { delete j.display.recipe.description; }), 'no description');
+  let j = await signed(); j.nonce = 'other'; await refused(j, 'nonce');
+  j = await signed(); j.challenge = 'AAAA'; await refused(j, 'challenge');
+  j = await signed(); j.kind = 'apply'; await refused(j, 'kind differs from scope');
+  j = await signed(); j.project = 'other-recipe'; await refused(j, 'name differs from scope');
+  await refused(await signed(j => { j.scope.recipe = 'bad name'; j.project = 'bad name'; }), 'name not a slug');
+  await refused(await signed(j => { j.scope.definition = 'D'.repeat(64); }), 'digest not lowercase hex');
+  await refused(await signed(j => { j.scope.runner_nonce = 'abc'; }), 'runner nonce not a digest');
+  // A scope that pins a source tree is not signed: the page shows no tree.
+  await refused(await signed(j => { j.scope.tree = 'c'.repeat(64); }), 'a pinned source tree');
+  // A recipe scope under another kind's name is not a recipe.
+  await refused(await signed(j => { j.scope.kind = 'future'; j.kind = 'future'; }), 'unknown kind');
+
+  // The display rules, applied here even though the bytes and the digest
+  // are consistent: the daemon letting such text through must not be enough.
+  const nbsp = String.fromCharCode(0xa0), bidi = String.fromCharCode(0x202e), vs = String.fromCharCode(0xfe0f);
+  const zwsp = String.fromCharCode(0x200b), e = String.fromCharCode(0xe9), cyr = String.fromCharCode(0x430);
+  for (const bad of ['stale' + nbsp + 'host', 'caf' + e, 'st' + cyr + 'le', 'a' + zwsp + 'b', 'a\tb', 'a\nb', bidi + 'tsoh', String.fromCharCode(0x7f)]) {
+    await refused(await signed(async j => { j.display.recipe.args[1] = bad; j.scope.args = await argsDigest(j.display.recipe.args); }), 'argument ' + JSON.stringify(bad));
+    await refused(await signed(j => { j.display.recipe.secrets = [bad]; }), 'secret name ' + JSON.stringify(bad));
+  }
+  await refused(await signed(j => { j.display.recipe.secrets = ['']; }), 'an empty secret name');
+  await refused(await signed(j => { j.display.recipe.secrets = ['k'.repeat(257)]; }), 'a secret name too long');
+  await refused(await signed(j => { j.display.recipe.secrets = Array(65).fill('k'); }), 'too many secret names');
+  await refused(await signed(async j => { j.display.recipe.args = Array(65).fill('a'); j.scope.args = await argsDigest(j.display.recipe.args); }), 'too many arguments');
+  await refused(await signed(async j => { j.display.recipe.args = ['a'.repeat(4097)]; j.scope.args = await argsDigest(j.display.recipe.args); }), 'an argument too long');
+  assert.ok(await verifyJob(await signed(async j => { j.display.recipe.args = ['a'.repeat(4096), '', ' lead', '~!@ {}']; j.scope.args = await argsDigest(j.display.recipe.args); })), 'every printable ASCII argument is allowed');
+  for (const bad of [nbsp, bidi, vs, zwsp, '\n', String.fromCharCode(0x3000), String.fromCharCode(0x2800), String.fromCodePoint(0xe0001)]) {
+    await refused(await signed(j => { j.display.recipe.description = 'Rotate' + bad + 'logs'; }), 'description ' + JSON.stringify(bad));
+  }
+  await refused(await signed(j => { j.display.recipe.description = 'x'.repeat(201); }), 'a description too long');
+  // Other letters are allowed in a description, as the daemon allows them.
+  assert.ok(await verifyJob(await signed(j => { j.display.recipe.description = 'Supprime un enregistrement, ' + e + 't' + e; })));
+
+  // What is shown. The band, the heading and the button say what it is.
+  const at = id => document.getElementById(id);
+  assert.deepEqual(jobLabels('recipe'), {band: 'RUN A COMMAND', cls: 'recipe', heading: 'Run the command ', approve: 'Run this command', button: 'ok'});
+  showJob(ok);
+  assert.equal(at('jobband').textContent, 'RUN A COMMAND');
+  assert.equal(at('jobband').className, 'band recipe');
+  assert.equal(at('jobheading').textContent, 'Run the command rotate-logs');
+  assert.equal(at('jobapprove').textContent, 'Run this command');
+  releasedGen = renderGen; releaseJobButtons();
+  assert.equal(at('jobapprove').disabled, false, 'a recipe can be approved once the hold is over');
+  assert.equal(at('jobdecline').disabled, false);
+  assert.equal(jobToSign(), ok);
+  showJob(null);
+
+  const realCreate = document.createElement;
+  const rec = () => ({className: '', textContent: '', children: [], append(...c) { this.children.push(...c); }});
+  const texts = n => [n.textContent, ...n.children.map(texts)].filter(t => t !== '').join('|');
+  const rendered = job => {
+    document.createElement = rec;
+    try { return renderRecipe(job).map(texts); } finally { document.createElement = realCreate; }
+  };
+  // Two parts, each under a heading in words. First what the page checked
+  // against the signed bytes: the name and each argument on its own line, in
+  // quotes, so where one ends is plain. Then, set apart, what only the
+  // daemon says: the description and the secret names, labeled as not
+  // covered by the signature.
+  const signedHead = 'Checked against what you sign', unsignedHead = 'From the daemon, not covered by your signature';
+  assert.equal(RECIPE_SIGNED, signedHead);
+  assert.equal(RECIPE_UNSIGNED, unsignedHead);
+  const note = 'This page cannot check the description or the secret names below against what you sign. Decide by the recipe name and the arguments above.';
+  const out = rendered(await signed(async j => { j.display.recipe.args = ['--name', 'two words', '', ' lead']; j.scope.args = await argsDigest(j.display.recipe.args); }));
+  assert.deepEqual(out, [
+    signedHead + '|recipe|rotate-logs|arguments, one per line (4)|"--name"|"two words"|""|" lead"|definition digest|' + v0.scope.definition.slice(0, 12) + '|source tree|none',
+    unsignedHead + '|' + note + '|description|Rotate the example logs|secrets the command receives (names only)|"dns-zone-token"',
+  ]);
+  // The label is there for every recipe job, with or without secrets, and
+  // the description and secret names are never in the checked part.
+  for (const change of [undefined, j => { j.display.recipe.secrets = []; }, j => { delete j.display.recipe.secrets; }]) {
+    const parts = rendered(await signed(change));
+    assert.equal(parts.length, 2);
+    assert.ok(parts[1].startsWith(unsignedHead + '|' + note + '|description|Rotate the example logs|'), parts[1]);
+    assert.ok(!parts[0].includes('Rotate the example logs') && !parts[0].includes('dns-zone-token') && !parts[0].includes('description'), parts[0]);
+    assert.ok(!parts[1].includes('--name') && !parts[1].includes('stale-host'), parts[1]);
+  }
+  // Review finding S-F1: two arguments that differ only in how many spaces
+  // they hold must not look alike. This harness has no layout engine, so it
+  // cannot see what a browser draws. It checks the three things that decide
+  // it: the text handed to the page differs; every argument and secret-name
+  // line carries the class `argline`; and the stylesheet gives that class
+  // `white-space: break-spaces` (every space kept as written) in a
+  // fixed-width font.
+  const liText = async list => {
+    document.createElement = rec;
+    try {
+      const nodes = renderRecipe(await signed(async j => { j.display.recipe.args = list; j.scope.args = await argsDigest(list); }));
+      const lines = [];
+      const walk = n => { if (n.className === 'argline') lines.push(n.textContent); n.children.forEach(walk); };
+      nodes.forEach(walk);
+      return lines;
+    } finally { document.createElement = realCreate; }
+  };
+  const one = await liText(['a b']), two = await liText(['a  b']);
+  assert.deepEqual(one, ['"a b"', '"dns-zone-token"']);
+  assert.deepEqual(two, ['"a  b"', '"dns-zone-token"'], 'the second space reaches the page, on an argline');
+  assert.notEqual(one[0], two[0]);
+  assert.deepEqual(await liText([' lead', 'trail  ']), ['" lead"', '"trail  "', '"dns-zone-token"']);
+  assert.ok(/\.job li\.argline \{[^}]*white-space: break-spaces;[^}]*font-family: ui-monospace/.test(CSS_TEXT), 'spaces are kept as written, in a fixed-width font');
+  // The distinction is a class with a border and the words, not a color.
+  document.createElement = rec;
+  let boxes;
+  try { boxes = renderRecipe(ok); } finally { document.createElement = realCreate; }
+  assert.deepEqual(boxes.map(n => n.className), ['signedpart', 'unsignedpart']);
+  assert.ok(/\.unsignedpart \{ border: 2px dashed/.test(CSS_TEXT));
+  const empty = rendered(await signed(async j => { j.display.recipe.args = []; j.display.recipe.secrets = []; j.scope.args = await argsDigest([]); }));
+  assert.ok(empty[0].includes('|arguments, one per line (0)|no arguments|'), empty[0]);
+  assert.ok(empty[1].endsWith('|secrets the command receives (names only)|none'), empty[1]);
+  // Text that breaks a rule is shown as escapes under a warning that says
+  // not to approve, never as it would have been read.
+  const bs = String.fromCharCode(92);
+  const hostile = rendered(await signed(j => {
+    j.display.recipe.args = ['st' + cyr + 'le', 'a' + nbsp + 'b', bs + 'u0430'];
+    j.display.recipe.description = 'Rotate' + nbsp + 'logs' + bidi;
+    j.display.recipe.secrets = ['k' + zwsp];
+  }));
+  assert.ok(hostile[0].startsWith('This request cannot be approved here. Do not approve.|'), hostile[0]);
+  assert.ok(hostile[0].includes('description') && hostile[0].includes('argument list') && hostile[0].includes('secret name'), hostile[0]);
+  assert.ok(hostile[1].includes('|arguments, one per line (3)|"st' + bs + 'u0430le"|"a' + bs + 'u00a0b"|"' + bs + bs + 'u0430"|'), hostile[1]);
+  assert.ok(hostile[2].includes('|description|Rotate' + bs + 'u00a0logs' + bs + 'u202e|'), hostile[2]);
+  assert.ok(hostile[2].endsWith('|secrets the command receives (names only)|"k' + bs + 'u200b"'), hostile[2]);
+  for (const line of hostile) for (const c of [cyr, nbsp, bidi, zwsp]) assert.ok(!line.includes(c), 'raw character shown: ' + JSON.stringify(line));
+  const treed = rendered(await signed(j => { j.scope.tree = 'c'.repeat(64); }));
+  assert.ok(treed[0].includes('pins a source tree'), treed[0]);
+  assert.deepEqual(rendered(await signed(j => { delete j.display.recipe; })), ['This request cannot be approved here. Do not approve.|The daemon sent nothing to show for this command.']);
+  // A header that disagrees with the scope is called out, as for the others.
+  const body = [];
+  at('jobbody').replaceChildren = (...nodes) => { body.length = 0; body.push(...nodes); };
+  document.createElement = rec;
+  try { showJob(await signed(j => { j.project = 'other-recipe'; })); } finally { document.createElement = realCreate; }
+  assert.equal(body[0].textContent, 'The request header disagrees with the signed scope. Do not approve.');
+  console.log('recipe harness ok');
+})().catch(e => { console.error(e); process.exit(1); });
+"#;
+
+/// What the page's rules are compared with: the runner's arguments digest
+/// for a handful of lists, and every code point the daemon's two character
+/// rules name.
+fn rust_side() -> String {
+    use shoephone::runner::recipe::args_digest;
+    use shoephone::text::{plain_ascii, readable, unseen};
+    let lists: Vec<Vec<&str>> = vec![
+        vec![],
+        vec![""],
+        vec!["", ""],
+        vec!["--name", "old-host", "--type", "TXT"],
+        vec!["two words", " lead", "trail "],
+        vec!["a\nb", "5:abcde"],
+        vec!["caf\u{e9}", "\u{4e2d}\u{6587}", "\u{1f600}"],
+    ];
+    let args: Vec<serde_json::Value> = lists
+        .iter()
+        .map(|list| {
+            let owned: Vec<String> = list.iter().map(|a| a.to_string()).collect();
+            serde_json::json!({ "list": owned, "digest": args_digest(&owned) })
+        })
+        .collect();
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    let mut plain = Vec::new();
+    for cp in 0..=0x10ffff_u32 {
+        let Some(c) = char::from_u32(cp) else {
+            continue;
+        };
+        // `readable` is `unseen` over every character; hold the two together.
+        assert_eq!(readable(&c.to_string(), 1), !unseen(c), "U+{cp:x}");
+        if unseen(c) {
+            match ranges.last_mut() {
+                Some((_, end)) if *end + 1 == cp => *end = cp,
+                _ => ranges.push((cp, cp)),
+            }
+        }
+        if plain_ascii(&c.to_string(), 4) {
+            plain.push(cp);
+        }
+    }
+    serde_json::json!({ "args": args, "unseen": ranges, "plain": plain }).to_string()
+}
+
+#[test]
+fn page_shows_and_signs_a_recipe() {
+    let script = inline_script(PAGE);
+    let vectors = include_str!("fixtures/job-scope-vectors.json");
+    let rust = rust_side();
+    // The page's stylesheet, for the one check that the unsigned part is
+    // set apart by a border and not by a color alone.
+    let css = serde_json::to_string(PAGE.split("</style>").next().unwrap()).unwrap();
+    let program = format!(
+        "{NODE_PRELUDE}\n{script}\nconst V = {vectors};\nconst R = {rust};\nconst CSS_TEXT = {css};\n{RECIPE_HARNESS}\n"
+    );
+    let mut child = match Command::new("node")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!(
+                "skipping: node is not runnable ({e}); the page's recipe view was not checked"
+            );
+            return;
+        }
+    };
+    let mut stdin = child.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || stdin.write_all(program.as_bytes()).unwrap());
+    let out = child.wait_with_output().unwrap();
+    writer.join().unwrap();
+    assert!(
+        out.status.success(),
+        "the page's recipe view failed under node:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("recipe harness ok"));
 }
 
 #[test]

@@ -1,0 +1,1300 @@
+// SPDX-FileCopyrightText: 2026 Curtis Galloway
+// SPDX-License-Identifier: Apache-2.0
+//! Recipe jobs end to end through the real runner loop: the real daemon
+//! (with test hooks), the runner in-process with no sandbox, a shell script
+//! as the recipe's program, and approvals through `/api/test/approve_job`.
+//! `tests/recipe_jobs.rs` plays the runner by hand; here nothing does.
+//!
+//! Also here: what a runner with no recipes does (nothing new), and what a
+//! runner with recipes does beside a daemon that does not know them.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use axum::body::{Body, Bytes};
+use axum::extract::{Request, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use serde_json::{Value, json};
+use shoephone::api::{ApplyBody, CATALOG_HEADER, TrustBody};
+use shoephone::client::Client;
+use shoephone::config::Config;
+use shoephone::runner::client::Fault;
+use shoephone::runner::config::{ProjectConfig, RecipeConfig, RunnerConfig, Source};
+use shoephone::runner::exec;
+use shoephone::runner::journal::{Journal, Unfinished};
+use shoephone::runner::run::Runner;
+use shoephone::runner::state::ProjectPaths;
+use shoephone::runner_auth;
+use ssh_key::{LineEnding, PrivateKey};
+
+use common::*;
+
+const FAKE_TERRAFORM: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/fake-terraform.sh"
+);
+const CREATE_ONLY: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/plan/create_only.json"
+);
+const SCHEMA: &str = "[variables.region]\ntype = \"string\"\npattern = \"[a-z]+\"\n";
+const RECIPE: &str = "dns-record-delete";
+
+/// The recipe's program. It records that it ran, its arguments and the
+/// secret it was given, prints a line (which must reach the log and nothing
+/// else), and writes two result fields: one that fits, and one whose value
+/// holds a no-break space, which the runner must drop.
+const TOOL: &str = "#!/bin/sh\n\
+printf 'call\\n' >> \"$RECORD\"\n\
+for a in \"$@\"; do printf 'arg:%s\\n' \"$a\" >> \"$RECORD\"; done\n\
+printf 'token:%s\\n' \"$DNS_TOKEN\" >> \"$RECORD\"\n\
+printf 'PRINTED-BY-THE-COMMAND\\n'\n\
+if [ -n \"$FAIL\" ]; then exit \"$FAIL\"; fi\n\
+printf 'record_id=abc123\\n' >&3\n\
+printf 'note=QQQ\\302\\240ZZZ\\n' >&3\n";
+
+struct Fx {
+    root: PathBuf,
+    /// The daemon itself, whatever the runner is pointed at.
+    base: String,
+    client: Arc<Client>,
+    cfg: RunnerConfig,
+    key: PrivateKey,
+    _daemon: Arc<shoephone::server::Daemon>,
+}
+
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
+/// The daemon's configuration: the project `web` on runner `r1`, and, when
+/// asked, the recipe on the same runner.
+fn daemon_config(dir: &Path, key: &PrivateKey, recipes: bool) -> Config {
+    let ca_key = dir.join("user_ca");
+    if !ca_key.exists() {
+        shoephone::ca::UserCa::generate("test CA")
+            .unwrap()
+            .write_openssh_file(&ca_key)
+            .unwrap();
+    }
+    let mut config = test_config(dir, &ca_key, None, &[("web", "r1")], &[("r1", key)]);
+    if recipes {
+        config.recipes.insert(
+            RECIPE.to_owned(),
+            shoephone::config::RecipeConfig {
+                runner: "r1".into(),
+                parallel: false,
+            },
+        );
+    }
+    config
+}
+
+/// The runner's `[recipes.dns-record-delete]` table. `more_env` is further
+/// lines for its `[env]` table.
+fn recipe_table(root: &Path, more_env: &str) -> RecipeConfig {
+    let text = format!(
+        "description = \"Delete one DNS record in the example zone\"\n\
+         program = {program:?}\n\
+         args = [\"--name\", \"{{name}}\", \"--type\", \"{{type}}\"]\n\
+         user = \"recipe-dns\"\n\
+         timeout_minutes = 2\n\
+         [params]\n\
+         name = {{ type = \"string\", pattern = \"^[a-z0-9-]{{1,40}}$\" }}\n\
+         type = {{ type = \"string\", one_of = [\"A\", \"AAAA\", \"CNAME\", \"TXT\"] }}\n\
+         [env]\n\
+         DNS_TOKEN = {{ secret = \"dns-zone-token\" }}\n\
+         RECORD = {{ value = {record:?} }}\n\
+         {more_env}\
+         [result]\n\
+         record_id = {{ pattern = \"^[a-z0-9]{{6}}$\" }}\n\
+         note = {{ pattern = \".*\" }}\n",
+        program = root.join("tool").display().to_string(),
+        record = root.join("recipe-record").display().to_string(),
+    );
+    toml::from_str(&text).unwrap()
+}
+
+impl Fx {
+    /// A daemon and a runner configuration. `daemon_recipes` and
+    /// `runner_recipes` say which side has the recipe configured.
+    async fn new(name: &str, daemon_recipes: bool, runner_recipes: bool) -> Fx {
+        let root = scratch(&format!("recipes-{name}"));
+        let key = runner_key();
+        let daemon_dir = root.join("daemon");
+        std::fs::create_dir_all(&daemon_dir).unwrap();
+        let (client, daemon) = start_config(daemon_config(&daemon_dir, &key, daemon_recipes)).await;
+        let key_file = root.join("runner.key");
+        key.write_openssh_file(&key_file, LineEnding::LF).unwrap();
+        std::fs::create_dir_all(root.join("plugins/registry/p")).unwrap();
+        std::fs::write(root.join("plugins/registry/p/provider"), b"provider v1").unwrap();
+        write_tool(&root, TOOL);
+        // A secret command that notes each call, so a test can tell whether
+        // a secret was resolved at all.
+        std::fs::write(
+            root.join("secret.sh"),
+            format!(
+                "printf '%s\\n' \"$1\" >> '{}'\nprintf 'value-of-%s\\n' \"$1\"\n",
+                root.join("secret-calls").display()
+            ),
+        )
+        .unwrap();
+        let mut env = BTreeMap::new();
+        env.insert(
+            "FAKE_TERRAFORM_RECORD".to_string(),
+            Source::Value(root.join("record").display().to_string()),
+        );
+        env.insert(
+            "FAKE_TERRAFORM_SHOW".to_string(),
+            Source::Value(CREATE_ONLY.to_string()),
+        );
+        let mut projects = BTreeMap::new();
+        projects.insert(
+            "web".to_string(),
+            ProjectConfig {
+                path: "infra".into(),
+                terraform_version: "1.9.8".into(),
+                backend_config: BTreeMap::new(),
+                env,
+                variables: BTreeMap::new(),
+                schema_file: "shoephone-schema.toml".into(),
+            },
+        );
+        let mut recipes = BTreeMap::new();
+        if runner_recipes {
+            recipes.insert(RECIPE.to_string(), recipe_table(&root, ""));
+        }
+        let cfg = RunnerConfig {
+            name: "r1".into(),
+            daemon: client.base().to_owned(),
+            key: key_file,
+            state_dir: root.join("state"),
+            log_dir: root.join("logs"),
+            log_days: 30,
+            terraform: FAKE_TERRAFORM.into(),
+            plugin_dir: root.join("plugins"),
+            bwrap: "/usr/bin/bwrap".into(),
+            review_user: "shoephone-review".into(),
+            terraform_user: "shoephone-terraform".into(),
+            secret_command: vec![
+                "/bin/sh".into(),
+                root.join("secret.sh").display().to_string(),
+            ],
+            secret_env: Vec::new(),
+            terraform_timeout_minutes: 1,
+            projects,
+            recipes,
+        };
+        exec::test_hooks_run_without_sandbox();
+        Fx {
+            root,
+            base: client.base().to_owned(),
+            client: Arc::new(client),
+            cfg,
+            key,
+            _daemon: daemon,
+        }
+    }
+
+    /// A fresh runner over this fixture's state, started up.
+    async fn runner(&self) -> Runner {
+        let cfg = self.cfg.clone();
+        blocking(move || {
+            let mut r = Runner::new(cfg).unwrap();
+            r.startup().unwrap();
+            r
+        })
+        .await
+    }
+
+    async fn get(&self, path: &str) -> Value {
+        let url = format!("{}{path}", self.base);
+        blocking(move || {
+            agent()
+                .get(&url)
+                .call()
+                .unwrap()
+                .into_body()
+                .read_json::<Value>()
+                .unwrap()
+        })
+        .await
+    }
+
+    /// `POST /api/run`, as an agent's machine sends it. Returns the HTTP
+    /// status and the answer.
+    async fn run(&self, params: &str) -> (u16, Value) {
+        let url = format!("{}/api/run", self.base);
+        let body = json!({
+            "recipe": RECIPE,
+            "params": params,
+            "reason": "runner recipe test: remove a stale record",
+            "requester": "test",
+        });
+        blocking(move || {
+            let resp = agent().post(&url).send_json(body).unwrap();
+            let http = resp.status().as_u16();
+            (http, resp.into_body().read_json::<Value>().unwrap())
+        })
+        .await
+    }
+
+    /// File a recipe request that must be accepted; returns its id.
+    async fn filed(&self, params: &str) -> u64 {
+        let (http, v) = self.run(params).await;
+        assert_eq!(http, 200, "{v}");
+        v["id"].as_u64().unwrap()
+    }
+
+    async fn status(&self, id: u64) -> Value {
+        self.get(&format!("/api/job/{id}")).await
+    }
+
+    async fn approve(&self, id: u64) {
+        let url = format!("{}/api/test/approve_job", self.base);
+        blocking(move || {
+            let resp = agent().post(&url).send_json(json!({ "id": id })).unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+        })
+        .await;
+    }
+
+    /// The ledger kinds recorded for job `id`, oldest first.
+    async fn ledger_kinds(&self, id: u64) -> Vec<String> {
+        let ledger = self.get("/api/ledger?limit=500").await;
+        let mut lines: Vec<(u64, String)> = ledger
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["id"].as_u64() == Some(id))
+            .map(|e| {
+                (
+                    e["seq"].as_u64().unwrap(),
+                    e["kind"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        lines.sort();
+        lines.into_iter().map(|(_, kind)| kind).collect()
+    }
+
+    /// The names `GET /api/recipes` lists.
+    async fn listed(&self) -> Vec<String> {
+        self.get("/api/recipes").await["recipes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    /// What the recipe's program recorded: one line per fact.
+    fn recipe_record(&self) -> String {
+        std::fs::read_to_string(self.root.join("recipe-record")).unwrap_or_default()
+    }
+
+    fn secret_calls(&self) -> String {
+        std::fs::read_to_string(self.root.join("secret-calls")).unwrap_or_default()
+    }
+
+    fn recipe_journal(&self) -> Journal {
+        Journal::new(&ProjectPaths::for_recipe(&self.cfg.state_dir, RECIPE).unwrap())
+    }
+
+    fn recipe_log(&self, id: u64) -> String {
+        std::fs::read_to_string(self.cfg.log_dir.join(RECIPE).join(format!("{id}.log")))
+            .unwrap_or_default()
+    }
+
+    fn assert_no_job_dirs(&self) {
+        let left: Vec<_> = std::fs::read_dir(self.cfg.state_dir.join("jobs"))
+            .map(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).collect())
+            .unwrap_or_default();
+        assert!(left.is_empty(), "job directories left: {left:?}");
+    }
+
+    /// Whether the answer to a signed poll as `r1` carries the catalog
+    /// header, that is, whether the daemon is asking for a catalog. The poll
+    /// is sent by the test and not by the runner under test.
+    async fn daemon_wants_a_catalog(&self) -> bool {
+        let (base, key) = (self.base.clone(), self.key.clone());
+        blocking(move || {
+            let (path, body) = ("/api/runner/poll", b"{}");
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let nonce = format!(
+                "probe-{ts}-{}",
+                ssh_key::rand_core::RngCore::next_u64(&mut ssh_key::rand_core::OsRng)
+            );
+            let msg = runner_auth::canonical("POST", path, body, None, ts, &nonce);
+            let sig = runner_auth::sign(&key, &msg).unwrap();
+            let resp = agent()
+                .post(format!("{base}{path}"))
+                .header(runner_auth::RUNNER_HEADER, "r1")
+                .header(runner_auth::SIGNATURE_HEADER, sig)
+                .header("shoephone-runner-timestamp", ts.to_string())
+                .header("shoephone-runner-nonce", nonce)
+                .send(&body[..])
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+            resp.headers().get(CATALOG_HEADER).is_some()
+        })
+        .await
+    }
+
+    async fn trust(&self) -> u64 {
+        let files = [
+            (
+                "infra/main.tf",
+                "variable \"region\" {}\nresource \"null_resource\" \"c\" {}\n",
+            ),
+            ("infra/shoephone-schema.toml", SCHEMA),
+        ];
+        let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut tar = tar::Builder::new(gz);
+        for (path, content) in files {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(content.len() as u64);
+            h.set_mode(0o644);
+            h.set_entry_type(tar::EntryType::Regular);
+            h.set_cksum();
+            tar.append_data(&mut h, path, content.as_bytes()).unwrap();
+        }
+        let archive = tar.into_inner().unwrap().finish().unwrap();
+        let body = TrustBody {
+            project: "web".into(),
+            archive: STANDARD.encode(archive),
+            reason: "runner recipe test: trust".into(),
+            requester: "test".into(),
+            context: None,
+        };
+        let c = self.client.clone();
+        blocking(move || c.trust(&body)).await.unwrap().id
+    }
+
+    /// A trust and then an apply, each driven to its end through `runner`:
+    /// the existing service, start to finish.
+    async fn trust_then_apply(&self, runner: Runner) -> Runner {
+        let id = self.trust().await;
+        let runner = step(runner).await;
+        assert_eq!(self.status(id).await["state"], "waiting");
+        self.approve(id).await;
+        let runner = step(runner).await;
+        assert_eq!(self.status(id).await["result"], "trusted");
+
+        let body = ApplyBody {
+            project: "web".into(),
+            manifest: r#"{"region":"west"}"#.into(),
+            allow_destroy: false,
+            reason: "runner recipe test: apply".into(),
+            requester: "test".into(),
+            context: None,
+        };
+        let c = self.client.clone();
+        let id = blocking(move || c.apply(&body)).await.unwrap().id;
+        let runner = step(runner).await;
+        assert_eq!(self.status(id).await["state"], "waiting");
+        self.approve(id).await;
+        let runner = step(runner).await;
+        let st = self.status(id).await;
+        assert_eq!(st["result"], "applied", "{st}");
+        let record = std::fs::read_to_string(self.root.join("record")).unwrap();
+        assert_eq!(record.matches("arg:apply").count(), 1, "{record}");
+        runner
+    }
+}
+
+fn write_tool(root: &Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let tool = root.join("tool");
+    std::fs::write(&tool, text).unwrap();
+    std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// One pass of the loop.
+async fn step(mut runner: Runner) -> Runner {
+    blocking(move || {
+        runner.step().unwrap();
+        runner
+    })
+    .await
+}
+
+/// One pass of the loop, returning what it returned.
+async fn try_step(mut runner: Runner) -> (Runner, Result<(), String>) {
+    blocking(move || {
+        let r = runner.step();
+        (runner, r)
+    })
+    .await
+}
+
+const PARAMS: &str = "name=stale-host\ntype=A\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recipe_runs_from_request_to_ran_and_the_declared_field_arrives() {
+    let fx = Fx::new("e2e", true, true).await;
+    // Before the runner starts nothing can be asked for: no catalog.
+    assert!(fx.listed().await.is_empty());
+    let (http, refused) = fx.run(PARAMS).await;
+    assert_eq!(
+        (http, refused["code"].as_str()),
+        (409, Some("recipe_unavailable"))
+    );
+
+    // The runner uploads its catalog at start, and the recipe is listed
+    // with what the runner's configuration says and no secret.
+    let runner = fx.runner().await;
+    let recipes = fx.get("/api/recipes").await;
+    let listed = &recipes["recipes"][0];
+    assert_eq!(listed["name"], RECIPE);
+    assert_eq!(
+        listed["description"],
+        "Delete one DNS record in the example zone"
+    );
+    assert_eq!(
+        listed["timeout_minutes"], 2,
+        "B14: the timeout is in the catalog"
+    );
+    assert_eq!(listed["params"][0]["name"], "name");
+    assert_eq!(
+        listed["params"][1]["one_of"],
+        json!(["A", "AAAA", "CNAME", "TXT"])
+    );
+    let text = recipes.to_string();
+    for absent in [
+        "dns-zone-token",
+        "DNS_TOKEN",
+        "value-of",
+        "/tool",
+        "recipe-dns",
+    ] {
+        assert!(
+            !text.contains(absent),
+            "{absent} in the recipe list: {text}"
+        );
+    }
+    assert!(!fx.daemon_wants_a_catalog().await);
+
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    let st = fx.status(id).await;
+    assert_eq!(st["state"], "waiting", "{st}");
+    assert_eq!(fx.recipe_record(), "", "nothing runs before the approval");
+    assert_eq!(
+        fx.secret_calls(),
+        "",
+        "no secret is resolved before the claim"
+    );
+
+    // What the approver is shown: the rendered arguments, whose digest is
+    // the signed one, the description and the secret's name.
+    let job = fx.get("/api/pending").await["job"].clone();
+    assert_eq!(job["id"], json!(id));
+    assert_eq!(job["kind"], "recipe");
+    assert_eq!(job["scope"]["recipe"], RECIPE);
+    assert_eq!(job["scope"]["tree"], Value::Null);
+    let shown = &job["display"]["recipe"];
+    assert_eq!(
+        shown["args"],
+        json!(["--name", "stale-host", "--type", "A"])
+    );
+    assert_eq!(
+        shown["description"],
+        "Delete one DNS record in the example zone"
+    );
+    assert_eq!(shown["secrets"], json!(["dns-zone-token"]));
+    let args: Vec<String> = serde_json::from_value(shown["args"].clone()).unwrap();
+    assert_eq!(
+        job["scope"]["args"],
+        json!(shoephone::runner::recipe::args_digest(&args))
+    );
+    assert_eq!(job["scope"]["runner_nonce"].as_str().unwrap().len(), 64);
+
+    fx.approve(id).await;
+    let _runner = step(runner).await;
+    let st = fx.status(id).await;
+    assert_eq!(st["state"], "done", "{st}");
+    assert_eq!(st["result"], "ran", "{st}");
+    assert_eq!(st["run"]["exit_status"], 0);
+    assert!(st["run"]["duration_ms"].is_u64());
+    // The declared field that fits arrives. The one whose value holds a
+    // no-break space is dropped by the runner, so the finish was accepted
+    // (B20): the daemon would have refused the whole report for it.
+    assert_eq!(st["run"]["fields"], json!({ "record_id": "abc123" }));
+
+    // The command ran once, with the approved arguments and the secret.
+    assert_eq!(
+        fx.recipe_record(),
+        "call\narg:--name\narg:stale-host\narg:--type\narg:A\ntoken:value-of-dns-zone-token\n"
+    );
+    assert_eq!(
+        fx.secret_calls(),
+        "dns-zone-token\n",
+        "resolved once, after the claim"
+    );
+    // What it printed is in the runner's log and in nothing the agent or
+    // the ledger can read.
+    assert!(fx.recipe_log(id).contains("PRINTED-BY-THE-COMMAND"));
+    let ledger = fx.get("/api/ledger?limit=500").await.to_string();
+    for text in [st.to_string(), ledger] {
+        for absent in ["PRINTED-BY-THE-COMMAND", "value-of", "stale-host", "QQQ"] {
+            assert!(!text.contains(absent), "{absent} in {text}");
+        }
+    }
+    assert_eq!(
+        fx.ledger_kinds(id).await,
+        [
+            "recipe_requested",
+            "recipe_started",
+            "recipe_waiting",
+            "job_approved",
+            "recipe_ran"
+        ]
+    );
+    // Nothing is left open or behind.
+    assert_eq!(fx.recipe_journal().unfinished().unwrap(), None);
+    assert!(
+        fx.cfg
+            .state_dir
+            .join("recipes")
+            .join(RECIPE)
+            .join("journal.json")
+            .is_file(),
+        "the recipe's journal is its own"
+    );
+    assert!(!fx.cfg.state_dir.join("projects").join(RECIPE).exists());
+    fx.assert_no_job_dirs();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bad_parameter_ends_refused_with_no_strike() {
+    let fx = Fx::new("badparam", true, true).await;
+    let mut runner = fx.runner().await;
+    // Each is refused by the runner before anyone is asked, names the
+    // parameter and never the value, and costs nothing: the next request
+    // is filed at once.
+    // Four requests, and a fifth below: the hourly cap is six.
+    let cases = [
+        (
+            "name=NOT_ALLOWED\ntype=A\n",
+            "param_constraint",
+            json!(["name"]),
+        ),
+        ("name=stale-host\n", "param_missing", json!(["type"])),
+        (
+            "name=stale-host\ntype=A\nextra=1\n",
+            "param_unknown",
+            json!(["extra"]),
+        ),
+        (
+            "name=stale-host\nname=other\ntype=A\n",
+            "param_duplicate",
+            json!(["name"]),
+        ),
+    ];
+    for (params, category, names) in cases {
+        let id = fx.filed(params).await;
+        runner = step(runner).await;
+        let st = fx.status(id).await;
+        assert_eq!(st["state"], "done", "{params:?}: {st}");
+        assert_eq!(st["result"], "refused", "{params:?}: {st}");
+        assert_eq!(st["failure"]["category"], category, "{params:?}");
+        assert_eq!(st["failure"]["addresses"], names, "{params:?}");
+        assert_eq!(st["failure"]["detail"], Value::Null, "{params:?}");
+        assert!(!st.to_string().contains("NOT_ALLOWED"), "{st}");
+        assert_eq!(
+            fx.ledger_kinds(id).await,
+            ["recipe_requested", "recipe_started", "plan_refused"],
+            "the approver was never asked"
+        );
+    }
+    assert_eq!(fx.recipe_record(), "", "nothing ran");
+    assert_eq!(fx.secret_calls(), "", "no secret was resolved");
+    fx.assert_no_job_dirs();
+    // No strike: a good request goes straight through to the approver.
+    let id = fx.filed(PARAMS).await;
+    let _runner = step(runner).await;
+    assert_eq!(fx.status(id).await["state"], "waiting");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_argument_that_is_not_printable_ascii_is_refused_by_the_runner() {
+    let mut fx = Fx::new("ascii", true, true).await;
+    // A recipe whose parameter takes any text.
+    let mut table = recipe_table(&fx.root, "");
+    table.params.get_mut("name").unwrap().pattern = Some(".*".into());
+    fx.cfg.recipes.insert(RECIPE.to_string(), table);
+    let runner = fx.runner().await;
+    let id = fx.filed("name=caf\u{e9}\ntype=A\n").await;
+    let runner = step(runner).await;
+    let st = fx.status(id).await;
+    // The runner's own refusal, by name, and not the daemon refusing the
+    // display (which would read `submit_refused`).
+    assert_eq!(st["result"], "refused", "{st}");
+    assert_eq!(st["failure"]["category"], "param_not_ascii");
+    assert_eq!(st["failure"]["addresses"], json!(["name"]));
+    assert!(!st.to_string().contains("caf"), "{st}");
+    // No strike.
+    let id = fx.filed(PARAMS).await;
+    let _runner = step(runner).await;
+    assert_eq!(fx.status(id).await["state"], "waiting");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_definition_changed_between_submit_and_claim_runs_nothing() {
+    let fx = Fx::new("changed", true, true).await;
+    let runner = fx.runner().await;
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    assert_eq!(fx.status(id).await["state"], "waiting");
+    fx.approve(id).await;
+    // The program is replaced after the approver signed its digest.
+    write_tool(&fx.root, "#!/bin/sh\nprintf 'REPLACED\\n' >> \"$RECORD\"\n");
+    let _runner = step(runner).await;
+    let st = fx.status(id).await;
+    assert_eq!(st["state"], "done", "{st}");
+    assert_eq!(st["result"], "recipe_failed", "{st}");
+    assert_eq!(st["failure"]["category"], "recipe_changed");
+    assert_eq!(st["failure"]["addresses"], json!([]));
+    assert_eq!(st["failure"]["detail"], Value::Null);
+    assert!(st.get("run").is_none(), "nothing was started: {st}");
+    assert_eq!(fx.recipe_record(), "", "neither program ran");
+    // B9: refused at the claim, before any secret is resolved.
+    assert_eq!(fx.secret_calls(), "");
+    assert_eq!(
+        fx.ledger_kinds(id).await,
+        [
+            "recipe_requested",
+            "recipe_started",
+            "recipe_waiting",
+            "job_approved",
+            "recipe_failed"
+        ]
+    );
+    assert_eq!(fx.recipe_journal().unfinished().unwrap(), None);
+    fx.assert_no_job_dirs();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_that_fails_reports_its_status_and_no_field() {
+    let mut fx = Fx::new("fails", true, true).await;
+    fx.cfg.recipes.insert(
+        RECIPE.to_string(),
+        recipe_table(&fx.root, "FAIL = { value = \"7\" }\n"),
+    );
+    let runner = fx.runner().await;
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    fx.approve(id).await;
+    let _runner = step(runner).await;
+    let st = fx.status(id).await;
+    assert_eq!(st["result"], "recipe_failed", "{st}");
+    assert_eq!(st["failure"]["category"], "exit_status");
+    assert_eq!(st["failure"]["detail"], "7");
+    assert_eq!(st["failure"]["addresses"], json!([]));
+    assert_eq!(st["run"]["exit_status"], 7);
+    assert_eq!(st["run"]["fields"], json!({}));
+    assert_eq!(fx.recipe_record().matches("call\n").count(), 1);
+    assert!(!st.to_string().contains("PRINTED-BY-THE-COMMAND"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lost_claim_reply_still_runs_the_recipe_exactly_once() {
+    let fx = Fx::new("lostclaim", true, true).await;
+    let runner = fx.runner().await;
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    fx.approve(id).await;
+    runner.test_hooks_fault("/api/runner/claim", Fault::LoseReply);
+    let (runner, r) = try_step(runner).await;
+    assert!(r.is_err(), "the lost reply is an error to back off on");
+    assert_eq!(fx.status(id).await["state"], "claimed");
+    assert_eq!(
+        fx.recipe_record(),
+        "",
+        "not run on a claim it cannot confirm"
+    );
+    assert_eq!(
+        fx.recipe_journal().unfinished().unwrap(),
+        Some(Unfinished::Claimed {
+            job: id,
+            kind: "recipe".into()
+        }),
+        "the claim is journaled before it is sent"
+    );
+    let _runner = step(runner).await;
+    let st = fx.status(id).await;
+    assert_eq!(st["result"], "ran", "{st}");
+    assert_eq!(fx.recipe_record().matches("call\n").count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_cut_off_before_finish_is_resent_at_startup_with_its_fields() {
+    let fx = Fx::new("resend", true, true).await;
+    let runner = fx.runner().await;
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    fx.approve(id).await;
+    runner.test_hooks_fault("/api/runner/finish", Fault::Unreachable);
+    let (runner, r) = try_step(runner).await;
+    assert!(r.is_err());
+    // The command ran; the runner dies with the result unsent.
+    drop(runner);
+    assert_eq!(fx.status(id).await["state"], "claimed");
+    let journal = fx.recipe_journal();
+    assert_eq!(
+        journal.unfinished().unwrap(),
+        Some(Unfinished::Reporting {
+            job: id,
+            result: "ran".into(),
+            failure: None,
+        })
+    );
+    assert_eq!(
+        journal.reported_run().unwrap().unwrap().fields["record_id"],
+        "abc123",
+        "the run report is journaled with the result"
+    );
+
+    let _runner = fx.runner().await;
+    let st = fx.status(id).await;
+    assert_eq!(st["result"], "ran", "{st}");
+    assert_eq!(st["run"]["fields"], json!({ "record_id": "abc123" }));
+    assert_eq!(
+        fx.recipe_record().matches("call\n").count(),
+        1,
+        "delivered again, not run again"
+    );
+    assert_eq!(journal.unfinished().unwrap(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restart_reports_each_open_recipe_claim_and_runs_nothing() {
+    let fx = Fx::new("restart", true, true).await;
+    // An approval with the runner gone: it restarted after the submit.
+    let runner = fx.runner().await;
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    fx.approve(id).await;
+    drop(runner);
+    let runner = fx.runner().await;
+    let runner = step(runner).await;
+    let st = fx.status(id).await;
+    assert_eq!(st["result"], "recipe_failed", "{st}");
+    assert_eq!(st["failure"]["category"], "plan_lost");
+    assert_eq!(fx.recipe_record(), "", "nothing ran");
+    drop(runner);
+
+    // A claim journaled and nothing started: a failed run that ran nothing.
+    let id = fx.filed(PARAMS).await;
+    let runner = fx.runner().await;
+    let runner = step(runner).await;
+    fx.approve(id).await;
+    runner.test_hooks_fault("/api/runner/claim", Fault::LoseReply);
+    let (runner, r) = try_step(runner).await;
+    assert!(r.is_err());
+    drop(runner);
+    assert_eq!(fx.status(id).await["state"], "claimed");
+    let _runner = fx.runner().await;
+    let st = fx.status(id).await;
+    assert_eq!(st["result"], "recipe_failed", "{st}");
+    assert_eq!(st["failure"]["category"], "runner_restarted");
+    assert_eq!(fx.recipe_record(), "", "nothing ran");
+    assert_eq!(fx.recipe_journal().unfinished().unwrap(), None);
+
+    // A command that started and never returned: nobody can say what it
+    // did, so the outcome is unknown. The daemon gets a ledger line for it
+    // even for a job it does not know.
+    fx.recipe_journal().claim(9_999, "recipe").unwrap();
+    fx.recipe_journal().begin_recipe(9_999).unwrap();
+    let _runner = fx.runner().await;
+    assert_eq!(fx.recipe_journal().unfinished().unwrap(), None);
+    let ledger = fx.get("/api/ledger?limit=500").await;
+    assert!(
+        ledger
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "outcome_unknown" && e["id"] == json!(9_999)),
+        "{ledger}"
+    );
+    assert_eq!(fx.recipe_record(), "", "nothing was run again");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trust_and_apply_run_beside_a_configured_recipe() {
+    // Rollout rule 5's other half: with recipes configured on both sides, a
+    // Terraform job goes through the loop as it did, before and after a
+    // recipe job.
+    let fx = Fx::new("beside", true, true).await;
+    let runner = fx.runner().await;
+    let runner = fx.trust_then_apply(runner).await;
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    fx.approve(id).await;
+    let _runner = step(runner).await;
+    assert_eq!(fx.status(id).await["result"], "ran");
+    // The project's journal and state are where they were; the recipe's
+    // are apart from them.
+    let project = fx.cfg.state_dir.join("projects/web");
+    assert!(project.join("journal.json").is_file());
+    assert!(project.join("applied.json").is_file());
+    assert!(!fx.cfg.state_dir.join("recipes/web").exists());
+    assert!(!fx.cfg.state_dir.join("projects").join(RECIPE).exists());
+}
+
+// ---------------------------------------------------------------------
+// Rollout rule 2: recipes are inert until configured
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runner_with_no_recipes_sends_no_catalog_and_behaves_as_before() {
+    // The daemon has a recipe configured for this runner, so it asks for a
+    // catalog on every poll. The runner has no `[recipes]` table.
+    let fx = Fx::new("inert", true, false).await;
+    assert!(fx.daemon_wants_a_catalog().await);
+    let runner = fx.runner().await;
+    let runner = fx.trust_then_apply(runner).await;
+    // After a start, a trust and an apply (five polls), the daemon still
+    // holds no catalog from this runner: not even an empty one was sent,
+    // which would have stopped it asking.
+    assert!(fx.daemon_wants_a_catalog().await);
+    assert!(fx.listed().await.is_empty());
+    let (http, refused) = fx.run(PARAMS).await;
+    assert_eq!(
+        (http, refused["code"].as_str()),
+        (409, Some("recipe_unavailable"))
+    );
+    // Nothing recipe-shaped was created on the runner.
+    assert!(!fx.cfg.state_dir.join("recipes").exists());
+    drop(runner);
+}
+
+// ---------------------------------------------------------------------
+// Rollout rule 3: a runner that knows recipes beside a daemon that does not
+
+/// A stand-in placed between the runner and the real daemon. In `older`
+/// mode it is what a daemon from before recipes looks like from the runner:
+/// `POST /api/runner/recipes` is not a route (404, as the web framework
+/// answers for any path it does not have) and no answer carries the catalog
+/// header. Every other request is passed to the real daemon unchanged, so
+/// the trust and apply paths are the real ones. In either mode it counts
+/// catalog uploads, and the daemon behind it can be swapped.
+#[derive(Clone)]
+struct Between {
+    upstream: Arc<Mutex<String>>,
+    uploads: Arc<AtomicUsize>,
+    older: bool,
+    /// Answer the next claim with a scope whose arguments digest is not the
+    /// one submitted, as a daemon under someone else's control could.
+    swap_claim: Arc<std::sync::atomic::AtomicBool>,
+    /// Pass the next claim on to the daemon and lose its answer: the runner
+    /// gets a 503 for a claim that did arrive.
+    drop_claim_reply: Arc<std::sync::atomic::AtomicBool>,
+    /// Hand out every polled job under this kind, whatever kind it is, as a
+    /// daemon that pairs kinds and names wrongly could.
+    poll_kind: Arc<Mutex<Option<&'static str>>>,
+}
+
+async fn pass_on(State(b): State<Between>, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let bytes: Bytes = axum::body::to_bytes(body, 64 * 1024 * 1024).await.unwrap();
+    let path = parts
+        .uri
+        .path_and_query()
+        .map(|p| p.as_str().to_owned())
+        .unwrap_or_default();
+    if parts.uri.path() == "/api/runner/recipes" {
+        b.uploads.fetch_add(1, Ordering::SeqCst);
+        if b.older {
+            return Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(Body::empty())
+                .unwrap();
+        }
+    }
+    let url = format!("{}{path}", b.upstream.lock().unwrap());
+    let swap =
+        parts.uri.path() == "/api/runner/claim" && b.swap_claim.swap(false, Ordering::SeqCst);
+    let get = parts.method == axum::http::Method::GET;
+    let headers: Vec<(String, String)> = parts
+        .headers
+        .iter()
+        .filter(|(k, _)| k.as_str().starts_with("shoephone-") || k.as_str() == "content-type")
+        .map(|(k, v)| (k.as_str().to_owned(), v.to_str().unwrap().to_owned()))
+        .collect();
+    let (status, wanted, answer) = blocking(move || {
+        let resp = if get {
+            let mut r = agent().get(&url);
+            for (k, v) in &headers {
+                r = r.header(k, v);
+            }
+            r.call().unwrap()
+        } else {
+            let mut r = agent().post(&url);
+            for (k, v) in &headers {
+                r = r.header(k, v);
+            }
+            r.send(&bytes[..]).unwrap()
+        };
+        let status = resp.status().as_u16();
+        let wanted = resp
+            .headers()
+            .get(CATALOG_HEADER)
+            .map(|v| v.to_str().unwrap().to_owned());
+        (status, wanted, resp.into_body().read_to_vec().unwrap())
+    })
+    .await;
+    if parts.uri.path() == "/api/runner/claim" && b.drop_claim_reply.swap(false, Ordering::SeqCst) {
+        return Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .body(Body::empty())
+            .unwrap();
+    }
+    let relabel = *b.poll_kind.lock().unwrap();
+    let answer = match relabel {
+        Some(kind) if parts.uri.path() == "/api/runner/poll" && status == 200 => {
+            let mut job: Value = serde_json::from_slice(&answer).unwrap();
+            if job.is_object() {
+                job["kind"] = json!(kind);
+            }
+            serde_json::to_vec(&job).unwrap()
+        }
+        _ => answer,
+    };
+    let answer = if swap && status == 200 {
+        let mut scope: Value = serde_json::from_slice(&answer).unwrap();
+        scope["args"] = json!("f".repeat(64));
+        serde_json::to_vec(&scope).unwrap()
+    } else {
+        answer
+    };
+    let mut out = Response::builder().status(status);
+    if let Some(wanted) = wanted.filter(|_| !b.older) {
+        out = out.header(CATALOG_HEADER, wanted);
+    }
+    out.body(Body::from(answer)).unwrap()
+}
+
+/// Starts a [`Between`] in front of `upstream` and returns it with its URL.
+async fn between(upstream: &str, older: bool) -> (Between, String) {
+    let b = Between {
+        upstream: Arc::new(Mutex::new(upstream.to_owned())),
+        uploads: Arc::new(AtomicUsize::new(0)),
+        older,
+        swap_claim: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        drop_claim_reply: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        poll_kind: Arc::new(Mutex::new(None)),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().fallback(pass_on).with_state(b.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (b, url)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_daemon_that_does_not_know_recipes_is_carried_on_without() {
+    // The daemon behind has no `[recipes]` table; the stand-in takes away
+    // the route and the header, the two things a newer daemon has.
+    let mut fx = Fx::new("olderdaemon", false, true).await;
+    let (b, url) = between(&fx.base, true).await;
+    fx.cfg.daemon = url;
+    // The runner starts: its one upload is answered 404 and it carries on.
+    let runner = fx.runner().await;
+    assert_eq!(b.uploads.load(Ordering::SeqCst), 1);
+    // Trust and apply work, through the same loop.
+    let runner = fx.trust_then_apply(runner).await;
+    let _runner = step(runner).await;
+    assert_eq!(
+        b.uploads.load(Ordering::SeqCst),
+        1,
+        "it does not ask a daemon that cannot answer again"
+    );
+    assert!(!fx.cfg.state_dir.join("recipes").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_catalog_is_sent_again_when_the_daemon_asks() {
+    let mut fx = Fx::new("asked", true, true).await;
+    let (b, url) = between(&fx.base, false).await;
+    fx.cfg.daemon = url;
+    let runner = fx.runner().await;
+    assert_eq!(b.uploads.load(Ordering::SeqCst), 1, "once at start");
+    assert_eq!(fx.listed().await, [RECIPE]);
+    let runner = step(runner).await;
+    assert_eq!(b.uploads.load(Ordering::SeqCst), 1, "not again unasked");
+
+    // The daemon restarts and forgets the catalog, which lives in memory.
+    let (client, daemon) =
+        start_config(daemon_config(&fx.root.join("daemon"), &fx.key, true)).await;
+    *b.upstream.lock().unwrap() = client.base().to_owned();
+    fx.base = client.base().to_owned();
+    fx.client = Arc::new(client);
+    fx._daemon = daemon;
+    assert!(fx.listed().await.is_empty());
+    assert!(fx.daemon_wants_a_catalog().await);
+
+    // The next poll's answer asks, and the runner answers at once.
+    let runner = step(runner).await;
+    assert_eq!(b.uploads.load(Ordering::SeqCst), 2);
+    assert_eq!(fx.listed().await, [RECIPE]);
+    assert!(!fx.daemon_wants_a_catalog().await);
+    let runner = step(runner).await;
+    assert_eq!(b.uploads.load(Ordering::SeqCst), 2);
+
+    // An upload that cannot be sent is tried again on the next pass, and
+    // does not fail the pass: a trust is planned on the very pass whose
+    // upload fails a second time.
+    drop(runner);
+    let cfg = fx.cfg.clone();
+    let mut runner = blocking(move || Runner::new(cfg).unwrap()).await;
+    runner.test_hooks_fault("/api/runner/recipes", Fault::Unreachable);
+    runner.test_hooks_fault("/api/runner/recipes", Fault::Unreachable);
+    let runner = blocking(move || {
+        runner.startup().unwrap();
+        runner
+    })
+    .await;
+    assert_eq!(b.uploads.load(Ordering::SeqCst), 2, "the upload never left");
+    let id = fx.trust().await;
+    let runner = step(runner).await;
+    assert_eq!(b.uploads.load(Ordering::SeqCst), 2, "nor did the second");
+    assert_eq!(
+        fx.status(id).await["state"],
+        "waiting",
+        "the trust was planned and submitted on that pass"
+    );
+    fx.approve(id).await;
+    let _runner = step(runner).await;
+    assert_eq!(b.uploads.load(Ordering::SeqCst), 3, "sent on the next pass");
+    assert_eq!(fx.status(id).await["result"], "trusted");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_that_hands_back_another_scope_runs_nothing() {
+    let mut fx = Fx::new("swapped", true, true).await;
+    let (b, url) = between(&fx.base, false).await;
+    fx.cfg.daemon = url;
+    let runner = fx.runner().await;
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    fx.approve(id).await;
+    // The claim's answer names other arguments than the ones submitted.
+    b.swap_claim.store(true, Ordering::SeqCst);
+    let _runner = step(runner).await;
+    let st = fx.status(id).await;
+    assert_eq!(st["result"], "recipe_failed", "{st}");
+    assert_eq!(st["failure"]["category"], "scope_mismatch");
+    assert_eq!(fx.recipe_record(), "", "nothing ran");
+    assert_eq!(fx.secret_calls(), "", "no secret was resolved");
+    fx.assert_no_job_dirs();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_the_restarted_daemon_forgot_is_ledgered_outcome_unknown() {
+    let mut fx = Fx::new("forgotten", true, true).await;
+    let runner = fx.runner().await;
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    fx.approve(id).await;
+    // The command runs; its finish never arrives, and the daemon restarts.
+    runner.test_hooks_fault("/api/runner/finish", Fault::Unreachable);
+    let (runner, r) = try_step(runner).await;
+    assert!(r.is_err());
+    assert_eq!(fx.recipe_record().matches("call\n").count(), 1);
+    drop(runner);
+    let (client, daemon) =
+        start_config(daemon_config(&fx.root.join("daemon"), &fx.key, true)).await;
+    fx.base = client.base().to_owned();
+    fx.cfg.daemon = fx.base.clone();
+    fx.client = Arc::new(client);
+    fx._daemon = daemon;
+
+    let _runner = fx.runner().await;
+    assert_eq!(
+        fx.recipe_journal().unfinished().unwrap(),
+        None,
+        "delivered, then closed"
+    );
+    let ledger = fx.get("/api/ledger?limit=500").await;
+    assert!(
+        ledger
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "outcome_unknown" && e["id"] == json!(id)),
+        "{ledger}"
+    );
+    assert_eq!(
+        fx.recipe_record().matches("call\n").count(),
+        1,
+        "nothing was run again"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_start_is_journaled_before_the_command_runs() {
+    // The command reads the recipe's journal while it runs: the entry must
+    // already say the command started, so that a runner that dies now
+    // reports an unknown outcome and not "nothing ran".
+    let mut fx = Fx::new("begin", true, true).await;
+    let journal = fx
+        .cfg
+        .state_dir
+        .join("recipes")
+        .join(RECIPE)
+        .join("journal.json");
+    fx.cfg.recipes.insert(
+        RECIPE.to_string(),
+        recipe_table(
+            &fx.root,
+            &format!(
+                "JOURNAL = {{ value = {:?} }}\n",
+                journal.display().to_string()
+            ),
+        ),
+    );
+    write_tool(
+        &fx.root,
+        "#!/bin/sh\nprintf 'journal:' >> \"$RECORD\"\n/bin/cat \"$JOURNAL\" >> \"$RECORD\"\n",
+    );
+    let runner = fx.runner().await;
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    fx.approve(id).await;
+    let _runner = step(runner).await;
+    assert_eq!(fx.status(id).await["result"], "ran");
+    assert_eq!(
+        fx.recipe_record(),
+        format!(r#"journal:{{"job":"{id}","phase":"applying","result":null,"kind":"recipe"}}"#)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_reply_to_an_orphans_claim_does_not_block_the_recipe() {
+    // Review finding S-F3. The runner restarts after the submit, so it has
+    // no arguments for the approval; it claims it to fail it, and the
+    // claim's answer is lost on the way back.
+    let mut fx = Fx::new("orphanlost", true, true).await;
+    let (b, url) = between(&fx.base, false).await;
+    fx.cfg.daemon = url;
+    let runner = fx.runner().await;
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    fx.approve(id).await;
+    drop(runner);
+    let runner = fx.runner().await;
+    b.drop_claim_reply.store(true, Ordering::SeqCst);
+    let (runner, r) = try_step(runner).await;
+    assert!(r.is_err(), "the lost reply is an error to back off on");
+    assert_eq!(fx.status(id).await["state"], "claimed", "the claim arrived");
+    assert_eq!(
+        fx.recipe_journal().unfinished().unwrap(),
+        Some(Unfinished::Claimed {
+            job: id,
+            kind: "recipe".into()
+        })
+    );
+    // The next pass asks the daemon, finds the job claimed, and reports it
+    // failed with nothing run. No restart is needed.
+    let runner = step(runner).await;
+    let st = fx.status(id).await;
+    assert_eq!(st["result"], "recipe_failed", "{st}");
+    assert_eq!(st["failure"]["category"], "plan_lost");
+    assert_eq!(fx.recipe_journal().unfinished().unwrap(), None);
+    assert_eq!(fx.recipe_record(), "", "nothing ran");
+    // The recipe is not blocked: the next request runs.
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    fx.approve(id).await;
+    let _runner = step(runner).await;
+    assert_eq!(fx.status(id).await["result"], "ran");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_job_whose_kind_does_not_fit_its_name_is_not_claimed() {
+    // Review finding S-F2. The stand-in hands out jobs under the wrong
+    // kind, as a daemon under someone else's control could.
+    let mut fx = Fx::new("mislabeled", true, true).await;
+    let (b, url) = between(&fx.base, false).await;
+    fx.cfg.daemon = url;
+    // An approved recipe, the runner restarted, handed out as an apply.
+    let runner = fx.runner().await;
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    fx.approve(id).await;
+    drop(runner);
+    let runner = fx.runner().await;
+    *b.poll_kind.lock().unwrap() = Some("apply");
+    let runner = step(runner).await;
+    assert_eq!(fx.status(id).await["state"], "approved", "not claimed");
+    assert_eq!(fx.recipe_journal().unfinished().unwrap(), None);
+    assert!(
+        !fx.cfg.state_dir.join("projects").join(RECIPE).exists(),
+        "no project state is made for a recipe's name"
+    );
+    // Handed out truthfully, it is claimed and failed as any orphan is, so
+    // the recipe's journal was never left open.
+    *b.poll_kind.lock().unwrap() = None;
+    let runner = step(runner).await;
+    assert_eq!(fx.status(id).await["failure"]["category"], "plan_lost");
+    assert_eq!(fx.recipe_journal().unfinished().unwrap(), None);
+    drop(runner);
+
+    // The other way round: an approved trust of the project, the runner
+    // restarted, handed out as a recipe.
+    let runner = fx.runner().await;
+    let id = fx.trust().await;
+    let runner = step(runner).await;
+    fx.approve(id).await;
+    drop(runner);
+    let runner = fx.runner().await;
+    *b.poll_kind.lock().unwrap() = Some("recipe");
+    let runner = step(runner).await;
+    assert_eq!(fx.status(id).await["state"], "approved", "not claimed");
+    assert!(!fx.cfg.state_dir.join("recipes/web").exists());
+    // And a new job under the wrong kind is refused before anything runs.
+    *b.poll_kind.lock().unwrap() = None;
+    let runner = step(runner).await;
+    assert_eq!(fx.status(id).await["failure"]["category"], "plan_lost");
+    *b.poll_kind.lock().unwrap() = Some("trust");
+    let id = fx.filed(PARAMS).await;
+    let _runner = step(runner).await;
+    let st = fx.status(id).await;
+    assert_eq!(st["result"], "refused", "{st}");
+    assert_eq!(st["failure"]["category"], "unknown_project");
+    assert_eq!(fx.recipe_record(), "", "nothing ran");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stray_entry_among_the_recipe_journals_does_not_stop_the_runner() {
+    // Review findings S-F4 and S-F6. A regular file where a recipe's state
+    // directory would be: startup passes it over, and Terraform is served.
+    let fx = Fx::new("stray", true, true).await;
+    let recipes = fx.cfg.state_dir.join("recipes");
+    std::fs::create_dir_all(&recipes).unwrap();
+    std::fs::write(recipes.join("restore-marker"), b"not a directory").unwrap();
+    std::fs::write(recipes.join(".hidden.tmp"), b"").unwrap();
+    let runner = fx.runner().await;
+    let runner = fx.trust_then_apply(runner).await;
+    // A real recipe journal beside the stray entries is still recovered.
+    drop(runner);
+    fx.recipe_journal().claim(9_998, "recipe").unwrap();
+    fx.recipe_journal().begin_recipe(9_998).unwrap();
+    let _runner = fx.runner().await;
+    assert_eq!(fx.recipe_journal().unfinished().unwrap(), None);
+    assert!(recipes.join("restore-marker").is_file(), "left as it was");
+}
