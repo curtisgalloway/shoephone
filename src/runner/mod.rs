@@ -4,6 +4,7 @@
 //! daemon: its config and state, the review worker, the executor, and the
 //! poll loop that ties them together (`run`).
 
+pub mod approval;
 pub mod client;
 pub mod config;
 pub mod exec;

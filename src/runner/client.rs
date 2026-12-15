@@ -20,7 +20,7 @@ use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig};
 
 use crate::api::{
-    ById, CATALOG_HEADER, CATALOG_WANTED, CatalogBody, CatalogReply, FinishBody, JobScopeWire,
+    ById, CATALOG_HEADER, CATALOG_WANTED, CatalogBody, CatalogReply, ClaimReply, FinishBody,
     JobStatus, MAX_ARCHIVE_BYTES, RefuseBody, RunnerJob, SubmitBody,
 };
 use crate::client::{Error, decode};
@@ -265,8 +265,10 @@ impl RunnerClient {
             .map(drop)
     }
 
-    /// `POST /api/runner/claim`: take an approval, once.
-    pub fn claim(&self, id: u64) -> Result<JobScopeWire, Error> {
+    /// `POST /api/runner/claim`: take an approval, once. For a recipe job
+    /// the answer also carries the approver's assertion, when the daemon
+    /// has one to give; a daemon from before that sends the scope alone.
+    pub fn claim(&self, id: u64) -> Result<ClaimReply, Error> {
         self.post("/api/runner/claim", &ById { id }, Some(id))
     }
 

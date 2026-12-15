@@ -57,24 +57,26 @@ use serde::{Deserialize, Serialize};
 use ssh_key::PrivateKey;
 
 use crate::api::{
-    ApplyScopeWire, CatalogBody, CountsWire, DisplayWire, FailureView, FinishBody, JobScopeWire,
-    MAX_CATALOG_RECIPES, MAX_RUN_FIELDS, MAX_RUN_VALUE_CHARS, MAX_WARNINGS, RecipeDisplay,
-    RecipeScopeWire, RefuseBody, RunView, RunnerJob, SubmitBody, TrustScopeWire, WarningView,
+    ApplyScopeWire, ApprovalWire, CatalogBody, ClaimReply, CountsWire, DisplayWire, FailureView,
+    FinishBody, JobScopeWire, MAX_CATALOG_RECIPES, MAX_RUN_FIELDS, MAX_RUN_VALUE_CHARS,
+    MAX_WARNINGS, RecipeDisplay, RecipeScopeWire, RefuseBody, RunView, RunnerJob, SubmitBody,
+    TrustScopeWire, WarningView,
 };
 use crate::client::Error;
 use crate::exit::Status;
 use crate::job::Failure;
 use crate::runner::POLICY_VERSION;
+use crate::runner::approval::{Approvers, Unverified};
 use crate::runner::client::RunnerClient;
 use crate::runner::config::{ProjectConfig, RunnerConfig};
 use crate::runner::exec;
-use crate::runner::journal::{Journal, Unfinished};
+use crate::runner::journal::{Journal, NonceRecord, Unfinished};
 use crate::runner::recipe::{Recipe, args_digest, fresh_runner_nonce, parse_params};
 use crate::runner::review::{self, Modes, Review, Warning};
 use crate::runner::schema;
 use crate::runner::state::{Applied, AppliedStatus, ProjectPaths, Trusted, write_atomic};
 use crate::runner::tree::{self, Limits, Tree};
-use crate::scope::{Action, TrustScope};
+use crate::scope::{Action, RecipeScope, TrustScope};
 use crate::store::sha256_hex;
 use crate::text::readable;
 
@@ -257,6 +259,9 @@ pub struct Runner {
     /// The checked recipes of `cfg.recipes`. Empty for a runner with no
     /// `[recipes]` table, which then does nothing it did not do before.
     recipes: BTreeMap<String, Recipe>,
+    /// The devices whose approval of a recipe this runner accepts, from the
+    /// `[approval]` and `[approvers]` tables. Read only for a recipe job.
+    approvers: Approvers,
     /// The catalog should be uploaded at the next chance: at start, when
     /// the daemon asks, or after an upload that could not be sent.
     catalog_due: bool,
@@ -606,12 +611,20 @@ impl Runner {
             }
             recipes.insert(name.clone(), Recipe::new(name, raw)?);
         }
+        let approvers = Approvers::from_config(cfg.approval.as_ref(), &cfg.approvers)?;
+        if !recipes.is_empty() && approvers.is_empty() {
+            eprintln!(
+                "shoephone-runner: recipes are configured and no [approvers]; every recipe \
+                 request will be refused until a device key is listed"
+            );
+        }
         Ok(Runner {
             cfg,
             client,
             pending: None,
             unreported: Vec::new(),
             recipes,
+            approvers,
             catalog_due: false,
             catalog_refused: false,
             unsettled: Vec::new(),
@@ -1234,7 +1247,7 @@ impl Runner {
             return Err(format!("journal: {e}"));
         }
         match self.client.claim(p.id) {
-            Ok(scope) => self.execute(p, Some(scope)),
+            Ok(reply) => self.execute(p, Some(reply)),
             Err(e) if is_permanent(&e) => {
                 eprintln!("shoephone-runner: claim of job {} refused: {e}", p.id);
                 if let Some(journal) = &journal {
@@ -1831,13 +1844,15 @@ impl Runner {
     // After the claim
 
     /// Acts on a claimed job and reports how it ended. `claimed` is what
-    /// the claim returned (absent when its reply was lost); it must be the
-    /// whole scope this runner submitted.
-    fn execute(&mut self, p: Pending, claimed: Option<JobScopeWire>) -> Result<(), String> {
+    /// the claim returned (absent when its reply was lost); its scope must
+    /// be the whole scope this runner submitted.
+    fn execute(&mut self, p: Pending, claimed: Option<ClaimReply>) -> Result<(), String> {
         if matches!(p.work, Work::Recipe { .. }) {
             return self.execute_recipe(p, claimed);
         }
-        let same = claimed.as_ref().is_none_or(|c| same_scope(c, &p.scope));
+        let same = claimed
+            .as_ref()
+            .is_none_or(|c| same_scope(&c.scope, &p.scope));
         let (result, f, install) = if !same {
             ("apply_failed", Some(failure("scope_mismatch")), false)
         } else {
@@ -1884,6 +1899,11 @@ impl Runner {
             .recipes
             .get(&j.project)
             .ok_or_else(|| refused("unknown_recipe"))?;
+        // With no device listed no approval could ever be verified, so the
+        // job ends here, before anyone is asked to approve it.
+        if self.approvers.is_empty() {
+            return Err(plan_failed(failure("no_approver_keys")));
+        }
         let given = parse_params(j.params.as_deref().unwrap_or("")).map_err(recipe_stop)?;
         let prepared = recipe
             .prepare(&given, fresh_runner_nonce())
@@ -1893,6 +1913,18 @@ impl Runner {
         exec::hand_over(job_dir, owner).map_err(|f| plan_failed(category_only(&f)))?;
         let context = exec::recipe_context_digest(&self.cfg, recipe)
             .map_err(|f| plan_failed(category_only(&f)))?;
+        // The runner nonce is recorded for this job before the scope leaves
+        // the runner; only this job can spend it, once (`verify_approval`).
+        self.nonce_record(&j.project)
+            .and_then(|record| {
+                record
+                    .submit(j.id, &prepared.scope.runner_nonce)
+                    .map_err(|e| e.to_string())
+            })
+            .map_err(|e| {
+                eprintln!("shoephone-runner: nonce record for job {}: {e}", j.id);
+                plan_failed(failure("journal_unavailable"))
+            })?;
         let scope = RecipeScopeWire {
             recipe: prepared.scope.recipe,
             definition: prepared.scope.definition,
@@ -1917,11 +1949,16 @@ impl Runner {
 
     /// Acts on a claimed recipe job and reports how it ended, with the run
     /// report. `claimed` is what the claim returned (absent when its reply
-    /// was lost); it must be the whole scope this runner submitted.
-    fn execute_recipe(&mut self, p: Pending, claimed: Option<JobScopeWire>) -> Result<(), String> {
-        let same = claimed.as_ref().is_none_or(|c| same_scope(c, &p.scope));
+    /// was lost); its scope must be the whole scope this runner submitted,
+    /// and its approval must verify. A claim whose reply was lost has no
+    /// approval to check, so nothing runs for it.
+    fn execute_recipe(&mut self, p: Pending, claimed: Option<ClaimReply>) -> Result<(), String> {
+        let same = claimed
+            .as_ref()
+            .is_none_or(|c| same_scope(&c.scope, &p.scope));
+        let approval = claimed.and_then(|c| c.approval);
         let outcome = if same {
-            self.run_claimed_recipe(&p)
+            self.run_claimed_recipe(&p, approval.as_ref())
         } else {
             Err(failure("scope_mismatch"))
         };
@@ -1930,17 +1967,68 @@ impl Runner {
         self.report_recipe(&p.project, p.id, result, f, run)
     }
 
-    /// Everything between the claim and the command's end. In order: the
-    /// claimed scope still names this recipe and these arguments; the
-    /// recipe's definition, with its program file as it is now, still has
-    /// the digest the approver signed; the pinned context is unchanged.
-    /// Only then are the secrets resolved, the start journaled, and the
-    /// command run. `Err` means nothing was started.
-    fn run_claimed_recipe(&self, p: &Pending) -> Result<exec::RecipeRun, Failure> {
+    /// The recipe's record of the runner nonce it last submitted.
+    fn nonce_record(&self, recipe: &str) -> Result<NonceRecord, String> {
+        ProjectPaths::for_recipe(&self.cfg.state_dir, recipe).map(|p| NonceRecord::new(&p))
+    }
+
+    /// The runner's own check that a listed device approved exactly the
+    /// scope this runner submitted for job `id`, and that this approval has
+    /// not been acted on before. The daemon's word that the job is approved
+    /// counts for nothing here. Every refusal is `approval_unverified`; the
+    /// reason goes to the runner's own log, not to the daemon.
+    fn verify_approval(
+        &self,
+        id: u64,
+        submitted: &RecipeScopeWire,
+        approval: Option<&ApprovalWire>,
+    ) -> Result<(), Failure> {
+        let refuse = |why: Unverified| {
+            eprintln!("shoephone-runner: job {id}: not run: {why}");
+            failure("approval_unverified")
+        };
+        let scope = RecipeScope {
+            recipe: submitted.recipe.clone(),
+            definition: submitted.definition.clone(),
+            args: submitted.args.clone(),
+            tree: submitted.tree.clone(),
+            runner_nonce: submitted.runner_nonce.clone(),
+        };
+        let device = self.approvers.verify(&scope, approval).map_err(refuse)?;
+        // Spent on disk before anything starts: the same approval handed
+        // over again, for this job or another, finds the nonce used.
+        self.nonce_record(&submitted.recipe)
+            .and_then(|record| {
+                record
+                    .spend(id, &submitted.runner_nonce)
+                    .map_err(|e| e.to_string())
+            })
+            .map_err(|e| {
+                eprintln!("shoephone-runner: nonce record for job {id}: {e}");
+                refuse(Unverified::NonceSpent)
+            })?;
+        eprintln!("shoephone-runner: job {id}: approval by device {device:?} verified");
+        Ok(())
+    }
+
+    /// Everything between the claim and the command's end. In order: a
+    /// device this runner lists signed the submitted scope, runner nonce
+    /// included, and that nonce is spent; the claimed scope still names
+    /// this recipe and these arguments; the recipe's definition, with its
+    /// program file as it is now, still has the digest the approver signed;
+    /// the pinned context is unchanged. Only then are the secrets resolved,
+    /// the start journaled, and the command run. `Err` means nothing was
+    /// started.
+    fn run_claimed_recipe(
+        &self,
+        p: &Pending,
+        approval: Option<&ApprovalWire>,
+    ) -> Result<exec::RecipeRun, Failure> {
         let (Work::Recipe { args, context }, JobScopeWire::Recipe(approved)) = (&p.work, &p.scope)
         else {
             return Err(failure("scope_mismatch"));
         };
+        self.verify_approval(p.id, approved, approval)?;
         let recipe = self
             .recipes
             .get(&p.project)

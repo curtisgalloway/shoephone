@@ -661,6 +661,41 @@ pub enum JobScopeWire {
     Recipe(RecipeScopeWire),
 }
 
+/// The approver's signed answer for one approved recipe job, as the daemon
+/// kept it and hands it to the runner with the claim. Every field but
+/// `nonce` is URL-safe base64 without padding, exactly the bytes the
+/// approver's device sent. None of it is secret. The runner trusts none of
+/// it: it rebuilds the signed bytes from its own copy of the scope, with
+/// `nonce` as their last line, and checks the signature against a device key
+/// in its own configuration (`crate::runner::approval`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalWire {
+    /// The daemon's nonce for the job: the last line of the signed bytes.
+    pub nonce: String,
+    /// The id of the credential that signed.
+    pub credential_id: String,
+    /// The authenticator data: relying-party hash, flags and counter.
+    pub authenticator_data: String,
+    /// The client data JSON: type, challenge and origin.
+    pub client_data_json: String,
+    /// The ES256 signature over the authenticator data followed by the
+    /// SHA-256 of the client data JSON.
+    pub signature: String,
+}
+
+/// What `POST /api/runner/claim` answers: the scope that was approved and,
+/// for a recipe job a device approved, the approval itself. `approval` is
+/// absent, and not written, for a trust or an apply, so their answer is the
+/// bytes it always was; a runner from before the field reads the scope and
+/// ignores the rest.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaimReply {
+    #[serde(flatten)]
+    pub scope: JobScopeWire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<ApprovalWire>,
+}
+
 /// Most arguments a recipe display may carry, the longest one in bytes, and
 /// the most secret names.
 pub const MAX_DISPLAY_ARGS: usize = 64;

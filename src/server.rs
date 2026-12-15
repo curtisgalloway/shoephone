@@ -107,6 +107,12 @@ struct Inner {
     /// The trust scope of each claimed trust job, so `finish` can record
     /// what was trusted. Dropped when the job finishes.
     claimed: HashMap<u64, TrustScope>,
+    /// The approver's assertion for each approved recipe job, by job id,
+    /// with the job's nonce, for the runner to check for itself. Set only
+    /// by a verified ceremony, handed out once with the claim, and dropped
+    /// when the job is no longer approved. In memory only, like jobs; never
+    /// ledgered or pushed. It is not secret.
+    approvals: HashMap<u64, ApprovalWire>,
     /// What each project currently trusts; mirrors `trusted.json`.
     trusted: BTreeMap<String, TrustRecord>,
     /// Checks the runners' signatures and remembers their nonces.
@@ -149,6 +155,7 @@ impl Inner {
             displays: HashMap::new(),
             summaries: HashMap::new(),
             claimed: HashMap::new(),
+            approvals: HashMap::new(),
             trusted: BTreeMap::new(),
             verifier: Verifier::new(BTreeMap::new()),
             job_meta: HashMap::new(),
@@ -427,6 +434,7 @@ impl Daemon {
                 displays: HashMap::new(),
                 summaries: HashMap::new(),
                 claimed: HashMap::new(),
+                approvals: HashMap::new(),
                 trusted,
                 verifier,
                 job_meta: HashMap::new(),
@@ -1320,6 +1328,7 @@ fn prune_jobs(inner: &mut Inner, now: SystemTime) {
         .chain(inner.summaries.keys())
         .chain(inner.runs.keys())
         .chain(inner.claimed.keys())
+        .chain(inner.approvals.keys())
         .copied()
         .collect();
     for id in ids {
@@ -1340,6 +1349,12 @@ fn prune_jobs(inner: &mut Inner, now: SystemTime) {
         }
         if !claimed {
             inner.claimed.remove(&id);
+        }
+        if !matches!(
+            inner.jobs.job(now, id).map(|j| &j.state),
+            Some(JobState::Approved { .. })
+        ) {
+            inner.approvals.remove(&id);
         }
         if over {
             inner.job_meta.remove(&id);
@@ -1659,6 +1674,19 @@ async fn job(State(d): App, Path(id): Path<u64>) -> Reply<JobStatus> {
         .ok_or_else(|| Fail::new(StatusCode::NOT_FOUND, "no_such_job", "no job with that id"))
 }
 
+/// The approver's assertion in the form a recipe's runner takes it: the
+/// bytes the device sent, re-encoded, beside the job's nonce.
+fn approval_wire(nonce: &str, credential: &PublicKeyCredential) -> ApprovalWire {
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    ApprovalWire {
+        nonce: nonce.to_owned(),
+        credential_id: b64(credential.raw_id.as_ref()),
+        authenticator_data: b64(credential.response.authenticator_data.as_ref()),
+        client_data_json: b64(credential.response.client_data_json.as_ref()),
+        signature: b64(credential.response.signature.as_ref()),
+    }
+}
+
 /// One enrolled device's public credential, for `status`. Only EC P-256
 /// keys (ES256) are listed: that is what the app and hardware keys use, and
 /// what a service verifying attestations expects.
@@ -1969,6 +1997,16 @@ async fn approve_finish(
                     &ceremony.nonce,
                     &scope,
                 )?;
+                // A recipe's runner checks the approval itself, so the
+                // assertion is kept exactly as the device sent it, with the
+                // nonce that ends the signed bytes. A trust or an apply
+                // keeps nothing.
+                if matches!(scope, JobScope::Recipe(_)) {
+                    inner.approvals.insert(
+                        ceremony.id,
+                        approval_wire(&ceremony.nonce, &body.credential),
+                    );
+                }
                 Ok(Json(serde_json::json!({
                     "approved": ceremony.id,
                     "device": device_name,
@@ -3259,7 +3297,7 @@ async fn runner_refuse(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<
     })
 }
 
-async fn runner_claim(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<JobScopeWire> {
+async fn runner_claim(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<ClaimReply> {
     let runner = authenticate(
         &d,
         &headers,
@@ -3276,8 +3314,13 @@ async fn runner_claim(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<J
         if let JobScope::Trust(t) = &scope {
             inner.claimed.insert(req.id, t.clone());
         }
+        // Handed out once, with the one claim; only a recipe job has one.
+        let approval = inner.approvals.remove(&req.id);
         prune_jobs(inner, now);
-        Ok(Json(scope_to_wire(&scope)))
+        Ok(Json(ClaimReply {
+            scope: scope_to_wire(&scope),
+            approval,
+        }))
     })
 }
 

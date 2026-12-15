@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::runner::approval::Approvers;
 use crate::runner::recipe::Recipe;
 
 fn default_log_days() -> u32 {
@@ -122,6 +123,38 @@ pub struct RecipeConfig {
     pub source: Option<RecipeSourceConfig>,
 }
 
+/// The `[approval]` table: what an approver's signature must say besides
+/// the scope. Both values are the daemon's own (`rp_id` and `rp_origin` in
+/// its configuration), copied here by the operator; the runner never asks
+/// the daemon for them.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalConfig {
+    /// The WebAuthn relying-party id the devices are enrolled for.
+    pub rp_id: String,
+    /// The origins an approval may be made at, each exactly as the
+    /// approver's browser or app reports it: a scheme and a host, no
+    /// trailing slash.
+    pub origins: Vec<String>,
+    /// Accept a credential whose backup flags say it may be synced between
+    /// devices. Off by default, as it is in the daemon.
+    #[serde(default)]
+    pub allow_synced_credentials: bool,
+}
+
+/// One `[approvers.<handle>]` table: a device whose approval of a recipe
+/// this runner accepts. `shoephoned devices --export-keys` prints these.
+/// Neither value is secret.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApproverConfig {
+    /// The WebAuthn credential id, URL-safe base64 without padding.
+    pub credential_id: String,
+    /// The device's ES256 public key: the uncompressed P-256 point,
+    /// URL-safe base64 without padding.
+    pub public_key: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunnerConfig {
@@ -154,6 +187,14 @@ pub struct RunnerConfig {
     /// behaves as it did before recipes existed.
     #[serde(default)]
     pub recipes: BTreeMap<String, RecipeConfig>,
+    /// What an approval of a recipe must say. Needed once any approver is
+    /// listed.
+    #[serde(default)]
+    pub approval: Option<ApprovalConfig>,
+    /// The devices whose approval of a recipe this runner accepts. With
+    /// none, every recipe is refused; a trust or an apply needs none.
+    #[serde(default)]
+    pub approvers: BTreeMap<String, ApproverConfig>,
 }
 
 /// True for `^[A-Za-z0-9._-]{1,64}$`.
@@ -274,6 +315,14 @@ impl RunnerConfig {
                 ));
             }
         }
+        for handle in self.approvers.keys() {
+            if !valid_project_name(handle) {
+                return Err(format!(
+                    "approver name {handle:?} must match ^[A-Za-z0-9._-]{{1,64}}$"
+                ));
+            }
+        }
+        Approvers::from_config(self.approval.as_ref(), &self.approvers)?;
         Ok(())
     }
 }

@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Recipe jobs end to end through the real runner loop: the real daemon
 //! (with test hooks), the runner in-process with no sandbox, a shell script
-//! as the recipe's program, and approvals through `/api/test/approve_job`.
-//! `tests/recipe_jobs.rs` plays the runner by hand; here nothing does.
+//! as the recipe's program, and approvals by a software authenticator
+//! through the daemon's real ceremony (`common::softkey`), because the
+//! runner checks the approver's signature itself and the test hook's
+//! approval carries none. `tests/recipe_jobs.rs` plays the runner by hand;
+//! here nothing does.
 //!
 //! Also here: what a runner with no recipes does (nothing new), and what a
 //! runner with recipes does beside a daemon that does not know them.
@@ -25,8 +28,11 @@ use serde_json::{Value, json};
 use shoephone::api::{ApplyBody, CATALOG_HEADER, TrustBody};
 use shoephone::client::Client;
 use shoephone::config::Config;
+use shoephone::runner::approval::public_key_text;
 use shoephone::runner::client::Fault;
-use shoephone::runner::config::{ProjectConfig, RecipeConfig, RunnerConfig, Source};
+use shoephone::runner::config::{
+    ApprovalConfig, ApproverConfig, ProjectConfig, RecipeConfig, RunnerConfig, Source,
+};
 use shoephone::runner::exec;
 use shoephone::runner::journal::{Journal, Unfinished};
 use shoephone::runner::run::Runner;
@@ -67,7 +73,30 @@ struct Fx {
     client: Arc<Client>,
     cfg: RunnerConfig,
     key: PrivateKey,
+    /// The approver's device: a software key enrolled with the daemon and,
+    /// when the runner has recipes, listed in the runner's configuration.
+    device: Arc<Mutex<softkey::Enrolled>>,
     _daemon: Arc<shoephone::server::Daemon>,
+}
+
+/// The `[approvers.<handle>]` table for a software key, as
+/// `shoephoned devices --export-keys` would print it.
+fn listed(key: &softkey::SoftKey) -> ApproverConfig {
+    use ring::signature::KeyPair;
+    let point = key.key.public_key().as_ref();
+    ApproverConfig {
+        credential_id: softkey::b64url(&key.cred_id),
+        public_key: public_key_text(&point[1..33], &point[33..65]).unwrap(),
+    }
+}
+
+/// The `[approval]` table that fits the test daemon.
+fn approval_table() -> ApprovalConfig {
+    ApprovalConfig {
+        rp_id: "localhost".into(),
+        origins: vec!["http://localhost".into()],
+        allow_synced_credentials: false,
+    }
 }
 
 fn agent() -> ureq::Agent {
@@ -134,6 +163,18 @@ impl Fx {
         let daemon_dir = root.join("daemon");
         std::fs::create_dir_all(&daemon_dir).unwrap();
         let (client, daemon) = start_config(daemon_config(&daemon_dir, &key, daemon_recipes)).await;
+        let (dir, base) = (daemon_dir.clone(), client.base().to_owned());
+        let device = blocking(move || softkey::enroll(&dir, &base, "test-phone")).await;
+        // A runner with no recipes lists no approver: a trust and an apply
+        // need none.
+        let (approval, approvers) = if runner_recipes {
+            (
+                Some(approval_table()),
+                [("phone".to_string(), listed(&device.key))].into(),
+            )
+        } else {
+            (None, BTreeMap::new())
+        };
         let key_file = root.join("runner.key");
         key.write_openssh_file(&key_file, LineEnding::LF).unwrap();
         std::fs::create_dir_all(root.join("plugins/registry/p")).unwrap();
@@ -194,6 +235,8 @@ impl Fx {
             terraform_timeout_minutes: 1,
             projects,
             recipes,
+            approval,
+            approvers,
         };
         exec::test_hooks_run_without_sandbox();
         Fx {
@@ -202,6 +245,7 @@ impl Fx {
             client: Arc::new(client),
             cfg,
             key,
+            device: Arc::new(Mutex::new(device)),
             _daemon: daemon,
         }
     }
@@ -260,7 +304,16 @@ impl Fx {
         self.get(&format!("/api/job/{id}")).await
     }
 
+    /// Approves job `id` as the approver's device does: the daemon's real
+    /// ceremony, signed by the enrolled software key.
     async fn approve(&self, id: u64) {
+        let (device, base) = (self.device.clone(), self.base.clone());
+        blocking(move || device.lock().unwrap().approve(&base, id)).await;
+    }
+
+    /// Marks job `id` approved with no device and no signature, through the
+    /// test hook: what a daemon under someone else's control can do.
+    async fn approve_by_hook(&self, id: u64) {
         let url = format!("{}/api/test/approve_job", self.base);
         blocking(move || {
             let resp = agent().post(&url).send_json(json!({ "id": id })).unwrap();
@@ -712,7 +765,11 @@ async fn a_command_that_fails_reports_its_status_and_no_field() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_lost_claim_reply_still_runs_the_recipe_exactly_once() {
+async fn a_lost_claim_reply_runs_nothing_because_the_approval_went_with_it() {
+    // Before the runner checked approvals, a claim whose answer was lost
+    // still ran the recipe once the daemon showed the job claimed. The
+    // approval travels in that answer and the daemon hands it out once, so
+    // now there is nothing to check and nothing runs.
     let fx = Fx::new("lostclaim", true, true).await;
     let runner = fx.runner().await;
     let id = fx.filed(PARAMS).await;
@@ -735,9 +792,15 @@ async fn a_lost_claim_reply_still_runs_the_recipe_exactly_once() {
         }),
         "the claim is journaled before it is sent"
     );
+    let runner = step(runner).await;
+    assert_unverified(&fx, id).await;
+    assert_eq!(fx.recipe_journal().unfinished().unwrap(), None);
+    // The recipe is not blocked: the next request runs.
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    fx.approve(id).await;
     let _runner = step(runner).await;
-    let st = fx.status(id).await;
-    assert_eq!(st["result"], "ran", "{st}");
+    assert_eq!(fx.status(id).await["result"], "ran");
     assert_eq!(fx.recipe_record().matches("call\n").count(), 1);
 }
 
@@ -906,6 +969,12 @@ struct Between {
     /// Hand out every polled job under this kind, whatever kind it is, as a
     /// daemon that pairs kinds and names wrongly could.
     poll_kind: Arc<Mutex<Option<&'static str>>>,
+    /// Every claim the daemon answered with 200, as the daemon answered it.
+    claims: Arc<Mutex<Vec<Value>>>,
+    /// While set, every claim's answer has its `approval` replaced by this,
+    /// or taken away when this is `null`: what a daemon that lies about an
+    /// approval, or one from before approvals were forwarded, hands over.
+    claim_approval: Arc<Mutex<Option<Value>>>,
 }
 
 async fn pass_on(State(b): State<Between>, req: Request) -> Response {
@@ -974,6 +1043,20 @@ async fn pass_on(State(b): State<Between>, req: Request) -> Response {
         }
         _ => answer,
     };
+    let answer = if parts.uri.path() == "/api/runner/claim" && status == 200 {
+        let mut reply: Value = serde_json::from_slice(&answer).unwrap();
+        b.claims.lock().unwrap().push(reply.clone());
+        match b.claim_approval.lock().unwrap().clone() {
+            Some(Value::Null) => {
+                reply.as_object_mut().unwrap().remove("approval");
+            }
+            Some(other) => reply["approval"] = other,
+            None => {}
+        }
+        serde_json::to_vec(&reply).unwrap()
+    } else {
+        answer
+    };
     let answer = if swap && status == 200 {
         let mut scope: Value = serde_json::from_slice(&answer).unwrap();
         scope["args"] = json!("f".repeat(64));
@@ -997,6 +1080,8 @@ async fn between(upstream: &str, older: bool) -> (Between, String) {
         swap_claim: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         drop_claim_reply: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         poll_kind: Arc::new(Mutex::new(None)),
+        claims: Arc::new(Mutex::new(Vec::new())),
+        claim_approval: Arc::new(Mutex::new(None)),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1297,4 +1382,349 @@ async fn a_stray_entry_among_the_recipe_journals_does_not_stop_the_runner() {
     let _runner = fx.runner().await;
     assert_eq!(fx.recipe_journal().unfinished().unwrap(), None);
     assert!(recipes.join("restore-marker").is_file(), "left as it was");
+}
+
+// ---------------------------------------------------------------------
+// The runner checks the approval itself (M5). In each test below the daemon
+// says the job is approved; what differs is the approval it hands over.
+// ---------------------------------------------------------------------
+
+/// Job `id` ended `recipe_failed` as `approval_unverified`, with no detail,
+/// and nothing was started for it: no command, no secret, no job directory.
+async fn assert_unverified(fx: &Fx, id: u64) {
+    let st = fx.status(id).await;
+    assert_eq!(st["result"], "recipe_failed", "{st}");
+    assert_eq!(st["failure"]["category"], "approval_unverified", "{st}");
+    assert_eq!(st["failure"]["detail"], Value::Null, "{st}");
+    assert_eq!(st["run"], Value::Null, "{st}");
+    assert_eq!(fx.recipe_record(), "", "nothing ran");
+    assert_eq!(fx.secret_calls(), "", "no secret was resolved");
+    fx.assert_no_job_dirs();
+}
+
+/// The recipe's `nonce.json`.
+fn nonce_record(fx: &Fx) -> Value {
+    let paths = ProjectPaths::for_recipe(&fx.cfg.state_dir, RECIPE).unwrap();
+    serde_json::from_slice(&std::fs::read(paths.nonce_json()).unwrap()).unwrap()
+}
+
+/// The scope and nonce of the recipe job now waiting on the approver, as
+/// the daemon shows them.
+async fn waiting_scope(fx: &Fx) -> (shoephone::scope::RecipeScope, String) {
+    let job = fx.get("/api/pending").await["job"].clone();
+    let text = |name: &str| job["scope"][name].as_str().unwrap().to_owned();
+    let scope = shoephone::scope::RecipeScope {
+        recipe: text("recipe"),
+        definition: text("definition"),
+        args: text("args"),
+        tree: None,
+        runner_nonce: text("runner_nonce"),
+    };
+    (scope, job["nonce"].as_str().unwrap().to_owned())
+}
+
+/// An approval made here and not by the daemon's ceremony: `key` signs the
+/// challenge for `scope` and `nonce` with `flags`, in the form the daemon
+/// hands an approval to the runner.
+fn crafted(
+    key: &softkey::SoftKey,
+    scope: &shoephone::scope::RecipeScope,
+    nonce: &str,
+    flags: u8,
+) -> Value {
+    let challenge = softkey::b64url(&softkey::sha256(&scope.bytes_to_sign(nonce).unwrap()));
+    let signed = key.assert_as(&challenge, flags, "", &key.origin, 99);
+    json!({
+        "nonce": nonce,
+        "credential_id": signed["id"],
+        "authenticator_data": signed["response"]["authenticatorData"],
+        "client_data_json": signed["response"]["clientDataJSON"],
+        "signature": signed["response"]["signature"],
+    })
+}
+
+/// A fixture whose runner talks to the daemon through a [`Between`], with a
+/// recipe request submitted and waiting on the approver.
+async fn waiting_behind_a_stand_in(name: &str) -> (Fx, Between, Runner, u64) {
+    let mut fx = Fx::new(name, true, true).await;
+    let (b, url) = between(&fx.base, false).await;
+    fx.cfg.daemon = url;
+    let runner = fx.runner().await;
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    assert_eq!(fx.status(id).await["state"], "waiting");
+    (fx, b, runner, id)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_claim_carries_the_approval_for_a_recipe_and_nothing_new_for_terraform() {
+    let (fx, b, runner, id) = waiting_behind_a_stand_in("claimshape").await;
+    // The runner nonce is on disk, for this job, before anyone is asked.
+    let (scope, nonce) = waiting_scope(&fx).await;
+    assert_eq!(
+        nonce_record(&fx),
+        json!({"job": id.to_string(), "runner_nonce": scope.runner_nonce, "used": false})
+    );
+    fx.approve(id).await;
+    let runner = step(runner).await;
+    assert_eq!(fx.status(id).await["result"], "ran");
+    assert_eq!(nonce_record(&fx)["used"], true, "spent before the run");
+
+    let claim = b.claims.lock().unwrap()[0].clone();
+    assert_eq!(claim["kind"], "recipe");
+    assert_eq!(claim["runner_nonce"], json!(scope.runner_nonce));
+    let approval = claim["approval"].as_object().expect("an approval");
+    let mut members: Vec<&str> = approval.keys().map(String::as_str).collect();
+    members.sort_unstable();
+    assert_eq!(
+        members,
+        [
+            "authenticator_data",
+            "client_data_json",
+            "credential_id",
+            "nonce",
+            "signature"
+        ],
+        "the assertion and the nonce, nothing else"
+    );
+    assert_eq!(approval["nonce"], json!(nonce));
+    assert_eq!(
+        approval["credential_id"],
+        json!(softkey::b64url(&fx.device.lock().unwrap().key.cred_id))
+    );
+    // Rollout rule 3: a runner from before the approval reads a claim's
+    // answer as a scope alone. It still can.
+    let older: shoephone::api::JobScopeWire = serde_json::from_value(claim.clone()).unwrap();
+    assert!(matches!(older, shoephone::api::JobScopeWire::Recipe(_)));
+
+    // A trust's and an apply's claim are what they were: the scope's own
+    // members and no other.
+    let _runner = fx.trust_then_apply(runner).await;
+    let claims = b.claims.lock().unwrap().clone();
+    assert_eq!(claims.len(), 3);
+    for (claim, kind) in claims[1..].iter().zip(["trust", "apply"]) {
+        assert_eq!(claim["kind"], kind);
+        assert!(claim.get("approval").is_none(), "{claim}");
+        let scope: shoephone::api::JobScopeWire = serde_json::from_value(claim.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&scope).unwrap(), *claim);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_the_daemon_marks_approved_with_no_signature_runs_nothing() {
+    // The daemon's approval forged: the job is approved, by the test hook,
+    // and no device signed anything.
+    let fx = Fx::new("forged", true, true).await;
+    let runner = fx.runner().await;
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    fx.approve_by_hook(id).await;
+    assert_eq!(fx.status(id).await["state"], "approved");
+    let runner = step(runner).await;
+    assert_unverified(&fx, id).await;
+    assert_eq!(nonce_record(&fx)["used"], false, "the nonce was not spent");
+    assert_eq!(
+        fx.ledger_kinds(id).await,
+        [
+            "recipe_requested",
+            "recipe_started",
+            "recipe_waiting",
+            "job_approved",
+            "recipe_failed"
+        ]
+    );
+    // The recipe is not blocked: a request a device approves runs.
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    fx.approve(id).await;
+    let _runner = step(runner).await;
+    assert_eq!(fx.status(id).await["result"], "ran");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_daemon_that_forwards_no_approval_gets_every_recipe_refused_and_terraform_works() {
+    // Rollout rule 3: this runner beside a daemon from before approvals
+    // were forwarded. The device does approve; the claim's answer is the
+    // scope alone, as that daemon sends it.
+    let (fx, b, mut runner, mut id) = waiting_behind_a_stand_in("noforward").await;
+    *b.claim_approval.lock().unwrap() = Some(Value::Null);
+    for round in 0..2 {
+        if round > 0 {
+            id = fx.filed(PARAMS).await;
+            runner = step(runner).await;
+        }
+        fx.approve(id).await;
+        runner = step(runner).await;
+        assert_unverified(&fx, id).await;
+    }
+    let _runner = fx.trust_then_apply(runner).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_signed_by_an_unlisted_key_runs_nothing() {
+    // The device enrolled with the daemon is not the one the runner lists.
+    let mut fx = Fx::new("unlisted", true, true).await;
+    let stranger = softkey::SoftKey::new("localhost", "http://localhost");
+    fx.cfg.approvers = [("phone".to_string(), listed(&stranger))].into();
+    let (b, url) = between(&fx.base, false).await;
+    fx.cfg.daemon = url;
+    let runner = fx.runner().await;
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    fx.approve(id).await;
+    let runner = step(runner).await;
+    assert_unverified(&fx, id).await;
+
+    // And a key the runner does not list, signing under the credential id
+    // of the one it does.
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    let (scope, nonce) = waiting_scope(&fx).await;
+    let mut forged = crafted(&fx.device.lock().unwrap().key, &scope, &nonce, 0x05);
+    forged["credential_id"] = json!(softkey::b64url(&stranger.cred_id));
+    *b.claim_approval.lock().unwrap() = Some(forged);
+    fx.approve(id).await;
+    let _runner = step(runner).await;
+    assert_unverified(&fx, id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_of_a_different_scope_runs_nothing() {
+    // The listed device signs, with this job's runner nonce and the
+    // daemon's nonce, a scope with other arguments: what the approver
+    // would have signed had the daemon shown them something else.
+    let (fx, b, runner, id) = waiting_behind_a_stand_in("otherscope").await;
+    let (mut scope, nonce) = waiting_scope(&fx).await;
+    scope.args = "f".repeat(64);
+    let other = crafted(&fx.device.lock().unwrap().key, &scope, &nonce, 0x05);
+    *b.claim_approval.lock().unwrap() = Some(other);
+    fx.approve(id).await;
+    let _runner = step(runner).await;
+    assert_unverified(&fx, id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_for_a_different_relying_party_runs_nothing() {
+    let (fx, b, runner, id) = waiting_behind_a_stand_in("otherrp").await;
+    let (scope, nonce) = waiting_scope(&fx).await;
+    let elsewhere = {
+        let mut device = fx.device.lock().unwrap();
+        device.key.rp_id = "elsewhere.example.internal".into();
+        let made = crafted(&device.key, &scope, &nonce, 0x05);
+        device.key.rp_id = "localhost".into();
+        made
+    };
+    *b.claim_approval.lock().unwrap() = Some(elsewhere);
+    fx.approve(id).await;
+    let _runner = step(runner).await;
+    assert_unverified(&fx, id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_without_user_presence_runs_nothing() {
+    let (fx, b, runner, id) = waiting_behind_a_stand_in("notpresent").await;
+    let (scope, nonce) = waiting_scope(&fx).await;
+    // User verified, user not present.
+    let absent = crafted(&fx.device.lock().unwrap().key, &scope, &nonce, 0x04);
+    *b.claim_approval.lock().unwrap() = Some(absent);
+    fx.approve(id).await;
+    let _runner = step(runner).await;
+    assert_unverified(&fx, id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_approval_replayed_for_a_second_job_runs_nothing() {
+    let (fx, b, runner, first) = waiting_behind_a_stand_in("replayed").await;
+    fx.approve(first).await;
+    let runner = step(runner).await;
+    assert_eq!(fx.status(first).await["result"], "ran");
+    let used = b.claims.lock().unwrap()[0]["approval"].clone();
+    assert!(used.is_object());
+
+    // The same request again. The device approves it too, so the daemon's
+    // own state is in order; the runner is handed the first job's approval.
+    let second = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    *b.claim_approval.lock().unwrap() = Some(used);
+    fx.approve(second).await;
+    let _runner = step(runner).await;
+    let st = fx.status(second).await;
+    assert_eq!(st["result"], "recipe_failed", "{st}");
+    assert_eq!(st["failure"]["category"], "approval_unverified", "{st}");
+    assert_eq!(
+        fx.recipe_record().matches("call\n").count(),
+        1,
+        "only the first job's command ran"
+    );
+    assert_eq!(
+        nonce_record(&fx),
+        json!({
+            "job": second.to_string(),
+            "runner_nonce": b.claims.lock().unwrap()[1]["runner_nonce"],
+            "used": false
+        }),
+        "the second job's nonce was not spent"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runner_nonce_already_spent_is_not_accepted_again() {
+    // A good approval of this very job, and the record says its nonce was
+    // used before: the approval is not acted on a second time.
+    let fx = Fx::new("spent", true, true).await;
+    let runner = fx.runner().await;
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    let mut record = nonce_record(&fx);
+    record["used"] = json!(true);
+    let paths = ProjectPaths::for_recipe(&fx.cfg.state_dir, RECIPE).unwrap();
+    std::fs::write(paths.nonce_json(), record.to_string()).unwrap();
+    fx.approve(id).await;
+    let runner = step(runner).await;
+    assert_unverified(&fx, id).await;
+
+    // So is one whose record names another job.
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    let mut record = nonce_record(&fx);
+    record["job"] = json!((id + 100).to_string());
+    std::fs::write(paths.nonce_json(), record.to_string()).unwrap();
+    fx.approve(id).await;
+    let _runner = step(runner).await;
+    assert_unverified(&fx, id).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_recipes_and_no_approver_keys_every_recipe_is_refused_and_terraform_works() {
+    // Rollout rule 1: a runner that has recipes and lists no device, as one
+    // upgraded from before approvals were checked. It fails closed, and
+    // before anyone is asked.
+    let mut fx = Fx::new("nokeys", true, true).await;
+    fx.cfg.approval = None;
+    fx.cfg.approvers = BTreeMap::new();
+    let mut runner = fx.runner().await;
+    assert_eq!(fx.listed().await, [RECIPE]);
+    for _ in 0..2 {
+        let id = fx.filed(PARAMS).await;
+        runner = step(runner).await;
+        let st = fx.status(id).await;
+        assert_eq!(st["result"], "plan_failed", "{st}");
+        assert_eq!(st["failure"]["category"], "no_approver_keys", "{st}");
+        assert_eq!(
+            fx.get("/api/pending").await["job"],
+            Value::Null,
+            "the approver was never asked"
+        );
+    }
+    assert_eq!(fx.recipe_record(), "", "nothing ran");
+    assert_eq!(fx.secret_calls(), "", "no secret was resolved");
+    assert!(
+        !ProjectPaths::for_recipe(&fx.cfg.state_dir, RECIPE)
+            .unwrap()
+            .nonce_json()
+            .exists(),
+        "no nonce was drawn"
+    );
+    // A trust and an apply need no approver key.
+    let _runner = fx.trust_then_apply(runner).await;
 }
