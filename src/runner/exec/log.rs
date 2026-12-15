@@ -170,7 +170,10 @@ mod tests {
                 let m = fs::symlink_metadata(&dir).unwrap();
                 assert_eq!(m.mode() & 0o777, 0o700, "{}", dir.display());
             }
-            assert_eq!(fs::read_dir(log_dir.join("rotate-logs")).unwrap().count(), 8);
+            assert_eq!(
+                fs::read_dir(log_dir.join("rotate-logs")).unwrap().count(),
+                8
+            );
         }
     }
 

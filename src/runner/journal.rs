@@ -474,6 +474,68 @@ mod tests {
     }
     use crate::runner::state;
 
+    #[test]
+    fn two_jobs_of_one_recipe_keep_their_journals_and_nonces_apart() {
+        // Backlog B33. Before, both were one file per recipe: the second
+        // submit replaced the first job's nonce, and the second claim was
+        // refused while the first was open.
+        let dir = tempfile::tempdir().unwrap();
+        let recipe = ProjectPaths::for_recipe(dir.path(), "fan-out").unwrap();
+        let job = |id| ProjectPaths::for_recipe_job(dir.path(), "fan-out", id).unwrap();
+        let (n7, n8) = ("7".repeat(64), "8".repeat(64));
+        NonceRecord::new(&job(7)).submit(7, &n7).unwrap();
+        NonceRecord::new(&job(8)).submit(8, &n8).unwrap();
+        Journal::new(&job(7)).claim(7, "recipe").unwrap();
+        Journal::new(&job(8)).claim(8, "recipe").unwrap();
+        // Each spends its own nonce, once, and not the other's.
+        assert!(NonceRecord::new(&job(8)).spend(8, &n7).is_err());
+        assert!(NonceRecord::new(&job(8)).spend(7, &n7).is_err());
+        NonceRecord::new(&job(7)).spend(7, &n7).unwrap();
+        NonceRecord::new(&job(8)).spend(8, &n8).unwrap();
+        assert!(NonceRecord::new(&job(7)).spend(7, &n7).is_err());
+        Journal::new(&job(7)).begin_recipe(7).unwrap();
+        assert_eq!(
+            Journal::new(&job(8)).unfinished().unwrap(),
+            Some(Unfinished::Claimed {
+                job: 8,
+                kind: "recipe".into()
+            }),
+            "untouched by the other job's start"
+        );
+        assert_eq!(recipe_job_ids(&recipe).unwrap(), (vec![7, 8], vec![]));
+        // Nothing is written where a runner from before kept its one job.
+        assert!(!recipe.journal_json().exists() && !recipe.nonce_json().exists());
+
+        // A job that is over is forgotten whole, and its nonce with it.
+        forget_recipe_job(&job(7)).unwrap();
+        forget_recipe_job(&job(7)).unwrap();
+        assert_eq!(recipe_job_ids(&recipe).unwrap().0, [8]);
+        assert!(matches!(
+            NonceRecord::new(&job(7)).spend(7, &n7),
+            Err(SpendError::Refused(_))
+        ));
+        assert_eq!(Journal::new(&job(7)).unfinished().unwrap(), None);
+    }
+
+    #[test]
+    fn only_a_directory_named_by_a_job_id_is_a_jobs_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let recipe = ProjectPaths::for_recipe(dir.path(), "fan-out").unwrap();
+        assert_eq!(
+            recipe_job_ids(&recipe).unwrap(),
+            (vec![], vec![]),
+            "no jobs/"
+        );
+        let jobs = recipe.recipe_jobs_dir();
+        for name in ["12", "3", "007", "+4", "x", "18446744073709551616"] {
+            std::fs::create_dir_all(jobs.join(name)).unwrap();
+        }
+        std::fs::write(jobs.join("5"), b"a file, not a directory").unwrap();
+        let (ids, stray) = recipe_job_ids(&recipe).unwrap();
+        assert_eq!(ids, [3, 12], "in order");
+        assert_eq!(stray, ["+4", "007", "18446744073709551616", "5", "x"]);
+    }
+
     fn read(j: &Journal) -> state::Journal {
         serde_json::from_slice(&std::fs::read(&j.path).unwrap()).unwrap()
     }

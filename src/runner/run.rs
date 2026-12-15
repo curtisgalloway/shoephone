@@ -980,6 +980,7 @@ impl Runner {
         for name in self.recipe_journals()? {
             self.recover_recipe_jobs(&name)?;
         }
+        self.merge_duplicates()?;
         self.deliver().map_err(StartupError::Retry)?;
         self.catalog_due = true;
         self.offer_catalog();
@@ -1027,6 +1028,78 @@ impl Runner {
         }
         names.sort();
         Ok(names)
+    }
+
+    /// Makes each job id appear once among the recovered results. Two open
+    /// records for one id (a job's own journal and an older one, or two
+    /// names under one id) do not come from an honest daemon and a sound
+    /// disk. The job is then reported once: with the result both records
+    /// hold when they agree, and as an unknown outcome when they do not,
+    /// since nobody can say which is true. That result is written to the
+    /// record that is kept before the other record is closed, so a restart
+    /// in between loses nothing.
+    fn merge_duplicates(&mut self) -> Result<(), StartupError> {
+        let mut k = 1;
+        while k < self.unreported.len() {
+            let id = self.unreported[k].body.id;
+            let Some(first) = (0..k).find(|&i| self.unreported[i].body.id == id) else {
+                k += 1;
+                continue;
+            };
+            let dup = self.unreported.remove(k);
+            let fatal = |what: &str, e: &dyn fmt::Display| {
+                StartupError::Fatal(format!(
+                    "job {id} has two open records and {what} ({e}); check its state by hand"
+                ))
+            };
+            eprintln!(
+                "shoephone-runner: job {id} is open in two records ({} and {}); reported once",
+                self.unreported[first].project.escape_debug(),
+                dup.project.escape_debug()
+            );
+            let kept = &mut self.unreported[first];
+            let agree = serde_json::to_value(&kept.body).ok()
+                == serde_json::to_value(FinishBody {
+                    project: kept.body.project.clone(),
+                    ..dup.body.clone()
+                })
+                .ok();
+            if !agree {
+                kept.body.result = "outcome_unknown".to_string();
+                kept.body.failure = None;
+                kept.body.run = None;
+                if kept.install {
+                    // The trust is not reported, so it does not stand.
+                    kept.install = false;
+                    if let Ok(paths) = kept.record.paths(&self.cfg.state_dir, &kept.project, id) {
+                        install_undo(&paths);
+                    }
+                }
+                kept.record
+                    .paths(&self.cfg.state_dir, &kept.project, id)
+                    .map_err(|e| fatal("one cannot be found", &e))
+                    .and_then(|paths| {
+                        Journal::new(&paths)
+                            .report(id, "outcome_unknown", None)
+                            .map_err(|e| fatal("one cannot be written", &e))
+                    })?;
+            }
+            let paths = dup
+                .record
+                .paths(&self.cfg.state_dir, &dup.project, id)
+                .map_err(|e| fatal("one cannot be found", &e))?;
+            if dup.install {
+                install_undo(&paths);
+            }
+            if dup.record == Record::RecipeJob {
+                forget_recipe_job(&paths).map_err(|e| fatal("one cannot be closed", &e))?;
+            } else {
+                Journal::new(&paths)
+                    .close(id)
+                    .map_err(|e| fatal("one cannot be closed", &e))?;
+            }
+        }
+        Ok(())
     }
 
     /// Everything recipe `name` left open, queued as results to deliver:
@@ -1481,6 +1554,11 @@ impl Runner {
             self.catalog_due = true;
         }
         self.offer_catalog();
+        // The daemon is not trusted to name a job once. An answer about a
+        // job that a worker is running, or whose result is not delivered
+        // yet, is not acted on in any way: that job's directories, journal
+        // and nonce record belong to its run until it is over.
+        let job = job.filter(|j| !self.ignored_as_busy(j));
         // The answer says something about one job at most. What became of
         // every other job this runner submitted is asked, not assumed.
         let others = self.check_pending(job.as_ref().map(|j| j.id));
@@ -1500,6 +1578,34 @@ impl Runner {
         acted.and(others)
     }
 
+    /// True while job `id` is busy: a worker is running it, or its result
+    /// is known and not yet delivered. Together these are the busy ids. An
+    /// id is busy from the moment its worker is started until its result
+    /// has been delivered or refused for good; at a stop, a result still
+    /// undelivered is in its journal for the next start. Both lists are
+    /// touched by the polling thread only.
+    fn busy(&self, id: u64) -> bool {
+        self.running.iter().any(|r| r.id == id) || self.unreported.iter().any(|u| u.body.id == id)
+    }
+
+    /// Whether a poll's answer names a busy job, in which case it is logged
+    /// and nothing at all is done with it: no job directory is made, no
+    /// nonce is recorded, nothing is journaled, claimed or removed, and no
+    /// second worker is started.
+    fn ignored_as_busy(&self, j: &RunnerJob) -> bool {
+        let busy = self.busy(j.id);
+        if busy {
+            eprintln!(
+                "shoephone-runner: the daemon handed out job {} again ({}, {}) while this \
+                 runner is still running or reporting it; ignored",
+                j.id,
+                j.kind.escape_debug(),
+                j.state.escape_debug()
+            );
+        }
+        busy
+    }
+
     /// Looks at every job this runner submitted, other than `except` (the
     /// job the poll just answered about): has it ended without coming back
     /// for a claim (declined, timed out, killed, refused), or was a claim's
@@ -1516,6 +1622,12 @@ impl Runner {
             .collect();
         let mut first_error = None;
         for id in ids {
+            // Never true while the lists are kept as they are (a job leaves
+            // `pending` when it is claimed); checked all the same, because
+            // what follows may remove the job's state.
+            if self.busy(id) {
+                continue;
+            }
             let Some(mut p) = self.pending.remove(&id) else {
                 continue;
             };
@@ -1615,6 +1727,9 @@ impl Runner {
     }
 
     fn on_approved(&mut self, j: RunnerJob) -> Result<(), String> {
+        if self.busy(j.id) {
+            return Ok(());
+        }
         let Some(mut p) = self.pending.remove(&j.id) else {
             return self.orphan(&j);
         };
@@ -1670,6 +1785,9 @@ impl Runner {
     /// An approval this process has no plan for (it restarted after the
     /// submit): claim it and fail it, so it ends now with nothing applied.
     fn orphan(&mut self, j: &RunnerJob) -> Result<(), String> {
+        if self.busy(j.id) {
+            return Ok(());
+        }
         if j.kind == "recipe" {
             return self.orphan_recipe(j);
         }
@@ -1720,6 +1838,9 @@ impl Runner {
     /// configuration still has the recipe. No limit on running recipes
     /// applies: nothing is run.
     fn orphan_recipe(&mut self, j: &RunnerJob) -> Result<(), String> {
+        if self.busy(j.id) {
+            return Ok(());
+        }
         // The other half of the note in `orphan`: a recipe job named after
         // one of this runner's projects is claimed and failed too, recorded
         // as a recipe job, by its kind.
@@ -1779,6 +1900,11 @@ impl Runner {
     fn settle_orphans(&mut self) -> Result<(), String> {
         let mut open = std::mem::take(&mut self.unsettled).into_iter();
         while let Some((name, id)) = open.next() {
+            // A job with a worker or an unsent result is not an orphan,
+            // whatever put it on this list; its state is left alone.
+            if self.busy(id) {
+                continue;
+            }
             let state = match self.client.job(id) {
                 Ok(status) => status.map(|s| s.state),
                 Err(_) => {
@@ -1810,6 +1936,9 @@ impl Runner {
     }
 
     fn on_work(&mut self, j: RunnerJob) -> Result<(), String> {
+        if self.busy(j.id) {
+            return Ok(());
+        }
         if self.pending.len() >= MAX_PENDING {
             // More submitted jobs than an honest daemon can have open.
             eprintln!(
@@ -2981,6 +3110,137 @@ mod tests {
                 "{category}"
             );
         }
+    }
+
+    #[test]
+    fn a_runner_holding_too_many_submitted_jobs_refuses_new_work_and_plans_nothing() {
+        use std::io::{BufRead, BufReader, Read as _, Write as _};
+        use std::sync::Mutex;
+        // A stand-in daemon that takes any request and notes its path and
+        // body.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let noted = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let path = line.split(' ').nth(1).unwrap_or_default().to_string();
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    let header = header.trim().to_ascii_lowercase();
+                    if header.is_empty() {
+                        break;
+                    }
+                    if let Some(n) = header.strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                noted
+                    .lock()
+                    .unwrap()
+                    .push((path, String::from_utf8(body).unwrap()));
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                          content-length: 2\r\nconnection: close\r\n\r\n{}",
+                    )
+                    .unwrap();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("runner.key");
+        PrivateKey::random(&mut ssh_key::rand_core::OsRng, ssh_key::Algorithm::Ed25519)
+            .unwrap()
+            .write_openssh_file(&key, ssh_key::LineEnding::LF)
+            .unwrap();
+        let cfg = RunnerConfig {
+            name: "runner-1".into(),
+            daemon: url,
+            key,
+            state_dir: dir.path().join("state"),
+            log_dir: dir.path().join("logs"),
+            log_days: 30,
+            terraform: "/usr/bin/false".into(),
+            plugin_dir: dir.path().join("plugins"),
+            bwrap: "/usr/bin/bwrap".into(),
+            review_user: "shoephone-review".into(),
+            terraform_user: "shoephone-terraform".into(),
+            secret_command: vec!["/usr/bin/false".into()],
+            secret_env: Vec::new(),
+            terraform_timeout_minutes: 1,
+            projects: BTreeMap::new(),
+            recipes: BTreeMap::new(),
+            approval: None,
+            approvers: BTreeMap::new(),
+        };
+        let mut runner = Runner::new(cfg).unwrap();
+        let waiting = |id: u64| Pending {
+            id,
+            project: "web".into(),
+            job_dir: dir.path().join("none"),
+            scope: JobScopeWire::Recipe(RecipeScopeWire {
+                recipe: "web".into(),
+                definition: "0".repeat(64),
+                args: "0".repeat(64),
+                tree: None,
+                runner_nonce: "0".repeat(64),
+            }),
+            work: Work::Trust {
+                archive: Vec::new(),
+            },
+            submitted: Instant::now(),
+            submitted_wall: SystemTime::now(),
+            approved: false,
+        };
+        let job = |id: u64| -> RunnerJob {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "project": "web", "kind": "trust", "state": "working",
+                "allow_destroy": false,
+            }))
+            .unwrap()
+        };
+        for id in 1..=MAX_PENDING as u64 {
+            runner.pending.insert(id, waiting(id));
+        }
+        runner.on_work(job(99)).unwrap();
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests[0].0, "/api/runner/refuse");
+        let refusal: serde_json::Value = serde_json::from_str(&requests[0].1).unwrap();
+        assert_eq!(
+            (
+                &refusal["id"],
+                &refusal["result"],
+                &refusal["failure"]["category"]
+            ),
+            (
+                &serde_json::json!(99),
+                &serde_json::json!("plan_failed"),
+                &serde_json::json!("runner_busy")
+            )
+        );
+        assert_eq!(runner.pending.len(), MAX_PENDING, "nothing was added");
+        assert!(
+            !runner.job_dir(99).exists(),
+            "and no job directory was made"
+        );
+
+        // One fewer, and the same job is planned: it gets as far as its own
+        // refusal (this runner has no such project), with a job directory
+        // made and removed on the way.
+        runner.pending.remove(&1);
+        runner.on_work(job(98)).unwrap();
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(requests[1].1.contains("unknown_project"), "{requests:?}");
     }
 
     #[test]

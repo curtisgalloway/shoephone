@@ -764,6 +764,59 @@ fn a_command_that_outlives_its_timeout_is_killed_with_its_children() {
     assert!(!alive(child), "the command's child survived its timeout");
 }
 
+#[test]
+fn one_runs_timeout_does_not_end_a_run_beside_it() {
+    // The timeout kills the process group of the command that outlived it,
+    // and only that one. Two commands that never end by themselves run on
+    // two threads, as the runner's workers do; the second is started once
+    // the first has recorded that it is running. The first is given 3 s
+    // and the second 800 ms. If the second's kill reached the first, the
+    // first would end well before its own 3 s.
+    let fx = fixture();
+    let other = Fx {
+        root: tempfile::tempdir().unwrap(),
+        cfg: fx.cfg.clone(),
+    };
+    let running = other.path("record");
+    let longer = std::thread::spawn(move || {
+        no_sandbox();
+        let dir = other.path("job");
+        fs::create_dir_all(&dir).unwrap();
+        let recipe = other.recipe("hang", &[], ID_AND_SNAPSHOT);
+        let resolved = resolve_recipe(&other.cfg, &recipe).unwrap();
+        let args = recipe.render(&[]).unwrap();
+        let signed = recipe.definition_digest().unwrap();
+        let job = RecipeJob { id: 201, dir: &dir };
+        let timeout = Duration::from_secs(3);
+        run_recipe_within(
+            &other.cfg, &recipe, &job, &args, &signed, &resolved, timeout,
+        )
+        .unwrap()
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !fs::read_to_string(&running).is_ok_and(|r| r.contains("pid:")) {
+        assert!(Instant::now() < deadline, "the first command never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let shorter = run(
+        &fx,
+        &fx.recipe("hang", &[], ID_AND_SNAPSHOT),
+        Duration::from_millis(800),
+    )
+    .unwrap();
+    assert!(shorter.timed_out);
+    assert!(
+        shorter.duration < Duration::from_millis(2500),
+        "{shorter:?}"
+    );
+    let longer = longer.join().unwrap();
+    assert!(longer.timed_out, "{longer:?}");
+    assert!(
+        longer.duration >= Duration::from_secs(3),
+        "it ran its own time out: {longer:?}"
+    );
+}
+
 // ---------------------------------------------------------------------
 // The program that runs is the program that was hashed
 
