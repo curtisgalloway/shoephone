@@ -9,16 +9,71 @@ Design: [recipe job design](../superpowers/specs/2026-12-07-recipe-job-design.md
 Plan: [recipe jobs](../superpowers/plans/2026-12-09-recipe-jobs.md#m4a--the-daemon-knows-recipe-jobs).
 Notebook: [M4a chapter](../notebook/M4a.md).
 
-**Status: implementation complete, review pending.** The closing review is
-the orchestrating session's and has not run. This milestone is not complete
-until it has and its findings are settled; see [Review](#review).
+**Status: complete.** The independent review ran after the implementation
+and before the checkpoint commit; its findings are settled under
+[Review](#review).
 
-Starting revision: `2cb5d98`, the head of M3's branch, whose pull request
-was open when this work began. Branch `recipes-m4a`, no pre-existing
-working-tree changes. The orchestrating session rebases this branch onto
-`main` after M3 merges, so the hashes below are from before that rebase.
-Milestone commits: `f90ba76` (the implementation), `2ee835d` (the tests),
-then the commit that adds these records.
+Starting revision: the work began at `2cb5d98`, the head of M3's branch,
+while M3's pull request was open. After M3 merged, the orchestrating
+session rebased this branch onto `origin/main` at `e4839f8`, which is the
+starting revision now. Branch `recipes-m4a`, no pre-existing working-tree
+changes. Milestone commits: `440987a` (the implementation), `6f094a2` (the
+tests), `8153907` (the records before review), `f6ce14c` (review fixes),
+then the checkpoint commit `recipes: M4a — the daemon knows recipe jobs`.
+The notebook's first session names the first two by their hashes from
+before the rebase.
+
+## Milestone definition
+
+Moved here from the plan when the milestone closed.
+
+**Design coverage:** R1 (the daemon's refusal), R6, R8 (what the daemon
+carries), R11.
+**Dependencies:** M1. (M3's executor is not called from here.)
+**In scope:** the daemon's recipe configuration and routes; wire types; the
+catalog upload; ledger kinds; pushes; the test-hook approval; backlog B7
+(the daemon's placeholders) and B14 (the daemon's side).
+**Out of scope:** the approve page's recipe view, the runner's loop, the
+runner producing its catalog, B16 and the rest of B9 (all M4b);
+runner-side signature checks (M5); the CLI verbs (M6).
+
+#### Implementation steps
+
+1. `src/config.rs`: `[recipes.<name>] runner = "..."` and `parallel`,
+   checked at load like projects. The daemon calls `Jobs::set_recipes`.
+2. `src/api.rs`: `RunBody`, the recipe scope and display wire types, the
+   catalog types, and the run report on `JobStatus`.
+3. `src/server.rs`: `POST /api/run`, `GET /api/recipes`, the runner's catalog
+   upload, and the recipe arms in `job_status`, `job_pending_view`,
+   `runner_job`, `scope_from_wire`/`scope_to_wire`, `check_consistency`,
+   `runner_finish`, `result_name`, and the `test_approve_job` hook.
+4. `src/store.rs` and `src/notify.rs`: ledger kinds and push kinds for recipe
+   events. `push_for_job` stays exhaustive.
+
+#### Acceptance criteria
+
+- [x] A daemon-level test takes a recipe from request to `ran` with a
+      test-hook approval, with the test acting as the runner, and the
+      declared result field arrives in the job status.
+- [x] A request for a recipe the daemon does not list is refused before it is
+      queued.
+- [x] The ledger holds a line, and the fake push topic a push, for each of:
+      requested, started, waiting, approved, finished.
+- [x] `GET /api/recipes` returns the runner's catalog and no secret name's
+      value.
+- [x] Rollout rules 1 to 4 each have a test or a statement in this file
+      (rule 5 does not apply: the runner's loop is untouched).
+
+#### Testing and review
+
+- Tests: `tests/recipe_jobs.rs` (new), unit tests in `src/server.rs`,
+  `src/config.rs` and `src/notify.rs`.
+- Verify with: the project checks.
+- Review focus: the unauthenticated agent-side endpoints (body limits, what
+  they reveal); that every job event still pushes; what a runner can make
+  the daemon show an agent or the approver.
+- Review method: `review-swarm`, run by the orchestrating session, which
+  can start reviewers; the implementing session cannot.
 
 ## Terms
 
@@ -117,18 +172,19 @@ Only `recipe_waiting` interrupts (time-sensitive). `recipe_failed` is
 
 ## Verification
 
-Run from the repository root at `2ee835d` (the records commit changes only
-Markdown), on the macOS build machine. The full output is kept in a private
-run directory outside the repository.
+Run from the repository root at `f6ce14c`, after the review fixes, on the
+macOS build machine. The checkpoint commit changes only Markdown. The full
+output is kept in a private run directory outside the repository.
 
 | Check | Result |
 |---|---|
 | `cargo fmt --check` | no output, exit 0 |
 | `cargo clippy --all-targets -- -D warnings` | `Finished`, no warnings, exit 0 |
-| `cargo test` | exit 0; 544 passed, 0 failed, 1 ignored across the 17 test binaries. The library suite: `test result: ok. 409 passed; 0 failed; 1 ignored` (401 at the starting revision). `tests/recipe_jobs.rs`: `test result: ok. 17 passed; 0 failed`. The ignored test is M3's Linux-only one. One library test starts the test binary again for a single test, which prints a further `1 passed; 409 filtered out` line; counting that line as M3's file did gives 545 against its 520. |
+| `cargo test` | exit 0; 547 passed, 0 failed, 1 ignored across the 17 test binaries (544 before the review fixes; M3's count at its close was 520, by a way of counting that includes the line described next, so 548 by that way). The library suite: `test result: ok. 412 passed; 0 failed; 1 ignored`. `tests/recipe_jobs.rs`: `test result: ok. 17 passed; 0 failed`. `tests/page.rs`: `3 passed`. The ignored test is M3's Linux-only one. One library test starts the test binary again for a single test, which prints a further `1 passed; 412 filtered out` line. |
 | `cargo build --release` | `Finished`, exit 0 |
 
-The library suite was also run twelve times in a row: 409 passed each time.
+Before the review fixes the library suite was also run twelve times in a
+row: 409 passed each time.
 See backlog B18 for what a subset of it does.
 
 ### Acceptance criteria
@@ -253,8 +309,8 @@ listed). What M4b owes: the runner must send the field.
 
 | Rule | How this milestone met it |
 |---|---|
-| 1. `main` is safe to deploy | With M4a alone no runner can run a recipe, and none uploads a catalog. So with a `[recipes]` table configured, every request is refused `recipe_unavailable` before it is queued (`an_unlisted_recipe_is_refused_before_it_is_queued`). If a catalog does exist and a job is queued, it still cannot hang: a runner that refuses it ends it at once with no cooldown (`a_recipe_job_its_runner_refuses_ends_cleanly_with_no_cooldown`); one nothing picks up ends `plan_failed` at the planning timeout and frees the slot (`a_recipe_job_nothing_picks_up_times_out_and_frees_the_slot`); one that reaches the approver ends by a decline or the approval timeout, since the web page refuses to sign a scope kind it does not know (`scopeWellFormed` in `assets/approve.html` answers false for it; read, not run); a claimed one that is never reported lapses to `outcome_unknown` (M1's `a_claimed_recipe_lapses_to_outcome_unknown_on_its_own_clock_beside_a_later_one`, and `a_recipe_whose_outcome_is_lost_ends_outcome_unknown` for a reported one). The existing requests' paths changed in these ways only: `runner_poll` returns a header map that is empty unless recipes are configured for that runner; `scope_to_wire` lost its `Option`; `job_status` takes one more argument; `check_consistency` refuses a trust or apply display that carries a `recipe` field. |
-| 2. Recipes are inert until configured | `without_a_recipes_table_the_daemon_behaves_as_before`: `POST /api/run` is `unknown_recipe`; `GET /api/recipes` is an empty list; a catalog uploaded anyway lists nothing; the poll's answer has no catalog header; then a trust and an apply run start to finish, and none of the five bodies the daemon answered with contains a `params`, `run` or `recipe` field; the ten pushes and the ten ledger kinds are the ones from before this plan. The existing suites (`tests/jobs.rs`, `tests/runner_loop.rs` and the rest) pass with no test changed. |
+| 1. `main` is safe to deploy | With M4a alone no runner can run a recipe, and none uploads a catalog. So with a `[recipes]` table configured, every request is refused `recipe_unavailable` before it is queued (`an_unlisted_recipe_is_refused_before_it_is_queued`). If a catalog does exist and a job is queued, it still cannot hang: a runner that refuses it ends it at once with no cooldown (`a_recipe_job_its_runner_refuses_ends_cleanly_with_no_cooldown`); one nothing picks up ends `plan_failed` at the planning timeout and frees the slot (`a_recipe_job_nothing_picks_up_times_out_and_frees_the_slot`); one that reaches the approver ends by a decline or the approval timeout, since the web page shows a kind it does not know under an "unknown request" band with the approve button off, and refuses to sign it (review S-F5; `page_rebuilds_trust_and_apply_bytes` in `tests/page.rs` runs both); a claimed one that is never reported lapses to `outcome_unknown` (M1's `a_claimed_recipe_lapses_to_outcome_unknown_on_its_own_clock_beside_a_later_one`, and `a_recipe_whose_outcome_is_lost_ends_outcome_unknown` for a reported one). The existing requests' paths changed in these ways only: `runner_poll` returns a header map that is empty unless recipes are configured for that runner; `scope_to_wire` lost its `Option`; `job_status` takes one more argument; `check_consistency` refuses a trust or apply display that carries a `recipe` field; `file_job` takes a check that is empty for a trust and an apply; the approve page's job view takes its labels from `jobLabels`, which gives a trust and an apply the words they had. |
+| 2. Recipes are inert until configured | `without_a_recipes_table_the_daemon_behaves_as_before`: `POST /api/run` is `unknown_recipe`; `GET /api/recipes` is an empty list; a catalog uploaded anyway lists nothing; the poll's answer has no catalog header; then a trust and an apply run start to finish, and none of the twenty bodies the daemon answered with, each read as the bytes received (review T-F2), contains a `params`, `run` or `recipe` field; the ten pushes and the ten ledger kinds are the ones from before this plan. The existing suites (`tests/jobs.rs`, `tests/runner_loop.rs` and the rest) pass with no test changed. |
 | 3. Mixed versions work | Tested, the mix this milestone can: a daemon that knows recipes with a runner that does not. `a_runner_that_does_not_know_recipes_still_trusts_and_applies`: the daemon asks for a catalog with a response header such a runner never reads; it sends none; its recipe stays unlisted and refused; its trust and apply run start to finish with bodies that carry no recipe field. A runner handed a recipe job anyway refuses it as an unknown kind (the existing runner's `on_work` does exactly this; read, not run) and the daemon ends the job cleanly (`a_recipe_job_its_runner_refuses_ends_cleanly_with_no_cooldown`). **Not tested here:** the other mix, a runner that knows recipes with a daemon that does not. There is no such runner yet; it is M4b's criterion. **One case that does not end at once:** a runner downgraded between a recipe's submit and its claim. The older runner claims the approval it has no plan for and cannot read the recipe scope in the answer, so the job is left claimed and ends `outcome_unknown`, at the claim lifetime at the latest. Nothing ran. Reasoned from the runner's `orphan` code, not tested. |
 | 4. Rolling back is possible | Nothing new is saved. Recipe jobs, catalogs and run reports live in memory; `a_recipe_job_adds_nothing_to_the_saved_state` reads `state.json` with a recipe claimed and finds the three fields it had before, version 1, and no recipe name or parameter, and finds the catalog in no file. **What a rollback of the daemon needs:** the `[recipes]` table removed from its configuration, because the older daemon refuses an unknown table and would not start. **What it loses:** recipe jobs in flight, which a restart drops in any case. **The ledger** gains five kinds. An older daemon reads the ledger for exactly `requested`, `approved`, `declined`, `timed_out` and `killed` (SSH windows) and for `trusted`; every other kind falls to a default arm (`Store::ledger_facts`; read). It serves the lines to the page and the app unchanged. The web page prints any kind as text with underscores turned to spaces. What the app's ledger view does with an unknown kind was not checked from this repository. → B1 |
 | 5. The runner's loop changes last | Not applicable. `src/runner/run.rs` gained three lines, `run: None` in its three `FinishBody` values, forced by the new field. The field is left out of the JSON when it is unset, so what the runner sends, and what its journal holds, are the same bytes as before. |
@@ -329,6 +385,25 @@ The implementing session's own:
   character is refused instead; so are such a description or secret name.
   Limits: 64 arguments of 4 KiB, 64 secret names of 256 characters, a
   description of 200.
+- **Arguments and secret names are printable ASCII only** (U+0020 to
+  U+007E; review S-F1). An allowed set was chosen over a list of
+  characters to refuse, because the list of characters that render blank
+  or invisible grows with Unicode and a missing entry is a way to show the
+  approver one command and run another. Cost: a recipe cannot take an
+  argument with a non-ASCII character; the runner should refuse such a
+  value itself, with its own category, before it submits. The description
+  (the operator's text) and the catalog may hold other letters, and refuse
+  every control, format, blank and non-ASCII space character
+  (`unseen` in `src/server.rs`).
+- **A recipe job's failure has a closed form** (review S-F2). A refusal
+  before the approver is asked may list parameter names
+  (`^[a-z_][a-z0-9_]{0,63}$`, at most 32) and carries no detail. A
+  `recipe_failed` lists nothing, and its detail is absent or an exit
+  status (`^-?[0-9]{1,11}$`). The review decision said to refuse any
+  failure that carries `addresses`; parameter names are kept on a refusal
+  because that is where M2's runner names the parameter that did not fit,
+  which is what R2 and the CLI need, and a name of that form cannot carry a
+  value. Raised with the orchestrating session in the hand-back.
 - **The run report.** `run = { exit_status, duration_ms, fields }`. The
   daemon holds it to the runner's limits again (16 fields, plain names,
   values of one readable line and at most 256 characters), because it
@@ -345,25 +420,68 @@ The implementing session's own:
 
 ## Review
 
-**Pending.** Method: `review-swarm`, as the plan names, run by the
-orchestrating session at the milestone's close and before the checkpoint
-commit. The session that implemented the milestone cannot start reviewers
-and did not substitute a self-review. Scope to review: `2cb5d98..` the
-head of `recipes-m4a`. This section is filled in when the findings and
-the decisions on them come back.
+**Method: `review-swarm`, run by the orchestrating session**, as the plan
+names, at the milestone's close and before the checkpoint commit. The
+session that implemented the milestone cannot start reviewers and did not
+substitute a self-review.
 
-## Limitations at this point
+- Tier: full (3,676 changed lines in 16 files; triggers: concurrency,
+  persisted format, secrets/auth). The planner required a split, so the
+  same seven reviewers (security, correctness, compat, docs, history,
+  conventions, perf) ran twice: once over the source and the documents,
+  once over the tests. All fourteen runs delivered.
+- Scope: the three commits before review, `e4839f8..8153907`.
+- Mechanical check: 14 findings verified, 0 dropped. Nothing high or
+  critical. The checker flagged two groups as possible duplicates (source
+  F9 with F10; tests F2 with F3). The orchestrating session resolved both
+  as plain duplicates itself and ran no referee, leaving twelve findings.
+- Artifact: the two run directories (`verified.json` and the reviewers'
+  output for each part) are in a private run directory outside the
+  repository, kept by the orchestrating session.
 
-To become the snapshot when the milestone closes.
+Decisions are the orchestrating session's: every finding to be fixed. IDs
+are prefixed S (the source part) and T (the tests part). All fixes are in
+`f6ce14c`.
 
-- No runner can run a recipe, and the approve page cannot sign one. By
-  design. → M4b
+| ID | Sev | Arm | Location | Finding | Decision and reason | Outcome and the check that covers it |
+|----|-----|-----|----------|---------|---------------------|--------------------------------------|
+| S-F1 | low | security | `src/server.rs`, `readable` | Invisible and blank look-alike characters outside the path-display list passed into a recipe's arguments and secret names. | Fix with a recipe-specific rule, leaving the Terraform display alone: the approver must not read one value while the command gets another. | Arguments and secret names must be printable ASCII (`plain_ascii`); other recipe text refuses everything `unseen` lists. The Terraform path still calls `is_hostile_char` and is untouched. Test: `server::tests::an_argument_or_secret_name_is_printable_ascii_only` (thirteen code points, in an argument, a secret name and a description). The page must apply the same rule in M4b. |
+| S-F2 | low | security | `src/server.rs`, `runner_finish` | A recipe failure or refusal could carry 1,000 addresses and 2,048 characters of free text, served without authentication. | Fix: a second barrier behind the runner, as the run report already has. | `check_recipe_failure`, called in `runner_finish` for `recipe_failed` and in `runner_refuse` for a recipe job. A failed run: no addresses, detail absent or an exit status. A refusal: parameter names only (kept, see Builder's calls), no detail. Tests: `server::tests::a_recipe_failure_is_held_to_a_closed_form`; `a_failed_recipe_reports_its_status_and_no_fields` and `a_recipe_job_its_runner_refuses_ends_cleanly_with_no_cooldown` (each refused over HTTP, the job unmoved, the value in no status). |
+| S-F3 | low | correctness | `src/server.rs`, `run` | The catalog was checked in one lock scope and the job filed in another. | Fix: repeat the check where the job is filed. | `file_job` takes a check and runs it under the lock it files under; `run` passes `recipe_entry`. No test: the gap was between two lock scopes inside one handler, and nothing outside the process can place an upload between them on purpose. The check is now inside the scope by construction; removing the early check as well would change the order of refusals, so both stand. |
+| S-F4 | low | correctness | `src/server.rs`, `RUN_BODY_LIMIT` | The body limit assumed JSON at most doubles the text; a control character takes six bytes. | Fix: size it for six. | `MAX_PARAMS_BYTES * 6 + 16 * 1024`. Test: `a_request_body_is_bounded_and_needs_a_reason` files 16 KiB of U+0001, whose body is over 96 KiB, and the runner gets it whole. |
+| S-F5 | low | compat | `src/server.rs`, `job_pending_view`; `assets/approve.html` | A waiting recipe now reaches the unchanged page, which would label it APPLY. | Fix now: `main` must be safe to deploy with M4a alone. | The page's `jobLabels` knows trust and apply; any other kind gets the band "UNKNOWN REQUEST", the text "This page does not know this kind of request and cannot approve it", an approve button that stays off, and a working decline. Test: `page_rebuilds_trust_and_apply_bytes` renders a recipe job under the harness's stubs and checks the band, the heading, the button and that no label says "apply"; then an apply job, which reads as before. |
+| S-F6 | low | docs | `src/api.rs`, `JobPendingView` | The comment said trust or apply only. | Fix. | Reworded. |
+| S-F7 | low | docs | `src/notify.rs`, `Push` | Three comments said trust or apply only. | Fix. | Reworded, and the one on `PlanRefused`; `JobKilled`'s says nothing cancels a recipe this way yet. |
+| S-F8 | low | docs | `src/server.rs`, `Inner.jobs` | The comment said Terraform jobs only. | Fix. | Reworded. |
+| S-F9, S-F10 | low | history, conventions | `src/server.rs`, `push_for_job` | The `Started` arm sent every kind but `recipe` to `PlanStarted` through a catch-all. | Fix: name the kinds, as the `Waiting` arm does. | `"trust" \| "apply" => Push::PlanStarted`, `"recipe" => Push::RecipeStarted`, and the same `debug_assert` fallback. Test: `server::tests::push_for_job_is_exhaustive` (a started trust, apply and recipe). |
+| T-F1 | low | correctness | `tests/recipe_jobs.rs` | `GET /api/status` was read after the job finished, when it shows no job, so the check could not fail. | Fix: read it while the job is unfinished. | Read after filing, after submit and after claim, each time asserting the job is in it; the three bodies join the ones searched for the parameter value. A temporary change that put the parameters in the job's status made the test fail. |
+| T-F2, T-F3 | low | correctness, docs | `tests/recipe_jobs.rs`, `trust_then_apply` | It returned five re-serialized bodies and its comment said "every body". | Fix: collect every reply as received. | Twenty bodies for the two jobs (the filing, both polls, submit, the pending view, the overall status, the approval, the claim, the finish, the job status), each the bytes received. |
+| T-F4 | low | docs | `tests/recipe_jobs.rs` | A comment described a reason refusal the test did not exercise. | Fix the comment. | It now says a second request is `busy` whatever else is wrong with it. |
+
+Eight temporary changes were run against the fixes and reverted, each
+making a test fail: the old character list in `readable`; the ASCII rule
+off; a recipe refusal unchecked; a failed run's failure unchecked; the
+body limit back at twice; an unknown kind labeled as an apply; the approve
+button released for an unknown kind; the parameters added to the job
+status.
+
+The recheck is the orchestrating session's and follows the checkpoint
+commit's hand-back.
+
+## Limitations at completion
+
+Snapshot as of the M4a checkpoint.
+
+- No runner can run a recipe, and the approve page cannot sign one (it
+  shows one as an unknown kind). By design. → M4b
 - The last `// recipes: M4 wires this` placeholder is in `tests/page.rs`.
   → B7, M4b
 - The runner does not yet send a catalog, so with M4a alone every recipe
   is `recipe_unavailable`. → M4b, B14
 - The claim-time digest check and the log cap are the runner's. → B9, B16
 - Rollout rule 3's other mix is untested. → M4b
+- A recipe's arguments and secret names must be printable ASCII, and the
+  page and the runner do not yet apply the same rule. → M4b, B11
 - The approver app has not seen a recipe job, the new push kinds or the
   new ledger kinds. → B1
 - A recipe request cannot be killed. → B19

@@ -93,7 +93,7 @@ every milestone, and each milestone's evidence file says how it met them.
 | M1 | The scope format and the job state machine know recipe jobs, with the concurrency rules | none | complete ([evidence](../../evidence/M1.md)) |
 | M2 | The runner reads recipe definitions, validates parameters and builds a scope | M1 | complete ([evidence](../../evidence/M2.md)) |
 | M3 | The runner executes a recipe in the sandbox and filters what comes back | M2 | complete ([evidence](../../evidence/M3.md)) |
-| M4a | The daemon knows recipe jobs: its configuration, the agent's and the runner's routes, the catalog, ledger lines and pushes | M1 | implementation complete, review pending ([evidence](../../evidence/M4a.md)) |
+| M4a | The daemon knows recipe jobs: its configuration, the agent's and the runner's routes, the catalog, ledger lines and pushes | M1 | complete ([evidence](../../evidence/M4a.md)) |
 | M4b | A recipe runs end to end through the real runner, and the approve page shows and signs one | M4a, M3 | pending |
 | M5 | The runner verifies the approver's signature itself | M4b | pending |
 | M6 | `shoephone run` and `shoephone recipes`, exit code 103, and the agent-facing docs | M4a | pending |
@@ -191,62 +191,31 @@ bad parameter ends `refused`") was cut at the semicolon.
 
 ## M4a — The daemon knows recipe jobs
 
-**Design coverage:** R1 (the daemon's refusal), R6, R8 (what the daemon
-carries), R11.
-**Dependencies:** M1. (M3's executor is not called from here.)
-**In scope:** the daemon's recipe configuration and routes; wire types; the
-catalog upload; ledger kinds; pushes; the test-hook approval; backlog B7
-(the daemon's placeholders) and B14 (the daemon's side).
-**Out of scope:** the approve page, the runner's loop, the runner
-producing its catalog, B16 and the rest of B9 (all M4b); runner-side
-signature checks (M5); the CLI verbs (M6).
+Outcome: the daemon reads `[recipes.<name>]`, takes a runner's catalog,
+files a recipe request at `POST /api/run`, lists recipes at
+`GET /api/recipes`, carries a recipe's scope and display to the approver
+and its claim to the runner, records the outcome with its declared result
+fields, and writes a ledger line and sends a push for every step.
+Dependencies: M1.
+Status: complete. Evidence: [M4a](../../evidence/M4a.md). Notebook:
+[M4a](../../notebook/M4a.md).
 
-### Implementation steps
+Limitations at completion (snapshot, M4a, `f6ce14c`):
 
-1. `src/config.rs`: `[recipes.<name>] runner = "..."` and `parallel`,
-   checked at load like projects. The daemon calls `Jobs::set_recipes`.
-2. `src/api.rs`: `RunBody`, the recipe scope and display wire types, the
-   catalog types, and the run report on `JobStatus`.
-3. `src/server.rs`: `POST /api/run`, `GET /api/recipes`, the runner's catalog
-   upload, and the recipe arms in `job_status`, `job_pending_view`,
-   `runner_job`, `scope_from_wire`/`scope_to_wire`, `check_consistency`,
-   `runner_finish`, `result_name`, and the `test_approve_job` hook.
-4. `src/store.rs` and `src/notify.rs`: ledger kinds and push kinds for recipe
-   events. `push_for_job` stays exhaustive.
-
-### Acceptance criteria
-
-- [x] A daemon-level test takes a recipe from request to `ran` with a
-      test-hook approval, with the test acting as the runner, and the
-      declared result field arrives in the job status.
-- [x] A request for a recipe the daemon does not list is refused before it is
-      queued.
-- [x] The ledger holds a line, and the fake push topic a push, for each of:
-      requested, started, waiting, approved, finished.
-- [x] `GET /api/recipes` returns the runner's catalog and no secret name's
-      value.
-- [x] Rollout rules 1 to 4 each have a test or a statement in the evidence
-      file (rule 5 does not apply: the runner's loop is untouched).
-
-Each box is ticked on the strength of the test named for it in the
-[evidence file](../../evidence/M4a.md). The milestone is not complete until
-the orchestrating session's review has run and its findings are settled.
-
-### Testing and review
-
-- Tests: `tests/recipe_jobs.rs` (new), unit tests in `src/server.rs`,
-  `src/config.rs` and `src/notify.rs`.
-- Verify with: the project checks.
-- Review focus: the unauthenticated agent-side endpoints (body limits, what
-  they reveal); that every job event still pushes; what a runner can make
-  the daemon show an agent or the approver.
-- Review method: `review-swarm`, run by the orchestrating session, which
-  can start reviewers; the implementing session cannot.
-
-### Evidence and findings
-
-Status: implementation complete, review pending. Evidence:
-[M4a](../../evidence/M4a.md). Notebook: [M4a](../../notebook/M4a.md).
+- No runner can run a recipe and the approve page cannot sign one. By
+  design. → M4b
+- The last `// recipes: M4 wires this` placeholder is in `tests/page.rs`.
+  → B7
+- The runner sends no catalog yet, so every recipe is `recipe_unavailable`.
+  → M4b, B14
+- The claim-time digest check and the log cap are the runner's. → B9, B16
+- Rollout rule 3's other mix (a new runner, an older daemon) is untested.
+  → M4b
+- Arguments and secret names must be printable ASCII; the page and the
+  runner do not apply the same rule yet. → M4b, B11
+- The approver app has not seen a recipe job or the new kinds. → B1
+- A recipe request cannot be killed. → B19
+- M3's executor tests fail now and then as a subset. → B18
 
 ## M4b — End to end through the runner, and the approve page
 
@@ -263,7 +232,14 @@ concurrency in the runner (M7).
 5. `assets/approve.html`: show a recipe scope (name, description, rendered
    arguments, secret names) and rebuild its bytes. The page must recompute
    the arguments digest from the displayed arguments the way
-   `runner::recipe::args_digest` does, as it recomputes a diff's.
+   `runner::recipe::args_digest` does, as it recomputes a diff's. It must
+   also apply the daemon's own rule before it shows or signs anything
+   (M4a review S-F1): every argument and every secret name is printable
+   ASCII only (U+0020 to U+007E), and the description holds no control,
+   format, blank or non-ASCII space character (`unseen` in
+   `src/server.rs` is the list). Add `recipe` to `jobLabels`, which M4a
+   added so that a kind the page does not know is shown as unknown and
+   cannot be approved; keep that behavior for any other kind.
 6. `src/runner/run.rs`: dispatch on the recipe kind: validate, submit, wait,
    claim, check the claimed scope equals the submitted one and the definition
    digest still matches, execute, finish. Journal entries and startup
@@ -284,12 +260,23 @@ What M4a fixed for these steps (the wire shapes, in `src/api.rs`):
   control, invisible or text-direction character.
 - Refuse (a bad parameter, a recipe it cannot prepare): `RefuseBody` with
   `result = "refused"` and the failure's category, as for the other kinds.
+  For a recipe job the daemon takes a closed form only (M4a review S-F2):
+  `addresses` holds parameter names, each `^[a-z_][a-z0-9_]{0,63}$` and at
+  most 32, and `detail` is absent. M2's refusals already have this form.
+  The runner should also refuse, with its own category, a rendered
+  argument that is not printable ASCII, since the daemon will refuse the
+  display.
 - Claim: the reply is the same recipe scope.
 - Finish: `result = "ran"` with `run = { exit_status: 0, duration_ms,
   fields }`; or `result = "recipe_failed"` with a `failure` and, when the
   command started, `run = { exit_status?, duration_ms }` with no fields; or
   `outcome_unknown`. `recipe_finish_result` already produces the result and
-  the failure.
+  the failure. A `recipe_failed` failure carries no `addresses`, and its
+  `detail` is absent or an exit status in decimal (`^-?[0-9]{1,11}$`);
+  anything else is refused with 400 and the job stays claimed. So a
+  refusal's failure passed through `recipe_finish_result` (its last case)
+  must have no addresses and no detail, or be reduced to its category
+  first.
 - Catalog: `POST /api/runner/recipes` with `CatalogBody`; the reply says
   what was listed, what was not and why, and what the daemon expected and
   did not get.
@@ -577,7 +564,7 @@ The current obligations list.
 | B8 | The runner loop treats any poll answer other than its approved job as the end of that job, and will be handed the same approved job on every poll until it claims it. M7 must replace both assumptions when the runner runs several jobs. | M1 review F1 | open, blocks M7's completion |
 | B9 | M3's executor must (a) refuse a recipe whose `user` resolves to uid 0, since M2 refuses only the name `root`; (b) compile each result pattern with the anchoring compiler in `src/runner/schema.rs`, which M2 uses only to check that it compiles; and (c) run the program whose bytes were hashed. M4's claim step must call `Recipe::definition_digest` again and compare it with the signed scope before anything runs. | M2 review F2, F3 | M3's parts (a), (b) and (c) done 2026-12-14 ([evidence](../../evidence/M3.md#backlog-b9)); `run_recipe` takes the signed digest and refuses `recipe_changed`. The independent review found (a) tested at the lookup only, not through a launch; that part of the proof is in B15. Still open for M4b (the runner's claim step; M4a did not touch the runner): pass the signed scope's digest and refuse at claim, before secrets are resolved. Blocks M4b's completion |
 | B10 | M8 must remove the `// recipes: M8 wires this` refusal in `Recipe::prepare`, which gives a recipe with a `source` no scope so that it can never be signed with `tree=none`. | M2 | open, blocks M8's completion |
-| B11 | M9's "Changes during the build" must record what M2 fixed beyond the design: parameters are `string`, `number` or `bool` (no lists, no defaults); a string's choice list is spelled `one_of`; a brace in `args` is allowed only as a whole `{name}`; a recipe's `env` may not use the `LD_` or `SHOEPHONE_` prefixes; the arguments digest and canonical definition formats (see the M2 evidence file); `timeout_minutes` defaults to 10; the parameters text is `name=value` lines (M4a kept it for the wire form, in `RunBody.params`). From M3: the result descriptor is number 3; fields are reported only for exit status 0; a field written twice is dropped; the limits (16 KiB, 64 lines, 256 characters); a recipe's environment has no `PATH` or `HOME`; the program is run from a staged copy; the recipe context digest and that it is not in the scope; a resolved secret anywhere on the result descriptor drops every field; a recipe may not have a project's name; recipes need bubblewrap 0.5 or later (see the M3 evidence file's builder's calls and review table). From M4a (see its evidence file's builder's calls): the catalog is uploaded to `POST /api/runner/recipes`, carries `timeout_minutes`, is kept in memory and is asked for again with a poll response header; a recipe is refused `recipe_unavailable` until its own runner lists it; the daemon refuses a recipe that shares a project's name; the ledger and push kinds, and which ones a recipe shares with the other job kinds; the limits on a display and on a run report; `kill` does not reach a recipe request. | M2, M3, M4a | open, blocks M9's completion |
+| B11 | M9's "Changes during the build" must record what M2 fixed beyond the design: parameters are `string`, `number` or `bool` (no lists, no defaults); a string's choice list is spelled `one_of`; a brace in `args` is allowed only as a whole `{name}`; a recipe's `env` may not use the `LD_` or `SHOEPHONE_` prefixes; the arguments digest and canonical definition formats (see the M2 evidence file); `timeout_minutes` defaults to 10; the parameters text is `name=value` lines (M4a kept it for the wire form, in `RunBody.params`). From M3: the result descriptor is number 3; fields are reported only for exit status 0; a field written twice is dropped; the limits (16 KiB, 64 lines, 256 characters); a recipe's environment has no `PATH` or `HOME`; the program is run from a staged copy; the recipe context digest and that it is not in the scope; a resolved secret anywhere on the result descriptor drops every field; a recipe may not have a project's name; recipes need bubblewrap 0.5 or later (see the M3 evidence file's builder's calls and review table). From M4a (see its evidence file's builder's calls): the catalog is uploaded to `POST /api/runner/recipes`, carries `timeout_minutes`, is kept in memory and is asked for again with a poll response header; a recipe is refused `recipe_unavailable` until its own runner lists it; the daemon refuses a recipe that shares a project's name; the ledger and push kinds, and which ones a recipe shares with the other job kinds; the limits on a display and on a run report; `kill` does not reach a recipe request; a recipe's arguments and secret names are printable ASCII only, so a recipe cannot take a non-ASCII argument; a recipe job's failure has a closed form (parameter names on a refusal, an exit status on a failed run). | M2, M3, M4a | open, blocks M9's completion |
 | B12 | M2's closing review was a self-review by the implementing session, checked by the `review-swarm` quote checker, because that session could not start reviewers. The planned full-tier run (seven reviewers) did not happen. The operator or the orchestrator may run it over `717f9a8..cc0b12d`; M9's whole-change review covers this code in any case. | M2 review | done 2026-12-14: the orchestrator ran it over `717f9a8..bc34f04`; one low finding, fixed (evidence M2) |
 | B13 | `private_dir` in `src/runner/exec/log.rs` fails when two threads create the same log directory at once, so two jobs' first logs can end `log_unavailable`. Not reachable while the runner runs one job at a time. M7 must fix it (it is Terraform-path code) and remove the workaround in the test `several_recipes_at_once_each_get_their_own_fields`. | M3 | open, blocks M7's completion |
 | B14 | A recipe's `timeout_minutes` has no upper bound in the runner, and one longer than the daemon's claim lifetime has the daemon report `outcome_unknown` while the command still runs. M4 wires the daemon's side and must decide: refuse such a recipe, warn at `check-config`, or leave it documented in `RUNNER.md` as it is now. | M2 limitations; M3 | The daemon's side done in M4a, 2026-12-14, by the orchestrating session's decision ([evidence](../../evidence/M4a.md#backlog-b14)): a catalog entry whose `timeout_minutes` is not below `claim_ttl` is not listed, a request for it is refused `recipe_timeout_too_long`, and the daemon logs why. Still open for M4b: the runner must send the field in its catalog. `check-config` cannot warn, since the runner does not know the daemon's claim lifetime; the upload's reply names the recipe under `unlisted`, which the runner should log |
@@ -589,35 +576,33 @@ The current obligations list.
 
 ## Next session
 
-- Current milestone and status: M4a, implementation complete, review
-  pending. It is not complete until the orchestrating session has run
-  `review-swarm` on the branch and the findings are settled; the checkpoint
-  commit `recipes: M4a — the daemon knows recipe jobs` comes after that.
+- Current milestone and status: M4a complete. M4b is next.
 - Completed work and evidence: [M1 evidence](../../evidence/M1.md),
-  [M2 evidence](../../evidence/M2.md), [M3 evidence](../../evidence/M3.md);
-  for M4a so far, [M4a evidence](../../evidence/M4a.md).
-- Commits for M4a, on branch `recipes-m4a`, begun at `2cb5d98` (the head of
-  M3's branch while its pull request was open; the orchestrating session
-  rebases onto `main` after M3 merges): the two commits whose messages
-  start `recipes: M4a implementation —` (the code, then the tests) and the
-  one that adds the records. No uncommitted milestone work.
+  [M2 evidence](../../evidence/M2.md), [M3 evidence](../../evidence/M3.md),
+  [M4a evidence](../../evidence/M4a.md).
+- Commits for M4a, on branch `recipes-m4a` (from `origin/main` at
+  `e4839f8`): `440987a` (the implementation), `6f094a2` (the tests),
+  `8153907` (the records before review), `f6ce14c` (review fixes), and the
+  checkpoint commit `recipes: M4a — the daemon knows recipe jobs`. No
+  uncommitted milestone work. The orchestrating session rechecks the fixes
+  and lands the branch.
 - Remaining decisions: B19 (whether a recipe request can be killed) is the
-  operator's and does not block M4b.
-- Current obligations: the [backlog](#backlog). For M4a's review: none
-  beyond the review itself. B7's last placeholder, B9's remaining part, B16
-  and B18 bind M4b; B8 and B13 bind M7; B10 binds M8; B11 and B15 bind M9;
-  B1 gained three items for the approver app. B17 (Terraform commands
-  inherit the runner's stray descriptors) is optional and the operator's.
-- Context boundary: the implementation stopped at the review gate, as
-  planned; the implementing session cannot start reviewers.
-- Resume action: the orchestrating session runs `review-swarm --close` over
-  `2cb5d98..` the head of `recipes-m4a` (or the same commits after its
-  rebase) and resumes the implementing session with its decisions. After
-  the checkpoint and the merge, begin M4b on a new branch from
-  `origin/main`.
-- Read first, for the review: the design; this plan's Rollout rules and
-  M4a; the [M4a evidence file](../../evidence/M4a.md). For M4b: this plan's
-  M4b section, which lists the wire shapes M4a fixed; the
-  [notebook index](../../notebook/index.md); `src/api.rs`;
-  `tests/recipe_jobs.rs`; `src/runner/run.rs`;
-  `src/runner/exec/recipe.rs`; `assets/approve.html` and `tests/page.rs`.
+  operator's and does not block M4b. One call for the orchestrating
+  session to confirm: a recipe refusal keeps parameter names in
+  `addresses` (the M4a evidence file's Builder's calls, under S-F2).
+- Current obligations: the [backlog](#backlog). B7's last placeholder,
+  B9's remaining part, B16 and B18 bind M4b; B8 and B13 bind M7; B10 binds
+  M8; B11 and B15 bind M9; B1 lists what the approver app has not seen;
+  B17 and B19 are the operator's.
+- Context boundary: normal completion, in two sessions with the review
+  between them.
+- Resume action: once `recipes-m4a` is merged, begin M4b on a new branch
+  `recipes-m4b` from `origin/main`.
+- Read first: the design; this plan's Conventions, Rollout rules and M4b,
+  which lists the wire shapes and the two rules M4a's review added (the
+  ASCII rule for arguments and secret names; the closed form of a recipe
+  failure); the [notebook index](../../notebook/index.md); the M4a evidence
+  file's "What was built", "Builder's calls" and review table;
+  `src/api.rs`; `tests/recipe_jobs.rs` (every call a runner makes);
+  `src/runner/run.rs`; `src/runner/exec/recipe.rs`; `assets/approve.html`
+  (`jobLabels`, `showJob`, `verifyJob`) and `tests/page.rs`.

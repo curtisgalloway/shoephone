@@ -146,3 +146,73 @@ for the operator; three more items under B1 for the approver app.
 Next: the orchestrating session runs the review over `2cb5d98..` this
 branch's head and returns its decisions. The checkpoint commit comes after
 that.
+
+## 2026-12-14T18:58-08:00 — Review
+
+Second session. The orchestrating session merged M3, rebased this branch
+onto `e4839f8` (the commits are now `440987a`, `6f094a2`, `8153907`),
+renumbered this chapter's two backlog items to B18 and B19, and ran
+`review-swarm` at the full tier in two parts. Fourteen findings verified,
+twelve after two duplicate pairs were merged, all low, all to be fixed.
+
+## 2026-12-14T18:58-08:00 — Decision
+
+S-F1, which characters a recipe's arguments may hold. The review offered
+two shapes: a longer list of characters to refuse, or an allowed set. For
+arguments and secret names the allowed set was taken: printable ASCII.
+These are the texts the approver reads and the daemon can neither clean up
+(the arguments are bound to a digest) nor trace to a signature (the secret
+names). A refuse-list has to name every character that renders blank or
+not at all, and that list is long, grows, and fails open. The cost is
+real and recorded in B11: no recipe can take a non-ASCII argument.
+
+The description, the catalog and a run report's values keep a refuse-list
+(`unseen`), now with the format characters, the blank letters and every
+white-space character but the plain space. A description is the operator's
+own text; refusing an accented letter there would turn a harmless
+configuration into a recipe that can never be submitted.
+
+## 2026-12-14T18:58-08:00 — Decision
+
+S-F2, the closed form of a recipe failure. The decision as sent said to
+refuse a recipe failure or refusal that carries `addresses`. M2's runner
+puts the name of the parameter that did not fit in `addresses`, and only a
+well-formed name; that is the one thing R2 and the CLI need from a
+refusal. Kept: on a refusal, `addresses` may hold plain parameter names
+and nothing else; `detail` must be absent. On a failed run nothing may be
+named, and `detail` is an exit status or absent, which is all
+`recipe_finish_result` produces for a command that started. A name of
+that form cannot carry a value, so the property the finding wanted holds.
+Flagged in the hand-back for the orchestrating session to confirm.
+
+One consequence for M4b, written into its section: the last case of
+`recipe_finish_result` passes a refusal's own failure through as
+`recipe_failed`, and the daemon now refuses that if it carries an address
+or a detail.
+
+## 2026-12-14T18:58-08:00 — Surprise
+
+T-F2's wider check counted wrong the first time: the helper was written to
+expect 22 replies for a trust and an apply and there are 20 (ten each). It
+failed on its own count before it could say anything about the bodies.
+With the count right, none of the twenty carries a recipe field, so the
+finding was a gap in what the test looked at and not a leak.
+
+## 2026-12-14T18:58-08:00 — Result
+
+All twelve fixed in `f6ce14c`. S-F3 has no test: the gap was between two
+lock scopes in one handler, and the check now runs inside the scope that
+files the job. S-F5 got a page test after all: the harness's stubs are
+enough to render a job and read the band and the buttons back.
+
+Eight temporary changes against the fixes each made a test fail, run with
+`--no-fail-fast` this time. A ninth did not compile and proved nothing.
+
+The four checks pass at `f6ce14c`: 547 passed, none failed, one ignored.
+
+## 2026-12-14T18:58-08:00 — Checkpoint
+
+M4a complete. The plan's M4a entry is down to its outcome, status and
+limitations snapshot, and its definition moved to the evidence file. M4b
+is next; its section carries the wire shapes and the two rules this review
+added. The recheck of the fixes is the orchestrating session's.

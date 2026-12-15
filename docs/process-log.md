@@ -170,3 +170,17 @@ plan's backlog, not here.
   came to about 3,000 changed lines.
 - Would have prevented it: not applicable.
 - Fix belongs in: nowhere.
+
+## 2026-12-14T18:58-08:00 — A review decision met a fact the decider did not have
+
+- Chapter: M4a.
+- What happened: the decision on one finding said to refuse any recipe
+  failure that carries `addresses`. The runner built in M2 uses that field
+  to name the parameter that did not fit. The implementing session kept
+  parameter names on a refusal, wrote down why, and flagged it, instead of
+  either following the wording or asking and waiting.
+- Cost: none yet; a recheck that disagrees would cost one more round.
+- Would have prevented it: the implementer's first report listing, for
+  each wire field, who already writes it and what they put there.
+- Fix belongs in: the `orchestrate-milestones` skill's report format (name
+  the existing writers of any field a milestone starts to check).
