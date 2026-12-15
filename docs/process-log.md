@@ -97,3 +97,30 @@ plan's backlog, not here.
   plan's backlog (B13).
 - Would have prevented it: nothing cheap; this is what a first run is for.
 - Fix belongs in: nowhere.
+
+## 2026-12-14T18:17-08:00 — A claim about descriptor handling was written down without a test
+
+- Chapter: M3.
+- What happened: the first version of `hold_result_fd` was described, in a
+  code comment and in the notebook, as taking descriptor 3. It never did
+  when 3 was free. The end-to-end tests passed anyway, because the log file
+  happened to sit on 3. The independent review found it by reading (F1).
+- Cost: one medium review finding and a fix round. The seven temporary
+  changes run before the review did not include this function.
+- Would have prevented it: a test for the function's stated effect before
+  writing the claim, and choosing what to break from the list of
+  non-obvious mechanisms, not only from the acceptance criteria.
+- Fix belongs in: the `project-plan` skill, where it says to check that
+  tests can fail (name each mechanism the notebook marks as a surprise).
+
+## 2026-12-14T18:17-08:00 — The orchestrator ran the review the implementer could not
+
+- Chapter: M3.
+- What happened: the M2 entry above asked for the orchestrating session to
+  run a review that needs subagents. For M3 it did: the implementer stopped
+  at the gate, the orchestrator ran the full tier and sent decisions back.
+- Cost: none beyond the review itself; it found two medium issues a
+  self-review had every chance to miss.
+- Would have prevented it: not applicable; this records that the change
+  worked.
+- Fix belongs in: the `orchestrate-milestones` skill, as the M2 entry said.
