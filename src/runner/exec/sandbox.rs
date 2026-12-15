@@ -57,7 +57,7 @@ impl Launch {
         }
     }
 
-    fn uses_bwrap(self) -> bool {
+    pub(super) fn uses_bwrap(self) -> bool {
         match self {
             Launch::Sandboxed { .. } => true,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -129,6 +129,37 @@ pub(super) fn launch(cfg: &RunnerConfig) -> Result<Launch, Failure> {
         Some((uid, gid)) if uid != 0 && gid != 0 => Ok(Launch::Sandboxed { uid, gid }),
         _ => Err(refuse("sandbox_unavailable")),
     }
+}
+
+/// The uid and gid of a recipe's user. Refuses `recipe_user_root` when the
+/// name resolves to uid 0 or gid 0, whatever it is called (loading a recipe
+/// refuses only the name `root`), and `recipe_user_unknown` when there is no
+/// such user.
+pub(super) fn unprivileged_ids(user: &str) -> Result<(u32, u32), Failure> {
+    match lookup_user(user) {
+        Some((uid, gid)) if uid != 0 && gid != 0 => Ok((uid, gid)),
+        Some(_) => Err(refuse("recipe_user_root")),
+        None => Err(refuse("recipe_user_unknown")),
+    }
+}
+
+/// How a recipe is started: bwrap as `user`, which is looked up now, at
+/// launch. The two test bypasses are the same ones [`launch`] has.
+pub(super) fn launch_recipe(user: &str) -> Result<Launch, Failure> {
+    #[cfg(test)]
+    if let Some(l) = TEST_LAUNCH.with(|c| c.get()) {
+        return Ok(l);
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    if TEST_HOOKS_NO_SANDBOX.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(Launch::Direct);
+    }
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } != 0 {
+        return Err(refuse("sandbox_unavailable"));
+    }
+    let (uid, gid) = unprivileged_ids(user)?;
+    Ok(Launch::Sandboxed { uid, gid })
 }
 
 /// The uid and gid a worker runs as and owns its job directory as: `user`
@@ -263,6 +294,26 @@ pub(super) fn bwrap_args(
     job_dir: &Path,
     plan_fd: Option<RawFd>,
 ) -> Vec<OsString> {
+    let mut a = bwrap_base(cfg);
+    for ro in [&cfg.terraform, &cfg.plugin_dir] {
+        a.extend(["--ro-bind".into(), ro.into(), ro.into()]);
+    }
+    a.extend(["--bind".into(), job_dir.into(), job_dir.into()]);
+    if let Some(fd) = plan_fd {
+        a.extend([
+            "--ro-bind-data".into(),
+            fd.to_string().into(),
+            job_dir.join(PLAN_FILE).into(),
+        ]);
+    }
+    a.extend(["--chdir".into(), job_dir.into()]);
+    a
+}
+
+/// The bwrap arguments every sandboxed command shares: the namespaces, the
+/// dropped capabilities and the read-only system. No job directory, program
+/// or credential is bound here.
+fn bwrap_base(cfg: &RunnerConfig) -> Vec<OsString> {
     let mut a: Vec<OsString> = [
         "--die-with-parent",
         "--unshare-all",
@@ -306,19 +357,288 @@ pub(super) fn bwrap_args(
             a.extend(["--ro-bind", etc, etc].map(OsString::from));
         }
     }
-    for ro in [&cfg.terraform, &cfg.plugin_dir] {
-        a.extend(["--ro-bind".into(), ro.into(), ro.into()]);
-    }
+    a
+}
+
+/// The bwrap arguments before `--` for a recipe: the shared base, the job
+/// directory, and the verified program. `program_fd` holds the bytes that
+/// were hashed; bwrap copies them into a read-only, executable file mounted
+/// at the program's own path, so what runs is what was hashed whatever the
+/// file on disk holds by then. Nothing of Terraform's is bound.
+pub(super) fn recipe_bwrap_args(
+    cfg: &RunnerConfig,
+    job_dir: &Path,
+    program: &Path,
+    program_fd: RawFd,
+) -> Vec<OsString> {
+    let mut a = bwrap_base(cfg);
     a.extend(["--bind".into(), job_dir.into(), job_dir.into()]);
-    if let Some(fd) = plan_fd {
-        a.extend([
-            "--ro-bind-data".into(),
-            fd.to_string().into(),
-            job_dir.join(PLAN_FILE).into(),
-        ]);
-    }
+    a.extend([
+        "--perms".into(),
+        "0555".into(),
+        "--ro-bind-data".into(),
+        program_fd.to_string().into(),
+        program.into(),
+    ]);
     a.extend(["--chdir".into(), job_dir.into()]);
     a
+}
+
+/// The descriptor a recipe's command writes its result fields to.
+pub(super) const RESULT_FD: RawFd = 3;
+
+/// The `/dev/null` that keeps descriptor 3 taken. It is opened once and
+/// never closed, so whatever number it was given stays taken too.
+static RESULT_FD_NULL: OnceLock<Option<File>> = OnceLock::new();
+
+static RESULT_FD_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Makes `target` a descriptor this process holds on `null`, when it is
+/// free. True when this process holds it afterward: `null` already is that
+/// descriptor, or a close-on-exec duplicate of `null` was given that number.
+/// The duplicate is asked for with one `fcntl` call that takes the lowest
+/// free number from `target` up, so a descriptor another thread opened at
+/// `target` in the meantime is never replaced: the call then returns a
+/// higher number, which is closed again, and the answer is false.
+pub(super) fn hold_fd(null: &File, target: RawFd) -> bool {
+    let fd = std::os::fd::AsRawFd::as_raw_fd(null);
+    if fd == target {
+        return true;
+    }
+    // SAFETY: fcntl on a descriptor the caller holds; the result is a new
+    // descriptor that nothing else owns.
+    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, target) };
+    if dup == target {
+        // Kept for the life of the process, on purpose.
+        return true;
+    }
+    if dup >= 0 {
+        // SAFETY: dup was just created and is owned only here.
+        unsafe {
+            libc::close(dup);
+        }
+    }
+    false
+}
+
+/// Keeps descriptor 3 open in this process, on `/dev/null`, from the first
+/// call that finds it free. The child's `pre_exec` puts the result pipe on
+/// descriptor 3 with `dup2`, which would silently replace whatever the child
+/// had there. The standard library keeps a close-on-exec pipe of its own in
+/// the child to report a failed `exec`, and that pipe gets the lowest free
+/// number. While 3 is taken in the parent it can never be that number.
+///
+/// The `/dev/null` is opened once and kept for the life of the process. If
+/// that open is itself given number 3, it is the holder; otherwise
+/// [`hold_fd`] duplicates it onto 3 when 3 is free.
+///
+/// If something else holds 3 at this moment, that also keeps the pipe off
+/// it, and the next call tries again. What is left is a holder that closes
+/// 3 between this call and the spawn: then a failed `exec` is reported as a
+/// command that exited nonzero, and nothing else changes.
+pub(super) fn hold_result_fd() {
+    use std::sync::atomic::Ordering;
+    if RESULT_FD_HELD.load(Ordering::SeqCst) {
+        return;
+    }
+    let null = RESULT_FD_NULL.get_or_init(|| File::open("/dev/null").ok());
+    if let Some(null) = null
+        && hold_fd(null, RESULT_FD)
+    {
+        RESULT_FD_HELD.store(true, Ordering::SeqCst);
+    }
+}
+
+/// True when this process holds descriptor 3 itself (see
+/// [`hold_result_fd`]).
+#[cfg(test)]
+pub(super) fn result_fd_held() -> bool {
+    RESULT_FD_HELD.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// True for `bubblewrap X.Y...` at 0.5 or later, which has `--perms`.
+pub(super) fn version_has_perms(version: &str) -> bool {
+    let Some(v) = version.split_whitespace().nth(1) else {
+        return false;
+    };
+    let mut parts = v.split('.').map(|p| p.parse::<u32>().ok());
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(major), Some(minor)) => (major, minor) >= (0, 5),
+        _ => false,
+    }
+}
+
+/// Whether a recipe may be started under the bwrap that answered
+/// `--version` with `version` (`None` when it did not answer). A recipe's
+/// program is mounted with `--perms`, which Terraform's sandbox never
+/// needed. Without it bwrap would exit nonzero on the unknown option and the
+/// run would look like the recipe's own command failing, so the launch is
+/// refused `sandbox_unavailable` instead.
+pub(super) fn require_perms(version: Option<&str>) -> Result<(), Failure> {
+    match version {
+        Some(v) if version_has_perms(v) => Ok(()),
+        _ => Err(refuse("sandbox_unavailable")),
+    }
+}
+
+/// Asks `bwrap` for its version and applies [`require_perms`]. Run for
+/// every recipe launch that uses bwrap; Terraform's launches never call it.
+pub(super) fn recipe_sandbox_supported(bwrap: &Path) -> Result<(), Failure> {
+    let version = Command::new(bwrap)
+        .arg("--version")
+        .env_clear()
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    require_perms(version.as_deref())
+}
+
+/// The most descriptor numbers [`cloexec_each`] will look at.
+const SWEEP_CAP: RawFd = 65_536;
+
+/// One past the highest descriptor number this process can have open now:
+/// its open-file limit, or [`SWEEP_CAP`] when the limit is higher or cannot
+/// be read.
+fn sweep_end() -> RawFd {
+    // SAFETY: rlimit is plain data, and getrlimit only writes to it.
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: limit is valid for writing.
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    if rc != 0 {
+        return SWEEP_CAP;
+    }
+    RawFd::try_from(limit.rlim_cur).map_or(SWEEP_CAP, |n| n.min(SWEEP_CAP))
+}
+
+/// Sets close-on-exec on every open descriptor numbered from `first` up to
+/// but not including `end`, one `fcntl` pair each. Nothing is closed, so a
+/// pipe the standard library still needs in the child keeps working. Only
+/// async-signal-safe calls, no allocation.
+pub(super) fn cloexec_each(first: RawFd, end: RawFd) {
+    for fd in first..end {
+        // SAFETY: fcntl with F_GETFD and F_SETFD only reads and sets a
+        // descriptor's flags, and fails harmlessly on a number not open.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags != -1 && flags & libc::FD_CLOEXEC == 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+}
+
+/// Sets close-on-exec on every open descriptor numbered `first` or above.
+/// On Linux one `close_range` system call does it for all of them (kernel
+/// 5.11 or later); where that is refused, and on other systems,
+/// [`cloexec_each`] walks the numbers below `end`. Only async-signal-safe
+/// calls, no allocation: this runs between fork and exec.
+pub(super) fn cloexec_from(first: RawFd, end: RawFd) {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: close_range with CLOSE_RANGE_CLOEXEC only sets a flag on
+        // this process's own descriptors.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                first as libc::c_uint,
+                libc::c_uint::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if rc == 0 {
+            return;
+        }
+    }
+    cloexec_each(first, end);
+}
+
+/// The two descriptors a recipe's command is started with. Both must be
+/// close-on-exec and numbered above [`RESULT_FD`].
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RecipeFds {
+    /// The verified program's bytes, which bwrap mounts.
+    pub(super) program: RawFd,
+    /// The write end of the result pipe.
+    pub(super) result: RawFd,
+}
+
+/// The command that runs a recipe: `program args` under bwrap as the
+/// recipe's user in a deployed build. The environment is exactly `env`.
+/// Standard input is `/dev/null`, standard output and standard error are pipes
+/// for the log, and `fds.result` becomes descriptor 3. Under bwrap,
+/// `fds.program` is inherited too, for [`recipe_bwrap_args`]. Nothing else
+/// is inherited: the child marks every other descriptor above 3
+/// close-on-exec before it execs, including ones this process was started
+/// with or that some library opened without the flag.
+pub(super) fn recipe_command(
+    cfg: &RunnerConfig,
+    launch: Launch,
+    job_dir: &Path,
+    program: &Path,
+    args: &[OsString],
+    env: &[(String, String)],
+    fds: RecipeFds,
+) -> Command {
+    hold_result_fd();
+    let RecipeFds {
+        program: program_fd,
+        result: result_fd,
+    } = fds;
+    let bwrap_fd = launch.uses_bwrap().then_some(program_fd);
+    let mut cmd = if launch.uses_bwrap() {
+        let mut c = Command::new(&cfg.bwrap);
+        c.args(recipe_bwrap_args(cfg, job_dir, program, program_fd))
+            .arg("--")
+            .arg(program)
+            .args(args);
+        c
+    } else {
+        let mut c = Command::new(program);
+        c.args(args).current_dir(job_dir);
+        c
+    };
+    cmd.env_clear()
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let owner = launch.owner();
+    if let Some((uid, gid)) = owner {
+        cmd.uid(uid).gid(gid);
+    }
+    // Worked out here, before the fork: the child may not call getrlimit.
+    let sweep_end = sweep_end();
+    // SAFETY: the closure calls only async-signal-safe functions (getuid
+    // and friends, fcntl, dup2, the close_range system call) and does not
+    // allocate.
+    unsafe {
+        cmd.pre_exec(move || {
+            if let Some((uid, gid)) = owner {
+                verify_dropped(uid, gid)?;
+            }
+            // Everything above the result descriptor closes at exec,
+            // whoever opened it and however: this process's parent may have
+            // handed it descriptors, and a library may open one, without
+            // close-on-exec. The two descriptors meant for the child are
+            // put in place after this.
+            cloexec_from(RESULT_FD + 1, sweep_end);
+            if let Some(fd) = bwrap_fd
+                && libc::fcntl(fd, libc::F_SETFD, 0) == -1
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // dup2 leaves the new descriptor without close-on-exec.
+            if libc::dup2(result_fd, RESULT_FD) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd
 }
 
 /// The command that runs `program args` for a job: under bwrap as

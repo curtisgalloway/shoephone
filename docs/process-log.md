@@ -59,3 +59,86 @@ plan's backlog, not here.
   plan naming a fallback for sessions that cannot delegate.
 - Fix belongs in: the `orchestrate-milestones` skill (say which session runs
   a review that needs subagents).
+
+## 2026-12-14T18:06-08:00 — The notebook chapter was opened at the end, not the start
+
+- Chapter: M3.
+- What happened: the session read the lab-notebook skill at the start and
+  then wrote the whole M3 chapter after the second commit. Every entry
+  carries one time.
+- Cost: the times between events are lost. One entry, written from memory,
+  first said a test gap was found by a failing check when it had been found
+  by reading the tests before any check ran; it was caught on re-reading
+  and corrected before the commit.
+- Would have prevented it: writing the opening entry before the first edit,
+  and each decision entry when the decision was made.
+- Fix belongs in: the agent's adherence to the `lab-notebook` skill. The
+  same thing happened in M2.
+
+## 2026-12-14T18:06-08:00 — A temporary change that proved nothing
+
+- Chapter: M3.
+- What happened: one of the temporary code changes used to check that the
+  tests can fail was written so that it changed no behavior, and all tests
+  passed. It read at first like a gap in the tests.
+- Cost: one extra build and test run.
+- Would have prevented it: stating, before running a temporary change, the
+  input for which the changed code gives a different answer.
+- Fix belongs in: the agent's own practice; no skill covers it.
+
+## 2026-12-14T18:06-08:00 — Two tests failed on assumptions about the test host
+
+- Chapter: M3.
+- What happened: a test that lists the command's open descriptors assumed
+  the listing program opens one descriptor of its own (it opens two here),
+  and a test that starts six recipes at once ran into an existing race in
+  creating log directories.
+- Cost: one extra test run. The second is a real finding and went to the
+  plan's backlog (B13).
+- Would have prevented it: nothing cheap; this is what a first run is for.
+- Fix belongs in: nowhere.
+
+## 2026-12-14T18:17-08:00 — A claim about descriptor handling was written down without a test
+
+- Chapter: M3.
+- What happened: the first version of `hold_result_fd` was described, in a
+  code comment and in the notebook, as taking descriptor 3. It never did
+  when 3 was free. The end-to-end tests passed anyway, because the log file
+  happened to sit on 3. The independent review found it by reading (F1).
+- Cost: one medium review finding and a fix round. The seven temporary
+  changes run before the review did not include this function.
+- Would have prevented it: a test for the function's stated effect before
+  writing the claim, and choosing what to break from the list of
+  non-obvious mechanisms, not only from the acceptance criteria.
+- Fix belongs in: the `project-plan` skill, where it says to check that
+  tests can fail (name each mechanism the notebook marks as a surprise).
+
+## 2026-12-14T18:17-08:00 — The orchestrator ran the review the implementer could not
+
+- Chapter: M3.
+- What happened: the M2 entry above asked for the orchestrating session to
+  run a review that needs subagents. For M3 it did: the implementer stopped
+  at the gate, the orchestrator ran the full tier and sent decisions back.
+- Cost: none beyond the review itself; it found two medium issues a
+  self-review had every chance to miss.
+- Would have prevented it: not applicable; this records that the change
+  worked.
+- Fix belongs in: the `orchestrate-milestones` skill, as the M2 entry said.
+
+## 2026-12-14T18:33-08:00 — A test passed on the build machine and failed in CI on inherited descriptors
+
+- Chapter: M3.
+- What happened: a test listed the command's open descriptors and passed
+  locally, where the test process happened to hold no inheritable one. On
+  the CI runner the process held two, and the test failed after the
+  milestone's checkpoint and its review.
+- Cost: a red pull request, one more fix round, and a property claimed in
+  the evidence file ("nothing else is inherited") that the code did not
+  enforce.
+- Would have prevented it: making the test create the condition it guards
+  against (an inheritable descriptor in the parent) instead of relying on
+  the host not to have one. The first run of that test had already shown
+  host differences (the listing program's own descriptors), which was the
+  moment to ask what else differs.
+- Fix belongs in: the agent's own practice, and the `project-plan` skill's
+  verification step (a test of "nothing leaks" must plant the leak).

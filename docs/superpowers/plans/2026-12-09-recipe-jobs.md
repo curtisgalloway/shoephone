@@ -92,7 +92,7 @@ every milestone, and each milestone's evidence file says how it met them.
 |----|---------|------------|--------|
 | M1 | The scope format and the job state machine know recipe jobs, with the concurrency rules | none | complete ([evidence](../../evidence/M1.md)) |
 | M2 | The runner reads recipe definitions, validates parameters and builds a scope | M1 | complete ([evidence](../../evidence/M2.md)) |
-| M3 | The runner executes a recipe in the sandbox and filters what comes back | M2 | pending |
+| M3 | The runner executes a recipe in the sandbox and filters what comes back | M2 | complete ([evidence](../../evidence/M3.md)) |
 | M4 | A recipe runs end to end through the daemon, with ledger lines, pushes and the approve page | M1, M3 | pending |
 | M5 | The runner verifies the approver's signature itself | M4 | pending |
 | M6 | `shoephone run` and `shoephone recipes`, exit code 103, and the agent-facing docs | M4 | pending |
@@ -158,57 +158,24 @@ Limitations at completion (snapshot, M2, `cc0b12d`):
 
 ## M3 — Runner: sandboxed execution and filtered results
 
-**Design coverage:** R8, R9.
-**Dependencies:** M2.
-**In scope:** resolving a recipe's secrets; running the command as its user
-in the sandbox; the timeout; the log; result fields; the exit status.
-**Out of scope:** the poll loop and the daemon; source trees.
+Outcome: the runner can run one recipe: it resolves the recipe's secrets,
+starts its program from a hashed private copy as the recipe's user in the
+sandbox, enforces the timeout, logs all output, and reports only the exit
+status, the duration and filtered result fields. Nothing calls it until M4.
+Dependencies: M2.
+Status: complete. Evidence: [M3](../../evidence/M3.md). Notebook:
+[M3](../../notebook/M3.md).
 
-### Implementation steps
+Limitations at completion (snapshot, M3, `2ec51d0`):
 
-1. `src/runner/exec.rs`: a recipe execution path beside Terraform's, reusing
-   `resolve`, `launch`/`command`, `run_streaming` and the log writer. The
-   sandbox user is the recipe's `user`, not `terraform_user`.
-2. Environment: cleared, then the recipe's `env`. Secrets resolved by
-   `secret_command` as root, as today.
-3. Result fields: the command gets one extra file descriptor. The runner
-   reads `name=value` lines from it, bounded in count and size, keeps declared
-   names whose value matches the pattern, and drops any value containing a
-   resolved secret of 8 or more characters.
-4. Outcome: `ran` with exit status 0; `recipe_failed` otherwise, with the
-   exit status; a timeout kills the process group and reports
-   `recipe_failed` with category `timeout`.
-5. Extend the context digest so a changed sandbox setting or program hash
-   between submit and claim is caught.
-
-### Acceptance criteria
-
-- [ ] The command sees only its declared environment.
-- [ ] An undeclared result name, a value failing its pattern, and a value
-      containing a secret are each dropped, with tests.
-- [ ] Nothing written to standard output or standard error appears in the
-      value the runner would report.
-- [ ] A command that outlives its timeout is killed, children included.
-- [ ] The full output is in the log file with mode 0600.
-
-### Testing and review
-
-- Tests: unit tests using the `test-hooks` sandbox bypass and small shell
-  fixtures under `tests/fixtures/`.
-- Verify with: the project checks.
-- Review focus: every path by which command output could reach the report;
-  the file-descriptor handling; process-group cleanup.
-
-### Session sizing
-
-Files to start: the design, `src/runner/exec.rs`, `src/runner/exec/sandbox.rs`,
-`src/runner/exec/secret.rs`. Uncertainty: passing an extra descriptor through
-`bwrap`. Safe split: result fields (step 3) can move to their own session.
-
-### Evidence and findings
-
-Status: pending. Evidence: `docs/evidence/M3.md`. Notebook:
-`docs/notebook/M3.md`.
+- Nothing calls the executor. By design. → M4
+- The claim-time digest check is M4's. → B9
+- The real sandbox path for recipes has never run; every end-to-end test
+  used the test bypass on macOS. → B15
+- Two jobs creating one log directory at once can fail. → B13
+- `timeout_minutes` is not checked against the daemon's claim lifetime. → B14
+- A recipe's output is logged without a size cap. → B16
+- Result rules beyond the design's wording. → B11
 
 ## M4 — End to end through the daemon
 
@@ -519,28 +486,43 @@ The current obligations list.
 | B6 | Agents were still handing Terraform to the operator: the estate's instruction files do not say when to use the runner, and one apply failed at `init`. Fixes belong in the private infrastructure repository. | design, "What this does not cover" | open, outside this repository |
 | B7 | M4 must remove every `// recipes: M4 wires this` placeholder before it closes: recipe push kinds with their own wording (today a recipe would be pushed as "A plan was applied."); a wire form for the recipe scope, so the pending view shows a waiting recipe and `runner_claim` stops refusing one; final ledger kind names; the approve-page test no longer skipping recipe vectors; the daemon calling `Jobs::set_recipes` from a `[recipes.<name>]` table that carries `runner` and `parallel`. Record the `parallel` field in the design. | M1 limitations; M1 review F2, F3 | open, blocks M4's completion |
 | B8 | The runner loop treats any poll answer other than its approved job as the end of that job, and will be handed the same approved job on every poll until it claims it. M7 must replace both assumptions when the runner runs several jobs. | M1 review F1 | open, blocks M7's completion |
-| B9 | M3's executor must (a) refuse a recipe whose `user` resolves to uid 0, since M2 refuses only the name `root`; (b) compile each result pattern with the anchoring compiler in `src/runner/schema.rs`, which M2 uses only to check that it compiles; and (c) run the program whose bytes were hashed. M4's claim step must call `Recipe::definition_digest` again and compare it with the signed scope before anything runs. | M2 review F2, F3 | open, blocks M3's and M4's completion |
+| B9 | M3's executor must (a) refuse a recipe whose `user` resolves to uid 0, since M2 refuses only the name `root`; (b) compile each result pattern with the anchoring compiler in `src/runner/schema.rs`, which M2 uses only to check that it compiles; and (c) run the program whose bytes were hashed. M4's claim step must call `Recipe::definition_digest` again and compare it with the signed scope before anything runs. | M2 review F2, F3 | M3's parts (a), (b) and (c) done 2026-12-14 ([evidence](../../evidence/M3.md#backlog-b9)); `run_recipe` takes the signed digest and refuses `recipe_changed`. The independent review found (a) tested at the lookup only, not through a launch; that part of the proof is in B15. Still open for M4: pass the signed scope's digest and refuse at claim, before secrets are resolved. Blocks M4's completion |
 | B10 | M8 must remove the `// recipes: M8 wires this` refusal in `Recipe::prepare`, which gives a recipe with a `source` no scope so that it can never be signed with `tree=none`. | M2 | open, blocks M8's completion |
-| B11 | M9's "Changes during the build" must record what M2 fixed beyond the design: parameters are `string`, `number` or `bool` (no lists, no defaults); a string's choice list is spelled `one_of`; a brace in `args` is allowed only as a whole `{name}`; a recipe's `env` may not use the `LD_` or `SHOEPHONE_` prefixes; the arguments digest and canonical definition formats (see the M2 evidence file); `timeout_minutes` defaults to 10; the parameters text is `name=value` lines, which M4 may still replace when it defines the wire form. | M2 | open, blocks M9's completion |
+| B11 | M9's "Changes during the build" must record what M2 fixed beyond the design: parameters are `string`, `number` or `bool` (no lists, no defaults); a string's choice list is spelled `one_of`; a brace in `args` is allowed only as a whole `{name}`; a recipe's `env` may not use the `LD_` or `SHOEPHONE_` prefixes; the arguments digest and canonical definition formats (see the M2 evidence file); `timeout_minutes` defaults to 10; the parameters text is `name=value` lines, which M4 may still replace when it defines the wire form. From M3: the result descriptor is number 3; fields are reported only for exit status 0; a field written twice is dropped; the limits (16 KiB, 64 lines, 256 characters); a recipe's environment has no `PATH` or `HOME`; the program is run from a staged copy; the recipe context digest and that it is not in the scope; a resolved secret anywhere on the result descriptor drops every field; a recipe may not have a project's name; recipes need bubblewrap 0.5 or later (see the M3 evidence file's builder's calls and review table). | M2, M3 | open, blocks M9's completion |
 | B12 | M2's closing review was a self-review by the implementing session, checked by the `review-swarm` quote checker, because that session could not start reviewers. The planned full-tier run (seven reviewers) did not happen. The operator or the orchestrator may run it over `717f9a8..cc0b12d`; M9's whole-change review covers this code in any case. | M2 review | done 2026-12-14: the orchestrator ran it over `717f9a8..bc34f04`; one low finding, fixed (evidence M2) |
+| B13 | `private_dir` in `src/runner/exec/log.rs` fails when two threads create the same log directory at once, so two jobs' first logs can end `log_unavailable`. Not reachable while the runner runs one job at a time. M7 must fix it (it is Terraform-path code) and remove the workaround in the test `several_recipes_at_once_each_get_their_own_fields`. | M3 | open, blocks M7's completion |
+| B14 | A recipe's `timeout_minutes` has no upper bound in the runner, and one longer than the daemon's claim lifetime has the daemon report `outcome_unknown` while the command still runs. M4 wires the daemon's side and must decide: refuse such a recipe, warn at `check-config`, or leave it documented in `RUNNER.md` as it is now. | M2 limitations; M3 | open, blocks M4's completion |
+| B15 | M9's Linux run must include `cargo test bwrap_runs_a_recipe_from_the_verified_bytes -- --ignored`, which has never passed anywhere, and must confirm what M3 could only build: `--perms 0555 --ro-bind-data` mounting the staged program executable at its own path (also over a file under the read-only `/usr`), descriptor 3 reaching the command through bwrap, and a recipe running as its own user as root starts it. Also, from the M3 review: `launch_recipe` reached past its not-root refusal, so that the uid 0 refusal (B9 part a) is shown through a launch and not only at the lookup (F5); and the bwrap version check for `--perms` run against the host's real bwrap, with the installed version recorded (F3). Also, from the CI failure after M3's checkpoint: through real bwrap, the command has only descriptors 0 to 3 open when the runner itself holds an inheritable one, and bwrap still receives the staged program's descriptor after the sweep. If bwrap cannot do the mount, B9 part (c) reopens. | M3 evidence, bypass list; M3 review F3, F5; M3 CI failure | open, blocks M9's completion |
+| B16 | `run_streaming` in `src/runner/exec/sandbox.rs` writes a command's whole output to the log with no size cap, and its reader threads feed a channel with no bound. Terraform's output is known and bounded in practice; a recipe's is not, so a chatty or looping recipe could fill the log disk and the runner's memory for up to its timeout. Before a recipe can be reached, M4 must cap the bytes logged per recipe run (with a truncation marker in the log) and bound the reader channel, either without changing what a Terraform job gets or with a test that proves it unchanged. | M3 review F8 | open, blocks M4's completion |
+| B17 | A Terraform command inherits any descriptor the runner process holds without close-on-exec (one handed down by whatever started the runner, or opened by a library). M3 closed this for recipe commands only, by the orchestrator's decision not to change Terraform's launch. Decide whether `command` in `src/runner/exec/sandbox.rs` should do the same sweep; it would change the path every Terraform job goes through, so it belongs with M7's loop change or M9's verification. | M3 CI failure | optional: the operator decides |
 
 ## Next session
 
-- Current milestone and status: M2 complete. M3 is next.
+- Current milestone and status: M3 complete. M4 is next.
 - Completed work and evidence: [M1 evidence](../../evidence/M1.md),
-  [M2 evidence](../../evidence/M2.md).
-- Commits for M2: `e0412b6` (the implementation, before review), `cc0b12d`
-  (review fixes), and the checkpoint commit
-  `recipes: M2 — recipe definitions, parameters, scope`, on branch
-  `recipes-m2`. No uncommitted milestone work.
-- Remaining decisions: none blocking M3.
-- Current obligations: the [backlog](#backlog). B9 binds M3 (and M4's claim
-  step); B7 binds M4, B8 binds M7, B10 binds M8, B11 binds M9. B12 is
-  done.
-- Context boundary: normal completion.
-- Resume action: once `recipes-m2` is merged, begin M3 on a new branch
-  `recipes-m3` from `origin/main`.
-- Read first: the design; this plan's Conventions, Rollout rules and M3; the
-  [notebook index](../../notebook/index.md); `src/runner/recipe.rs` (the
-  `Recipe` accessors and `Prepared`), `src/runner/exec.rs`,
-  `src/runner/exec/sandbox.rs`, `src/runner/exec/secret.rs`.
+  [M2 evidence](../../evidence/M2.md), [M3 evidence](../../evidence/M3.md).
+- Commits for M3, on branch `recipes-m3` (from `origin/main` at `78beb23`):
+  `1718e8e` (the implementation), `cda050e` (a test change), `d9a5c9f` (the
+  records before review), `2ec51d0` (review fixes), the checkpoint
+  commit `recipes: M3 — sandboxed execution and filtered results`, the
+  orchestrator's recheck record, and a fix for a CI failure found after
+  the checkpoint, `recipes: M3 — the command inherits only its own
+  descriptors`. No
+  uncommitted milestone work. The orchestrating session rechecks the fixes
+  and lands the branch.
+- Remaining decisions: none blocking M4. M4 decides its own split (M4a,
+  M4b) at its start.
+- Current obligations: the [backlog](#backlog). B7, B9's remaining part,
+  B14 and B16 bind M4; B8 and B13 bind M7; B10 binds M8; B11 and B15 bind
+  M9. B17 is optional and the operator's to decide.
+- Context boundary: normal completion, in two sessions with the review
+  between them.
+- Resume action: once `recipes-m3` is merged, begin M4 on a new branch
+  `recipes-m4` from `origin/main`.
+- Read first: the design; this plan's Conventions, Rollout rules and M4;
+  the [notebook index](../../notebook/index.md); the M3 evidence file's
+  "What was built", "Builder's calls" and review table;
+  `src/runner/exec/recipe.rs` (`resolve_recipe`, `run_recipe`,
+  `recipe_finish_result`, `recipe_owner`, `recipe_context_digest`,
+  `check_recipe_context`); `src/runner/run.rs`; `src/server.rs` around the
+  `// recipes: M4 wires this` placeholders.

@@ -26,6 +26,7 @@
 //! is what is hashed, shown and applied.
 
 mod log;
+mod recipe;
 mod sandbox;
 mod secret;
 
@@ -50,6 +51,10 @@ use crate::runner::schema::Canonical;
 use crate::runner::state::{ProjectPaths, write_atomic};
 
 pub use log::prune_logs;
+pub use recipe::{
+    RecipeJob, RecipeRun, check_recipe_context, recipe_context_digest, recipe_finish_result,
+    recipe_owner, resolve_recipe, run_recipe,
+};
 pub use sandbox::preflight;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use sandbox::test_hooks_run_without_sandbox;

@@ -5,14 +5,18 @@
 
 # Notebook index
 
-Updated: 2026-12-14T17:41-08:00
+Updated: 2026-12-14T18:33-08:00
 
 | Chapter | Span | Outcome | Key findings and dead ends |
 |---|---|---|---|
 | [M1](M1.md) | 2026-12-14T14:43-08:00 to 2026-12-14T14:56-08:00 | complete | The runner poll must hand out an approved job before a queued one, or the single-job runner discards an approved plan (dead end: queued first). Two recipes cannot both be approved and unclaimed. Attest requests share the gate but not `job.rs`. The `parallel` flag reaches the state machine from the daemon's recipe table. |
 | [M2](M2.md) | 2026-12-14T17:37-08:00 to 2026-12-14T17:41-08:00 | complete | Recipe checks reuse the Terraform schema's code through visibility only. Lists, defaults and partial placeholders are out (dead end: treating some braces as literal). `Path::components` hides `.` segments, so path rules are checked on the text. A recipe with a `source` gets no scope until M8. The closing review was a self-review. |
+| [M3](M3.md) | 2026-12-14T18:03-08:00 to 2026-12-14T18:33-08:00 | complete | The program runs from a private copy hashed as it is written, mounted by bwrap. Putting the result pipe on descriptor 3 can collide with the standard library's own pipe in the child; the runner holds 3 open to prevent it, and the first version of that hold did nothing (review F1; dead ends: a helper program, a result file, `dup2` onto 3). `run_streaming` is reused untouched and its kept text dropped. A secret anywhere on the result descriptor drops every field. The real sandbox path has never run. After the checkpoint, CI on Linux showed stray inheritable descriptors reaching the command; the child now flags everything above 3 close-on-exec. |
 
 ## Threads
 
 - **The runner assumes one job at a time.** Found in [M1](M1.md) through review finding F1; binds M7 (plan backlog B8).
-- **What the executor owes the definition digest.** Found in [M2](M2.md) through review findings F2 and F3; binds M3 and M4 (plan backlog B9).
+- **What the executor owes the definition digest.** Found in [M2](M2.md) through review findings F2 and F3; binds M3 and M4 (plan backlog B9). [M3](M3.md) did its three parts; the check at claim is M4's.
+- **What only a Linux run can show.** [M3](M3.md) built the recipe sandbox on a machine that cannot run it; binds M9 (plan backlog B15).
+- **The runner assumes one job at a time, again.** [M3](M3.md) found the log directory race; binds M7 (plan backlog B13).
+- **A recipe's output has no size cap.** Found by the review of [M3](M3.md) in code Terraform shares; binds M4 (plan backlog B16).

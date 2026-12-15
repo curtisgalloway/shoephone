@@ -577,7 +577,15 @@ impl Recipe {
         let program = open_regular(Path::new(&self.program), true)
             .and_then(hash_reader)
             .map_err(|_| fail("recipe_program_unreadable", ""))?;
-        Ok(sha256_hex(self.definition_text(&program).as_bytes()))
+        Ok(self.definition_digest_for(&program))
+    }
+
+    /// The definition digest this recipe has when its program file hashes to
+    /// `program_sha256`. The executor uses it with the hash of the bytes it
+    /// is about to run, so the digest it compares is of those bytes and not
+    /// of whatever the path names a moment later.
+    pub(crate) fn definition_digest_for(&self, program_sha256: &str) -> String {
+        sha256_hex(self.definition_text(program_sha256).as_bytes())
     }
 
     /// Checks the agent's values and builds the scope the approver signs,
