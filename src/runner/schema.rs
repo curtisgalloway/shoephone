@@ -49,7 +49,7 @@ fn detailed(category: &str, name: &str, detail: &str) -> Failure {
 }
 
 /// A variable name is Terraform-safe and needs no escaping.
-fn is_valid_name(name: &str) -> bool {
+pub(super) fn is_valid_name(name: &str) -> bool {
     let mut chars = name.chars();
     matches!(chars.next(), Some('a'..='z' | '_'))
         && name.len() <= 64
@@ -67,7 +67,7 @@ fn agent_name(name: &str) -> &str {
 
 /// A string constraint: exactly one of an anchored pattern or a choice list.
 #[derive(Debug, Clone)]
-enum Allowed {
+pub(super) enum Allowed {
     Pattern(Regex),
     Choices(Vec<String>),
 }
@@ -82,7 +82,7 @@ impl Allowed {
 }
 
 #[derive(Debug, Clone)]
-enum Kind {
+pub(super) enum Kind {
     Str {
         allowed: Allowed,
         max_len: usize,
@@ -101,8 +101,8 @@ enum Kind {
 }
 
 #[derive(Debug, Clone)]
-struct Variable {
-    kind: Kind,
+pub(super) struct Variable {
+    pub(super) kind: Kind,
     default: Option<Val>,
 }
 
@@ -128,26 +128,26 @@ struct RawSchema {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawVariable {
+pub(super) struct RawVariable {
     #[serde(rename = "type")]
-    ty: String,
-    pattern: Option<String>,
-    choices: Option<Vec<String>>,
-    item_pattern: Option<String>,
-    item_choices: Option<Vec<String>>,
-    max_len: Option<usize>,
-    max_items: Option<usize>,
-    min: Option<toml::Value>,
-    max: Option<toml::Value>,
-    integer: Option<bool>,
-    default: Option<toml::Value>,
+    pub(super) ty: String,
+    pub(super) pattern: Option<String>,
+    pub(super) choices: Option<Vec<String>>,
+    pub(super) item_pattern: Option<String>,
+    pub(super) item_choices: Option<Vec<String>>,
+    pub(super) max_len: Option<usize>,
+    pub(super) max_items: Option<usize>,
+    pub(super) min: Option<toml::Value>,
+    pub(super) max: Option<toml::Value>,
+    pub(super) integer: Option<bool>,
+    pub(super) default: Option<toml::Value>,
 }
 
 fn invalid(name: &str, why: &str) -> Failure {
     detailed("schema_invalid", name, why)
 }
 
-fn compile(name: &str, pattern: &str) -> Result<Allowed, Failure> {
+pub(super) fn compile(name: &str, pattern: &str) -> Result<Allowed, Failure> {
     let build = |src: &str| {
         RegexBuilder::new(src)
             .size_limit(REGEX_LIMIT)
@@ -207,7 +207,7 @@ fn toml_default(name: &str, v: &toml::Value) -> Result<Val, Failure> {
 /// Equal numbers must render as equal bytes: an integral value within the
 /// safe range becomes an integer (`1.0`, `1e0` and `-0.0` all become an
 /// integer), and everything else is left as it is.
-fn normalize(v: Val) -> Val {
+pub(super) fn normalize(v: Val) -> Val {
     match v {
         Val::UInt(u) if u <= MAX_SAFE as u64 => Val::Int(u as i64),
         Val::Float(f) if f.is_finite() && f.fract() == 0.0 && f.abs() <= MAX_SAFE as f64 => {
@@ -217,7 +217,7 @@ fn normalize(v: Val) -> Val {
     }
 }
 
-fn build_variable(name: &str, raw: &RawVariable) -> Result<Variable, Failure> {
+pub(super) fn build_variable(name: &str, raw: &RawVariable) -> Result<Variable, Failure> {
     let stray_string = raw.pattern.is_some() || raw.choices.is_some();
     let stray_list = raw.item_pattern.is_some() || raw.item_choices.is_some();
     let stray_number = raw.min.is_some() || raw.max.is_some() || raw.integer.is_some();
@@ -328,7 +328,7 @@ pub fn disjoint(schema: &Schema, runner_vars: &BTreeSet<String>) -> Result<(), F
 
 /// A JSON value as the strict reader sees it. Integers stay integers.
 #[derive(Debug, Clone, PartialEq)]
-enum Val {
+pub(super) enum Val {
     Null,
     Bool(bool),
     Int(i64),
@@ -430,7 +430,7 @@ fn check_string(name: &str, a: &Allowed, max_len: usize, s: &str) -> Result<(), 
     Ok(())
 }
 
-fn check(name: &str, kind: &Kind, v: &Val) -> Result<(), Failure> {
+pub(super) fn check(name: &str, kind: &Kind, v: &Val) -> Result<(), Failure> {
     let type_err = || fail("manifest_type", name);
     match (kind, v) {
         (Kind::Str { allowed, max_len }, Val::Str(s)) => check_string(name, allowed, *max_len, s),
@@ -481,7 +481,7 @@ fn check(name: &str, kind: &Kind, v: &Val) -> Result<(), Failure> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Canonical(pub String);
 
-fn render(v: &Val, out: &mut String) {
+pub(super) fn render(v: &Val, out: &mut String) {
     match v {
         Val::Null => out.push_str("null"),
         Val::Bool(b) => out.push_str(if *b { "true" } else { "false" }),

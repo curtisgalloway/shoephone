@@ -96,6 +96,7 @@ impl Fx {
             secret_env: Vec::new(),
             terraform_timeout_minutes: 1,
             projects,
+            recipes: BTreeMap::new(),
         };
         exec::test_hooks_run_without_sandbox();
         Fx {

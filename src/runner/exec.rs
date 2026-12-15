@@ -53,6 +53,7 @@ pub use log::prune_logs;
 pub use sandbox::preflight;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use sandbox::test_hooks_run_without_sandbox;
+pub(crate) use secret::recipe_env_name_allowed;
 pub use secret::{Resolved, Secret, resolve};
 
 use log::open_log;
@@ -304,7 +305,7 @@ fn write_private(path: &Path, bytes: &[u8], owner: Option<(u32, u32)>) -> io::Re
 
 /// Opens a regular file for reading without following a symlink or
 /// blocking on a FIFO, and checks the type on the open descriptor.
-fn open_regular(path: &Path, follow: bool) -> io::Result<File> {
+pub(super) fn open_regular(path: &Path, follow: bool) -> io::Result<File> {
     let mut flags = libc::O_NONBLOCK;
     if !follow {
         flags |= libc::O_NOFOLLOW;
@@ -325,7 +326,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// The SHA-256 of everything readable from `f`.
-fn hash_reader(mut f: impl Read) -> io::Result<String> {
+pub(super) fn hash_reader(mut f: impl Read) -> io::Result<String> {
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {

@@ -9,6 +9,7 @@ pub mod config;
 pub mod exec;
 pub mod journal;
 pub mod plan;
+pub mod recipe;
 pub mod review;
 pub mod run;
 pub mod schema;
