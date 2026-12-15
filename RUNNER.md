@@ -13,6 +13,8 @@ runner. Agents do not run it; the operator does.
 ## Verbs
 
 - `shoephone-runner [--config <file>] run`: the poll loop.
+- `shoephone-runner [--config <file>] [--json] check-config`: read and check
+  the config, then stop. Starts nothing.
 - `shoephone-runner review-worker <job-dir>`: the credential-free review
   step, started by `run`. Reads `request.json`, writes `review.json`.
 - `shoephone-runner [--json] diff-digest <baseline-digest|none>
@@ -172,6 +174,19 @@ worktree add` or `git archive | tar x`: no `.terraform/` directory and no
 untracked files, since every file under the project and its modules is part
 of the digest. A `.git` directory at the checkout root is ignored.
 
+### check-config
+
+Reads the config exactly as `run` does and stops: it contacts nothing,
+resolves no secret and runs no command. On success it prints
+`config ok: <n> projects, <m> recipes`, then one line per recipe,
+`recipe <name> definition <digest>`; with `--json`,
+`{"projects": [..], "recipes": [{"name": .., "definition": ..}]}`. The
+digest is the definition digest an approver would sign for that recipe today.
+It covers the recipe's table and the contents of its program file, so it
+changes when either does. Exit 0 on success; 3 with a message on stderr when
+the config is missing or invalid, or a recipe's program is not a readable
+regular file.
+
 ## Config
 
 One TOML file, unknown fields refused. Top level: `name`, `daemon`, `key`,
@@ -190,6 +205,26 @@ named in `secret_env` (default empty), with no stdin and a 30 s limit; its
 stdout, at most 64 KiB with one trailing newline removed, is the secret.
 Runner-supplied `variables` must not overlap the project's schema; that is
 checked when the project is trusted.
+
+A **recipe** is a command the runner may run by name; an agent supplies only
+parameter values. This version reads and checks recipe tables and runs none
+of them. With no `[recipes.<name>]` table the runner behaves as it did before
+recipes existed. A runner older than this one refuses a config that has a
+`[recipes]` table, as it refuses any unknown key: remove the table before
+going back to an older build. Each `[recipes.<name>]` has `description`, `program` (an
+absolute path with no empty, `.` or `..` segment), `args`, `user` (an unprivileged account;
+loading refuses the name `root` only, so do not name another account with uid 0), `timeout_minutes` (default 10), `parallel` (default false),
+the tables `params`, `env` and `result`, and optionally
+`source = { remote = "...", branch = "..." }`, which is checked but not used
+yet. Refused at load: an element of `args` that holds a brace without being
+exactly `{name}`, a placeholder that names no parameter, a parameter no
+placeholder uses, and an `env` name that is reserved for projects or starts
+with `LD_` or `SHOEPHONE_`. A parameter is
+`{ type = "string", pattern = "..." }` or
+`{ type = "string", one_of = [..] }` (optionally `max_len`),
+`{ type = "number" }` (optionally `min`, `max`, `integer`), or
+`{ type = "bool" }`; add `allow_leading_dash = true` to accept a value that
+starts with `-`. A result field is `{ pattern = "..." }`.
 
 ## State
 
@@ -242,6 +277,6 @@ Bands follow the house contract: under 100 is portable.
 - 0: success.
 - 2: usage error.
 - 3: config missing or invalid, an unreadable runner key or apply journal,
-  a bad `review-worker` request, or a `test-hooks` build started without the
-  test variable.
+  a bad `review-worker` request, a recipe program `check-config` cannot
+  read, or a `test-hooks` build started without the test variable.
 - 30: a review or `diff-digest` was refused.

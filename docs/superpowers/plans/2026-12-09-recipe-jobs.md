@@ -91,7 +91,7 @@ every milestone, and each milestone's evidence file says how it met them.
 | ID | Outcome | Depends on | Status |
 |----|---------|------------|--------|
 | M1 | The scope format and the job state machine know recipe jobs, with the concurrency rules | none | complete ([evidence](../../evidence/M1.md)) |
-| M2 | The runner reads recipe definitions, validates parameters and builds a scope | M1 | pending |
+| M2 | The runner reads recipe definitions, validates parameters and builds a scope | M1 | complete ([evidence](../../evidence/M2.md)) |
 | M3 | The runner executes a recipe in the sandbox and filters what comes back | M2 | pending |
 | M4 | A recipe runs end to end through the daemon, with ledger lines, pushes and the approve page | M1, M3 | pending |
 | M5 | The runner verifies the approver's signature itself | M4 | pending |
@@ -135,60 +135,26 @@ Limitations at completion (snapshot, M1, `9831f83`):
 
 ## M2 — Runner: recipe definitions, parameters, scope
 
-**Design coverage:** R1, R2, R3.
-**Dependencies:** M1.
-**In scope:** parsing `[recipes.<name>]` in the runner's configuration;
-parameter validation; rendering the argument list; the definition digest; the
-runner nonce; building a `RecipeScope`.
-**Out of scope:** running anything; the daemon.
+Outcome: the runner reads `[recipes.<name>]` tables, checks parameter values,
+renders the argument list and builds a recipe scope with its two digests;
+`shoephone-runner check-config` reports configuration errors without
+starting. Dependencies: M1.
+Status: complete. Evidence: [M2](../../evidence/M2.md). Notebook:
+[M2](../../notebook/M2.md).
 
-### Implementation steps
+Limitations at completion (snapshot, M2, `cc0b12d`):
 
-1. `src/runner/config.rs`: the recipe table: `description`, `program`,
-   `args`, `user`, `timeout_minutes`, `parallel`, `params`, `env`, `result`,
-   and (parsed, unused until M8) `source`. Refuse at load: a relative
-   `program`, a placeholder naming no parameter, a parameter never used, an
-   `env` name on the reserved list, a `user` that is root.
-2. New `src/runner/recipe.rs`: validate parameter values with the types in
-   `src/runner/schema.rs`; refuse unknown and duplicate names; refuse a value
-   starting with `-` unless the parameter allows it; refuse control and
-   bidirectional-override characters, as the manifest rules do.
-3. Rendering: each placeholder fills one whole argument. The arguments digest
-   is the SHA-256 of the rendered list, one argument per line, with a length
-   prefix so that an argument containing a newline cannot collide.
-4. Definition digest: a canonical text of the definition plus the SHA-256 of
-   the program file, hashed.
-5. `shoephone-runner check-config` (or the existing equivalent; discover it)
-   reports recipe configuration errors without starting.
-
-### Acceptance criteria
-
-- [ ] Each load-time refusal in step 1 has a test.
-- [ ] A value outside its constraint, an unknown name, a duplicate and a
-      leading dash are each refused with a distinct category.
-- [ ] No parameter value can add an argument or change another argument.
-- [ ] Changing any covered part of a definition, or the program file's
-      contents, changes the definition digest.
-- [ ] Two different argument lists never share an arguments digest in the
-      tests, including lists that differ only in where a newline falls.
-
-### Testing and review
-
-- Tests: unit tests in `src/runner/recipe.rs` and `config.rs`.
-- Verify with: the project checks.
-- Review focus: injection through parameters; the canonical forms; that
-  nothing here reads a secret.
-
-### Session sizing
-
-Files to start: the design, `src/runner/config.rs`, `src/runner/schema.rs`,
-`src/runner/exec/secret.rs` (the reserved names). One new module and its
-tests.
-
-### Evidence and findings
-
-Status: pending. Evidence: `docs/evidence/M2.md`. Notebook:
-`docs/notebook/M2.md`.
+- Nothing runs a recipe or files one; the runner only parses, checks,
+  renders and digests. By design. → M3, M4
+- The root refusal is by user name, and the definition digest is taken by
+  path when asked; the executor must refuse uid 0 and re-take the digest at
+  claim. → B9
+- A recipe with a `source` loads but is refused a scope
+  (`recipe_source_unsupported`). → M8, B10
+- Narrower than the design's wording: no list parameters, no parameter
+  defaults, and a brace in `args` only as a whole `{name}`. → B11
+- The implementing session's review was a self-review; the orchestrator
+  then ran the independent one (one low finding, fixed). B12 closed.
 
 ## M3 — Runner: sandboxed execution and filtered results
 
@@ -553,21 +519,28 @@ The current obligations list.
 | B6 | Agents were still handing Terraform to the operator: the estate's instruction files do not say when to use the runner, and one apply failed at `init`. Fixes belong in the private infrastructure repository. | design, "What this does not cover" | open, outside this repository |
 | B7 | M4 must remove every `// recipes: M4 wires this` placeholder before it closes: recipe push kinds with their own wording (today a recipe would be pushed as "A plan was applied."); a wire form for the recipe scope, so the pending view shows a waiting recipe and `runner_claim` stops refusing one; final ledger kind names; the approve-page test no longer skipping recipe vectors; the daemon calling `Jobs::set_recipes` from a `[recipes.<name>]` table that carries `runner` and `parallel`. Record the `parallel` field in the design. | M1 limitations; M1 review F2, F3 | open, blocks M4's completion |
 | B8 | The runner loop treats any poll answer other than its approved job as the end of that job, and will be handed the same approved job on every poll until it claims it. M7 must replace both assumptions when the runner runs several jobs. | M1 review F1 | open, blocks M7's completion |
+| B9 | M3's executor must (a) refuse a recipe whose `user` resolves to uid 0, since M2 refuses only the name `root`; (b) compile each result pattern with the anchoring compiler in `src/runner/schema.rs`, which M2 uses only to check that it compiles; and (c) run the program whose bytes were hashed. M4's claim step must call `Recipe::definition_digest` again and compare it with the signed scope before anything runs. | M2 review F2, F3 | open, blocks M3's and M4's completion |
+| B10 | M8 must remove the `// recipes: M8 wires this` refusal in `Recipe::prepare`, which gives a recipe with a `source` no scope so that it can never be signed with `tree=none`. | M2 | open, blocks M8's completion |
+| B11 | M9's "Changes during the build" must record what M2 fixed beyond the design: parameters are `string`, `number` or `bool` (no lists, no defaults); a string's choice list is spelled `one_of`; a brace in `args` is allowed only as a whole `{name}`; a recipe's `env` may not use the `LD_` or `SHOEPHONE_` prefixes; the arguments digest and canonical definition formats (see the M2 evidence file); `timeout_minutes` defaults to 10; the parameters text is `name=value` lines, which M4 may still replace when it defines the wire form. | M2 | open, blocks M9's completion |
+| B12 | M2's closing review was a self-review by the implementing session, checked by the `review-swarm` quote checker, because that session could not start reviewers. The planned full-tier run (seven reviewers) did not happen. The operator or the orchestrator may run it over `717f9a8..cc0b12d`; M9's whole-change review covers this code in any case. | M2 review | done 2026-12-14: the orchestrator ran it over `717f9a8..bc34f04`; one low finding, fixed (evidence M2) |
 
 ## Next session
 
-- Current milestone and status: M1 complete. M2 is next.
-- Completed work and evidence: [M1 evidence](../../evidence/M1.md).
-- Commits for M1: `eab2171`, `9831f83`, and the checkpoint commit
-  `recipes: M1 — scope format and job state machine`, on branch `recipes-m1`.
-  No uncommitted milestone work.
-- Remaining decisions: none blocking M2.
-- Current obligations: the [backlog](#backlog). None bears on M2; B7 binds
-  M4 and B8 binds M7.
+- Current milestone and status: M2 complete. M3 is next.
+- Completed work and evidence: [M1 evidence](../../evidence/M1.md),
+  [M2 evidence](../../evidence/M2.md).
+- Commits for M2: `e0412b6` (the implementation, before review), `cc0b12d`
+  (review fixes), and the checkpoint commit
+  `recipes: M2 — recipe definitions, parameters, scope`, on branch
+  `recipes-m2`. No uncommitted milestone work.
+- Remaining decisions: none blocking M3.
+- Current obligations: the [backlog](#backlog). B9 binds M3 (and M4's claim
+  step); B7 binds M4, B8 binds M7, B10 binds M8, B11 binds M9. B12 is
+  done.
 - Context boundary: normal completion.
-- Resume action: once `recipes-m1` is merged, begin M2 on a new branch
-  `recipes-m2` from `origin/main`.
-- Read first: the design; this plan's Conventions and M2; the
-  [notebook index](../../notebook/index.md); `src/runner/config.rs`,
-  `src/runner/schema.rs`, `src/runner/exec/secret.rs`, and `RecipeScope` in
-  `src/scope.rs`.
+- Resume action: once `recipes-m2` is merged, begin M3 on a new branch
+  `recipes-m3` from `origin/main`.
+- Read first: the design; this plan's Conventions, Rollout rules and M3; the
+  [notebook index](../../notebook/index.md); `src/runner/recipe.rs` (the
+  `Recipe` accessors and `Prepared`), `src/runner/exec.rs`,
+  `src/runner/exec/sandbox.rs`, `src/runner/exec/secret.rs`.

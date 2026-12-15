@@ -5,13 +5,15 @@
 //!
 //! Verbs: `run` (the poll loop), `review-worker <job-dir>` (the
 //! credential-free review step), `diff-digest` (the operator's check of a
-//! trust review) and `--skill`.
+//! trust review), `check-config` (read and check the config, start nothing)
+//! and `--skill`.
 
 use std::path::Path;
 use std::process::ExitCode;
 
 use shoephone::exit::{Status, VERSION};
 use shoephone::runner::config::RunnerConfig;
+use shoephone::runner::recipe::Recipe;
 use shoephone::runner::review::{WorkerError, diff_digest, review_worker};
 use shoephone::runner::run;
 
@@ -23,7 +25,7 @@ const DEFAULT_CONFIG: &str = "/etc/shoephone-runner/shoephone-runner.toml";
 
 fn usage() -> Status {
     eprintln!(
-        "usage: shoephone-runner [--config <file>] run\n       shoephone-runner review-worker <job-dir>\n       shoephone-runner [--json] diff-digest <baseline-digest|none> <baseline-checkout|-> <candidate-checkout> <project-path>\n       shoephone-runner --skill | --version\n\n--config defaults to {DEFAULT_CONFIG}"
+        "usage: shoephone-runner [--config <file>] run\n       shoephone-runner [--config <file>] [--json] check-config\n       shoephone-runner review-worker <job-dir>\n       shoephone-runner [--json] diff-digest <baseline-digest|none> <baseline-checkout|-> <candidate-checkout> <project-path>\n       shoephone-runner --skill | --version\n\n--config defaults to {DEFAULT_CONFIG}"
     );
     Status::Usage
 }
@@ -58,6 +60,64 @@ fn diff_digest_verb(
             Status::Permanent
         }
     }
+}
+
+/// `check-config`: reads the config as `run` would and stops. For each
+/// recipe it also reads the program file and prints the definition digest an
+/// approver would sign today. It contacts nothing and resolves no secret.
+fn check_config_verb(config: &str, json: bool) -> Status {
+    let cfg = match RunnerConfig::from_file(Path::new(config)) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!("shoephone-runner: {e}");
+            return Status::Precondition;
+        }
+    };
+    let mut recipes = Vec::new();
+    let mut failed = false;
+    for (name, raw) in &cfg.recipes {
+        let digest = Recipe::new(name, raw).and_then(|r| {
+            r.definition_digest().map_err(|f| {
+                format!(
+                    "recipe {name}: {}: program {:?}",
+                    f.category,
+                    r.program().display()
+                )
+            })
+        });
+        match digest {
+            Ok(d) => recipes.push((name, d)),
+            Err(e) => {
+                eprintln!("shoephone-runner: {e}");
+                failed = true;
+            }
+        }
+    }
+    if failed {
+        return Status::Precondition;
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "projects": cfg.projects.keys().collect::<Vec<_>>(),
+                "recipes": recipes
+                    .iter()
+                    .map(|(name, d)| serde_json::json!({"name": name, "definition": d}))
+                    .collect::<Vec<_>>(),
+            })
+        );
+    } else {
+        println!(
+            "config ok: {} projects, {} recipes",
+            cfg.projects.len(),
+            recipes.len()
+        );
+        for (name, d) in &recipes {
+            println!("recipe {name} definition {d}");
+        }
+    }
+    Status::Ok
 }
 
 /// Set only by this repository's integration tests.
@@ -121,6 +181,7 @@ fn dispatch(args: &[String]) -> ExitCode {
                 Status::Precondition.into()
             }
         },
+        ["check-config"] => check_config_verb(&config, json).into(),
         ["review-worker", job_dir] => review_worker_verb(job_dir).into(),
         [
             "diff-digest",

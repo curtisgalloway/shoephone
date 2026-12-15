@@ -99,6 +99,20 @@ pub(super) fn env_name_allowed(name: &str) -> bool {
         && !RESERVED_ENV_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
+/// Prefixes a recipe's `env` may not use, beyond the Terraform list above:
+/// the dynamic loader's variables, which would change what code the command
+/// runs, and the runner's own namespace.
+const RECIPE_RESERVED_ENV_PREFIXES: [&str; 2] = ["LD_", "SHOEPHONE_"];
+
+/// True for a name a recipe's `env` may set: an identifier that is not on
+/// the reserved list for projects and has no recipe-reserved prefix.
+pub(crate) fn recipe_env_name_allowed(name: &str) -> bool {
+    env_name_allowed(name)
+        && !RECIPE_RESERVED_ENV_PREFIXES
+            .iter()
+            .any(|p| name.starts_with(p))
+}
+
 /// Resolves every value the project supplies. Each distinct secret
 /// reference runs `secret_command` once. Run it in the root process only.
 pub fn resolve(cfg: &RunnerConfig, project: &ProjectConfig) -> Result<Resolved, Failure> {

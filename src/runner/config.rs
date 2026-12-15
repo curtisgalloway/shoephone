@@ -7,6 +7,8 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::runner::recipe::Recipe;
+
 fn default_log_days() -> u32 {
     30
 }
@@ -17,6 +19,10 @@ fn default_terraform_timeout_minutes() -> u32 {
 
 fn default_schema_file() -> String {
     "shoephone-schema.toml".to_string()
+}
+
+fn default_recipe_timeout_minutes() -> u32 {
+    10
 }
 
 /// Where a value comes from: written in the config, or resolved at run time
@@ -47,6 +53,75 @@ pub struct ProjectConfig {
     pub schema_file: String,
 }
 
+/// One declared parameter of a recipe. The types and constraints are the
+/// Terraform schema's (`src/runner/schema.rs`), without lists: a parameter
+/// fills exactly one argument.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParamConfig {
+    /// `string`, `number` or `bool`.
+    #[serde(rename = "type")]
+    pub ty: String,
+    /// For a string: a pattern the whole value must match.
+    pub pattern: Option<String>,
+    /// For a string: the allowed values. Exactly one of `pattern` and
+    /// `one_of` is required.
+    pub one_of: Option<Vec<String>>,
+    pub max_len: Option<usize>,
+    pub min: Option<toml::Value>,
+    pub max: Option<toml::Value>,
+    pub integer: Option<bool>,
+    /// Let a value start with `-`. Off by default, so a value cannot be
+    /// read as an option by the recipe's program.
+    #[serde(default)]
+    pub allow_leading_dash: bool,
+}
+
+/// One declared result field: the pattern a returned value must match.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResultConfig {
+    pub pattern: String,
+}
+
+/// Where a recipe's source tree comes from. Parsed and checked here; nothing
+/// fetches it until source trees are built.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecipeSourceConfig {
+    pub remote: String,
+    pub branch: String,
+}
+
+/// One `[recipes.<name>]` table: a command the runner may run by name.
+/// [`crate::runner::recipe::Recipe::new`] checks it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecipeConfig {
+    /// Shown to the approver.
+    pub description: String,
+    /// Absolute path of the executable.
+    pub program: String,
+    /// The argument list. An element is either literal text or exactly
+    /// `{name}`, which one parameter's value replaces whole.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// The unprivileged user the command runs as.
+    pub user: String,
+    #[serde(default = "default_recipe_timeout_minutes")]
+    pub timeout_minutes: u32,
+    /// Whether two runs of this recipe may overlap.
+    #[serde(default)]
+    pub parallel: bool,
+    #[serde(default)]
+    pub params: BTreeMap<String, ParamConfig>,
+    #[serde(default)]
+    pub env: BTreeMap<String, Source>,
+    #[serde(default)]
+    pub result: BTreeMap<String, ResultConfig>,
+    pub source: Option<RecipeSourceConfig>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunnerConfig {
@@ -75,10 +150,14 @@ pub struct RunnerConfig {
     pub terraform_timeout_minutes: u32,
     #[serde(default)]
     pub projects: BTreeMap<String, ProjectConfig>,
+    /// The commands this runner may run by name. With none, the runner
+    /// behaves as it did before recipes existed.
+    #[serde(default)]
+    pub recipes: BTreeMap<String, RecipeConfig>,
 }
 
 /// True for `^[A-Za-z0-9._-]{1,64}$`.
-fn valid_project_name(name: &str) -> bool {
+pub(super) fn valid_project_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name != "."
         && name != ".."
@@ -186,6 +265,9 @@ impl RunnerConfig {
                 ));
             }
         }
+        for (name, r) in &self.recipes {
+            Recipe::new(name, r)?;
+        }
         Ok(())
     }
 }
@@ -224,6 +306,132 @@ mod tests {
             p.variables["region"],
             Source::Value("example-region-1".to_string())
         );
+    }
+
+    /// The design's example recipe, with invented names.
+    const RECIPE: &str = r#"
+[recipes.dns-record-delete]
+description = "Delete one DNS record in the example zone"
+program = "/usr/local/lib/shoephone-recipes/dns-record-delete"
+args = ["--name", "{name}", "--type", "{type}"]
+user = "recipe-dns"
+timeout_minutes = 2
+
+[recipes.dns-record-delete.params]
+name = { type = "string", pattern = "^[a-z0-9-]{1,40}$" }
+type = { type = "string", one_of = ["A", "AAAA", "CNAME", "TXT"] }
+
+[recipes.dns-record-delete.env]
+DNS_TOKEN = { secret = "dns-zone-token" }
+
+[recipes.dns-record-delete.result]
+record_id = { pattern = "^[0-9a-f]{8}$" }
+"#;
+
+    fn with_recipe() -> String {
+        format!("{EXAMPLE}{RECIPE}")
+    }
+
+    #[test]
+    fn config_without_recipes_loads_as_before() {
+        // The shipped example is an existing-style config: no `[recipes]`.
+        assert!(!EXAMPLE.contains("recipes"));
+        let cfg = parse(EXAMPLE).unwrap();
+        assert!(cfg.recipes.is_empty());
+        assert_eq!(cfg.name, "runner-1");
+        assert_eq!(cfg.daemon, "https://approve.example.internal");
+        assert_eq!(cfg.review_user, "shoephone-review");
+        assert_eq!(cfg.terraform_user, "shoephone-terraform");
+        assert_eq!(cfg.terraform_timeout_minutes, 60);
+        assert_eq!(cfg.projects.keys().collect::<Vec<_>>(), ["example"]);
+        let p = &cfg.projects["example"];
+        assert_eq!(p.path, "infra/example");
+        assert_eq!(p.env.len(), 1);
+        assert_eq!(p.backend_config.len(), 2);
+        assert_eq!(p.variables.len(), 2);
+        // An empty table is the same as none.
+        let cfg = parse(&format!("{EXAMPLE}\n[recipes]\n")).unwrap();
+        assert!(cfg.recipes.is_empty());
+    }
+
+    #[test]
+    fn config_parses_a_recipe_beside_the_projects() {
+        let cfg = parse(&with_recipe()).unwrap();
+        assert_eq!(cfg.projects.len(), 1);
+        let r = &cfg.recipes["dns-record-delete"];
+        assert_eq!(
+            r.program,
+            "/usr/local/lib/shoephone-recipes/dns-record-delete"
+        );
+        assert_eq!(r.args.len(), 4);
+        assert_eq!(r.user, "recipe-dns");
+        assert_eq!(r.timeout_minutes, 2);
+        assert!(!r.parallel);
+        assert_eq!(r.params.len(), 2);
+        assert_eq!(r.env["DNS_TOKEN"], Source::Secret("dns-zone-token".into()));
+        assert_eq!(r.result["record_id"].pattern, "^[0-9a-f]{8}$");
+        assert!(r.source.is_none());
+        let sourced = format!(
+            "{}\n[recipes.dns-record-delete.source]\nremote = \"https://git.example.internal/site.git\"\nbranch = \"main\"\n",
+            with_recipe()
+        );
+        let cfg = parse(&sourced).unwrap();
+        let source = cfg.recipes["dns-record-delete"].source.as_ref().unwrap();
+        assert_eq!(source.branch, "main");
+    }
+
+    #[test]
+    fn config_refuses_each_bad_recipe_at_load() {
+        let cases = [
+            // A relative program.
+            (
+                "/usr/local/lib/shoephone-recipes/dns-record-delete",
+                "bin/dns-record-delete",
+                "program",
+            ),
+            // A placeholder naming no parameter.
+            (
+                "\"{type}\"]",
+                "\"{type}\", \"{zone}\"]",
+                "names no parameter",
+            ),
+            // A parameter never used.
+            (", \"--type\", \"{type}\"]", "]", "never used"),
+            // An env name on the reserved list.
+            ("DNS_TOKEN =", "HOME =", "reserved"),
+            ("DNS_TOKEN =", "TF_VAR_token =", "reserved"),
+            ("DNS_TOKEN =", "LD_PRELOAD =", "reserved"),
+            // A user that is root.
+            ("recipe-dns", "root", "root"),
+            // And the rest of the definition is checked too.
+            (
+                "\"--name\", \"{name}\"",
+                "\"--name={name}\"",
+                "whole argument",
+            ),
+            (
+                "timeout_minutes = 2",
+                "timeout_minutes = 0",
+                "timeout_minutes",
+            ),
+            ("^[a-z0-9-]{1,40}$", "(", "pattern does not compile"),
+        ];
+        for (from, to, expected) in cases {
+            let text = with_recipe();
+            assert!(text.contains(from), "{from}");
+            let e = parse(&text.replace(from, to)).unwrap_err();
+            assert!(
+                e.contains(expected) && e.contains("dns-record-delete"),
+                "{e} should mention {expected} and the recipe"
+            );
+        }
+        let bad = with_recipe().replace("recipes.dns-record-delete", "recipes.\"a/b\"");
+        assert!(parse(&bad).unwrap_err().contains("recipe name"));
+        let bad = with_recipe().replace(
+            "user = \"recipe-dns\"",
+            "user = \"recipe-dns\"\nshell = true",
+        );
+        assert!(parse(&bad).unwrap_err().contains("shell"));
     }
 
     #[test]

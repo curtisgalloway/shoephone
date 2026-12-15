@@ -124,6 +124,7 @@ fn fixture() -> Fx {
         secret_env: Vec::new(),
         terraform_timeout_minutes: 60,
         projects: BTreeMap::new(),
+        recipes: BTreeMap::new(),
     };
     let project = ProjectConfig {
         path: "infra".into(),
