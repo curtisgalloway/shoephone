@@ -759,7 +759,7 @@ impl Streaming {
     /// Terraform's: every byte goes to the log, up to 16 MiB of the `-json`
     /// stream is kept, and nothing bounds the queue. As it was before
     /// recipes existed.
-    const TERRAFORM: Streaming = Streaming {
+    pub(super) const TERRAFORM: Streaming = Streaming {
         keep_stdout: MAX_STDOUT_BYTES,
         log_cap: None,
         queue: None,

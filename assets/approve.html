@@ -30,6 +30,7 @@
   input { font: inherit; padding: .7rem; border-radius: 10px; border: 1px solid rgba(127,127,127,.4); width: 100%; box-sizing: border-box; text-transform: uppercase; letter-spacing: .1em; }
   .band { border-radius: 8px; padding: .5rem .8rem; margin: 0 0 .8rem; font-weight: 650; color: white; }
   .band.trust { background: #6d28d9; } .band.apply { background: #0b6bcb; }
+  .band.recipe { background: #0f766e; }
   .band.unknown { background: #444; }
   .warn { border: 2px solid var(--no); color: var(--no); border-radius: 8px; padding: .5rem .8rem; margin: 0 0 .8rem; font-weight: 600; }
   .obligation { border-left: 4px solid #6d28d9; padding: .2rem .8rem; margin: 0 0 .8rem; font-size: .95rem; }
@@ -210,7 +211,7 @@ $('decline').onclick = async () => {
   finally { busy = false; setTimeout(refresh, 300); }
 };
 
-// ---- Terraform jobs: trust and apply ------------------------------------
+// ---- Jobs: trust, apply and recipe ---------------------------------------
 // Everything below renders untrusted text with textContent only, after
 // escaping bidirectional and control characters. Before the security key is
 // touched, verifyJob() rebuilds every digest in the scope from the text on
@@ -237,15 +238,37 @@ const BLOCK_BACKSLASHES = new RegExp(String.raw`\\+(?=[uU` + ESCAPED_IN_BLOCK + 
 const SLUG = /^[A-Za-z0-9._-]{1,64}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
 
+// A recipe's text is held to the daemon's own two rules (src/text.rs) before
+// it is shown or signed, so a daemon that let something through is not
+// enough to put it in front of the key. A test compares both with the Rust
+// functions, code point by code point.
+//
+// PLAIN_ASCII: printable ASCII only, U+0020 to U+007E. The rule for every
+// argument and every secret name: an allowed set, so no look-alike or
+// invisible character can be missing from it.
+const PLAIN_ASCII = /^[\x20-\x7e]*$/;
+// RECIPE_UNSEEN: a character a reader may not see, may take for a space, or
+// that changes how its neighbors are laid out: every control character,
+// every white-space character but the plain space, the format characters,
+// the combining grapheme joiner and the letters that render blank. The rule
+// for a recipe's description, which may hold other letters. Written as
+// escapes, so the source holds no invisible character.
+const RECIPE_UNSEEN = /(?! )[\p{Cc}\p{White_Space}\u{ad}\u{34f}\u{600}-\u{605}\u{61c}\u{6dd}\u{70f}\u{890}-\u{891}\u{8e2}\u{115f}-\u{1160}\u{17b4}-\u{17b5}\u{180b}-\u{180f}\u{200b}-\u{200f}\u{202a}-\u{202e}\u{2060}-\u{206f}\u{2800}\u{3164}\u{fe00}-\u{fe0f}\u{feff}\u{ffa0}\u{fff9}-\u{fffb}\u{110bd}\u{110cd}\u{13430}-\u{1343f}\u{1bca0}-\u{1bca3}\u{1d173}-\u{1d17a}\u{e0000}-\u{e0fff}]/u;
+const MAX_RECIPE_ARGS = 64, MAX_RECIPE_ARG_BYTES = 4096, MAX_RECIPE_SECRETS = 64;
+const MAX_RECIPE_SECRET_BYTES = 256, MAX_RECIPE_DESCRIPTION_CHARS = 200;
+
 // Shows control, zero-width, line-separator, bidirectional and tag characters
 // as \uXXXX, and a literal backslash as two, so no text can pass for an
 // escape. keepLines leaves newline and tab alone, for a multi-line block.
 // keepBackslash is for JSON text, whose backslashes are already escapes.
+function uEscape(c) {
+  const n = c.codePointAt(0).toString(16).padStart(4, '0');
+  return n.length > 4 ? '\\u{' + n + '}' : '\\u' + n;
+}
 function visible(text, keepLines, keepBackslash) {
   return String(text).replace(keepLines ? HIDDEN_KEEP_LINES : HIDDEN_ANY, c => {
     if (c === '\\') return keepBackslash ? c : '\\\\';
-    const n = c.codePointAt(0).toString(16).padStart(4, '0');
-    return n.length > 4 ? '\\u{' + n + '}' : '\\u' + n;
+    return uEscape(c);
   });
 }
 
@@ -279,6 +302,50 @@ function applyBytes(s, nonce) {
     '\ndestructive=' + (s.destructive ? 1 : 0) + '\ncreate=' + s.counts.create +
     '\nupdate=' + s.counts.update + '\nreplace=' + s.counts.replace +
     '\ndelete=' + s.counts.delete + '\naddresses=' + s.addresses + '\nnonce=' + nonce + '\n';
+}
+
+function recipeBytes(s, nonce) {
+  return 'shoephone-recipe-v1\nrecipe=' + s.recipe + '\ndefinition=' + s.definition +
+    '\nargs=' + s.args + '\ntree=' + (s.tree ?? 'none') +
+    '\nrunner_nonce=' + s.runner_nonce + '\nnonce=' + nonce + '\n';
+}
+
+// The SHA-256 of a rendered argument list, as the runner computes it
+// (runner::recipe::args_digest): the line "shoephone-recipe-args-v1", then
+// for each argument its length in bytes, a colon, the argument and a
+// newline. The length makes the text unambiguous whatever an argument holds.
+async function argsDigest(args) {
+  const enc = new TextEncoder();
+  const parts = [enc.encode('shoephone-recipe-args-v1\n')];
+  for (const arg of args) {
+    const bytes = enc.encode(arg);
+    parts.push(enc.encode(bytes.length + ':'), bytes, enc.encode('\n'));
+  }
+  const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) { all.set(p, at); at += p.length; }
+  const d = await crypto.subtle.digest('SHA-256', all);
+  return Array.from(new Uint8Array(d), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+// What is wrong with a recipe's display, as a list of plain sentences; empty
+// when it may be shown and signed. The daemon's rules, applied again here.
+function recipeDisplayProblems(r) {
+  if (!r || typeof r !== 'object') return ['The daemon sent nothing to show for this command.'];
+  const out = [];
+  if (!isText(r.description) || [...r.description].length > MAX_RECIPE_DESCRIPTION_CHARS || RECIPE_UNSEEN.test(r.description)) {
+    out.push('The description is missing, too long, or holds an invisible or blank character.');
+  }
+  if (!Array.isArray(r.args) || r.args.length > MAX_RECIPE_ARGS ||
+      !r.args.every(a => isText(a) && a.length <= MAX_RECIPE_ARG_BYTES && PLAIN_ASCII.test(a))) {
+    out.push('The argument list is missing, too long, or holds a character that is not printable ASCII.');
+  }
+  const secrets = r.secrets ?? [];
+  if (!Array.isArray(secrets) || secrets.length > MAX_RECIPE_SECRETS ||
+      !secrets.every(n => isText(n) && n !== '' && n.length <= MAX_RECIPE_SECRET_BYTES && PLAIN_ASCII.test(n))) {
+    out.push('A secret name is empty, too long, or holds a character that is not printable ASCII.');
+  }
+  return out;
 }
 
 // lines: the text's lines without their newlines, "{action} {address}".
@@ -394,9 +461,16 @@ function verifyCommand(s) {
     ' <candidate-checkout> <project-path>';
 }
 
+// The name a scope is about: a recipe's name, or a project's.
+function scopeName(s) { return s && s.kind === 'recipe' ? s.recipe : s && s.project; }
+
 // True when the scope is shaped the way the daemon's scope.rs requires.
 function scopeWellFormed(s) {
-  if (!s || !isText(s.project) || !SLUG.test(s.project)) return false;
+  if (!s || !isText(scopeName(s)) || !SLUG.test(scopeName(s))) return false;
+  if (s.kind === 'recipe') {
+    return isDigest(s.definition) && isDigest(s.args) && isDigest(s.runner_nonce) &&
+      (s.tree === null || s.tree === undefined || isDigest(s.tree));
+  }
   if (s.kind === 'trust') {
     return (s.baseline === null || s.baseline === undefined || isDigest(s.baseline)) &&
       isDigest(s.candidate) && isDigest(s.diff) && isDigest(s.schema) &&
@@ -419,15 +493,22 @@ function scopeWellFormed(s) {
 async function verifyJob(job) {
   const s = job.scope, d = job.display;
   if (!s || !d || !isText(job.nonce) || !isText(job.challenge)) throw new Error(MISMATCH);
-  if (job.kind !== s.kind || job.project !== s.project || !scopeWellFormed(s)) throw new Error(MISMATCH);
+  if (job.kind !== s.kind || job.project !== scopeName(s) || !scopeWellFormed(s)) throw new Error(MISMATCH);
   let bytes;
-  if (s.kind === 'trust') {
+  if (s.kind === 'recipe') {
+    // The page has nothing to show for a pinned source tree yet, so it does
+    // not sign a scope that names one.
+    if (s.tree !== null && s.tree !== undefined) throw new Error(MISMATCH);
+    if (recipeDisplayProblems(d.recipe).length) throw new Error(MISMATCH);
+    if (await argsDigest(d.recipe.args) !== s.args) throw new Error(MISMATCH);
+    bytes = recipeBytes(s, job.nonce);
+  } else if (s.kind === 'trust') {
     if (!d.external) {
       if (!isText(d.diff) || d.diff === '') throw new Error(MISMATCH);
       if (await sha256Hex(d.diff) !== s.diff) throw new Error(MISMATCH);
     }
     bytes = trustBytes(s, job.nonce);
-  } else {
+  } else if (s.kind === 'apply') {
     if (!isText(d.manifest) || !isText(d.address_text)) throw new Error(MISMATCH);
     if (await sha256Hex(d.manifest) !== s.manifest) throw new Error(MISMATCH);
     if (s.baseline_manifest === null || s.baseline_manifest === undefined) {
@@ -443,6 +524,8 @@ async function verifyJob(job) {
     if (s.destructive !== (c.delete > 0 || c.replace > 0)) throw new Error(MISMATCH);
     try { variableDiff(d.baseline_manifest ?? null, d.manifest); } catch (e) { throw new Error(MISMATCH); }
     bytes = applyBytes(s, job.nonce);
+  } else {
+    throw new Error(MISMATCH);
   }
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(bytes));
   if (b64u.enc(digest) !== job.challenge) throw new Error(MISMATCH);
@@ -591,6 +674,44 @@ function renderApply(j) {
   return nodes;
 }
 
+// One argument or secret name as it is shown: in JSON string form, so where
+// it starts and ends, a space at either end and an empty one are all plain
+// to see. JSON writes a typed backslash as two, so typed text cannot pass
+// for an escape.
+// Anything outside printable ASCII breaks the rule for these, and is shown
+// as an escape too, so a look-alike letter cannot pass for the plain one.
+function quoted(text) { return JSON.stringify(String(text)).replace(/[^\x20-\x7e]/gu, uEscape); }
+// A recipe's description as it is shown: visible(), and then everything else
+// RECIPE_UNSEEN names as an escape as well.
+const RECIPE_UNSEEN_EACH = new RegExp(RECIPE_UNSEEN.source, 'gu');
+function visibleDescription(text) { return visible(text).replace(RECIPE_UNSEEN_EACH, uEscape); }
+
+// A recipe: what the command is, the exact arguments it will be given, one
+// per line, and the names (never the values) of the secrets it receives. If
+// the text breaks the display rules it is still shown, escaped, under a
+// warning, and verifyJob() refuses to sign it.
+function renderRecipe(j) {
+  const s = j.scope, r = (j.display || {}).recipe;
+  const nodes = [];
+  const problems = recipeDisplayProblems(r);
+  if (s.tree !== null && s.tree !== undefined) problems.push('This request pins a source tree, which this page cannot show yet.');
+  if (problems.length) {
+    const box = el('div', undefined, 'warn');
+    box.append(el('div', 'This request cannot be approved here. Do not approve.'), lineList(problems.map(p => [p])));
+    nodes.push(box);
+  }
+  if (!r || typeof r !== 'object') return nodes;
+  if (isText(r.description)) nodes.push(el('p', visibleDescription(r.description), undefined, true));
+  const args = Array.isArray(r.args) ? r.args : [];
+  nodes.push(section('arguments, one per line (' + args.length + ')',
+    args.length ? lineList(args.map(a => [quoted(a), undefined, true])) : el('p', 'no arguments', 'muted')));
+  const secrets = Array.isArray(r.secrets) ? r.secrets : [];
+  nodes.push(section('secrets the command receives (names only)',
+    secrets.length ? lineList(secrets.map(n => [quoted(n), undefined, true])) : el('p', 'none', 'muted')));
+  nodes.push(kv([['recipe', String(s.recipe)], ['definition', shortDigest(s.definition)], ['source tree', s.tree ? shortDigest(s.tree) : 'none']]));
+  return nodes;
+}
+
 // The job last rendered, and a serialization of all of it. The key is
 // verified and signed over this object, not over whatever the latest poll
 // returned.
@@ -615,6 +736,7 @@ function jobToSign() { return shownJob ? shownJob.job : null; }
 function jobLabels(kind) {
   if (kind === 'trust') return {band: 'TRUST NEW CODE', cls: 'trust', heading: 'Trust new code for ', approve: 'Trust this code', button: 'trust'};
   if (kind === 'apply') return {band: 'APPLY', cls: 'apply', heading: 'Apply to ', approve: 'Apply', button: 'ok'};
+  if (kind === 'recipe') return {band: 'RUN A COMMAND', cls: 'recipe', heading: 'Run the command ', approve: 'Run this command', button: 'ok'};
   return null;
 }
 const UNKNOWN_KIND = 'This page does not know this kind of request and cannot approve it. Decline it, or let it expire.';
@@ -628,11 +750,10 @@ function showJob(j) {
   const labels = jobLabels(s.kind);
   shownJob = {key, job: j, unknown: !labels};
   const gen = ++renderGen;
-  const trust = s.kind === 'trust';
   const band = $('jobband');
   band.textContent = labels ? labels.band : 'UNKNOWN REQUEST';
   band.className = 'band ' + (labels ? labels.cls : 'unknown');
-  $('jobheading').textContent = visible(labels ? labels.heading + s.project : 'A request of kind ' + String(j.kind));
+  $('jobheading').textContent = visible(labels ? labels.heading + scopeName(s) : 'A request of kind ' + String(j.kind));
   $('jobreason').textContent = visible(j.reason);
   $('jobmatch').textContent = visible(j.match_code);
   setLink($('jobcontext'), j.context);
@@ -644,8 +765,9 @@ function showJob(j) {
   const body = [];
   if (!labels) body.push(el('p', UNKNOWN_KIND, 'warn'));
   else {
-    if (j.kind !== s.kind || j.project !== s.project) body.push(el('p', 'The request header disagrees with the signed scope. Do not approve.', 'warn'));
-    try { body.push(...(trust ? renderTrust(j) : renderApply(j))); }
+    if (j.kind !== s.kind || j.project !== scopeName(s)) body.push(el('p', 'The request header disagrees with the signed scope. Do not approve.', 'warn'));
+    const render = {trust: renderTrust, apply: renderApply, recipe: renderRecipe}[s.kind];
+    try { body.push(...render(j)); }
     catch (e) { body.push(el('p', 'This request cannot be displayed. Do not approve.', 'warn')); }
   }
   $('jobbody').replaceChildren(...body);

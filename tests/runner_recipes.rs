@@ -896,6 +896,9 @@ struct Between {
     upstream: Arc<Mutex<String>>,
     uploads: Arc<AtomicUsize>,
     older: bool,
+    /// Answer the next claim with a scope whose arguments digest is not the
+    /// one submitted, as a daemon under someone else's control could.
+    swap_claim: Arc<std::sync::atomic::AtomicBool>,
 }
 
 async fn pass_on(State(b): State<Between>, req: Request) -> Response {
@@ -916,6 +919,8 @@ async fn pass_on(State(b): State<Between>, req: Request) -> Response {
         }
     }
     let url = format!("{}{path}", b.upstream.lock().unwrap());
+    let swap =
+        parts.uri.path() == "/api/runner/claim" && b.swap_claim.swap(false, Ordering::SeqCst);
     let get = parts.method == axum::http::Method::GET;
     let headers: Vec<(String, String)> = parts
         .headers
@@ -945,6 +950,13 @@ async fn pass_on(State(b): State<Between>, req: Request) -> Response {
         (status, wanted, resp.into_body().read_to_vec().unwrap())
     })
     .await;
+    let answer = if swap && status == 200 {
+        let mut scope: Value = serde_json::from_slice(&answer).unwrap();
+        scope["args"] = json!("f".repeat(64));
+        serde_json::to_vec(&scope).unwrap()
+    } else {
+        answer
+    };
     let mut out = Response::builder().status(status);
     if let Some(wanted) = wanted.filter(|_| !b.older) {
         out = out.header(CATALOG_HEADER, wanted);
@@ -958,6 +970,7 @@ async fn between(upstream: &str, older: bool) -> (Between, String) {
         upstream: Arc::new(Mutex::new(upstream.to_owned())),
         uploads: Arc::new(AtomicUsize::new(0)),
         older,
+        swap_claim: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1030,4 +1043,66 @@ async fn the_catalog_is_sent_again_when_the_daemon_asks() {
     assert_eq!(b.uploads.load(Ordering::SeqCst), 2, "the upload never left");
     let _runner = step(runner).await;
     assert_eq!(b.uploads.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_that_hands_back_another_scope_runs_nothing() {
+    let mut fx = Fx::new("swapped", true, true).await;
+    let (b, url) = between(&fx.base, false).await;
+    fx.cfg.daemon = url;
+    let runner = fx.runner().await;
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    fx.approve(id).await;
+    // The claim's answer names other arguments than the ones submitted.
+    b.swap_claim.store(true, Ordering::SeqCst);
+    let _runner = step(runner).await;
+    let st = fx.status(id).await;
+    assert_eq!(st["result"], "recipe_failed", "{st}");
+    assert_eq!(st["failure"]["category"], "scope_mismatch");
+    assert_eq!(fx.recipe_record(), "", "nothing ran");
+    assert_eq!(fx.secret_calls(), "", "no secret was resolved");
+    fx.assert_no_job_dirs();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_the_restarted_daemon_forgot_is_ledgered_outcome_unknown() {
+    let mut fx = Fx::new("forgotten", true, true).await;
+    let runner = fx.runner().await;
+    let id = fx.filed(PARAMS).await;
+    let runner = step(runner).await;
+    fx.approve(id).await;
+    // The command runs; its finish never arrives, and the daemon restarts.
+    runner.test_hooks_fault("/api/runner/finish", Fault::Unreachable);
+    let (runner, r) = try_step(runner).await;
+    assert!(r.is_err());
+    assert_eq!(fx.recipe_record().matches("call\n").count(), 1);
+    drop(runner);
+    let (client, daemon) =
+        start_config(daemon_config(&fx.root.join("daemon"), &fx.key, true)).await;
+    fx.base = client.base().to_owned();
+    fx.cfg.daemon = fx.base.clone();
+    fx.client = Arc::new(client);
+    fx._daemon = daemon;
+
+    let _runner = fx.runner().await;
+    assert_eq!(
+        fx.recipe_journal().unfinished().unwrap(),
+        None,
+        "delivered, then closed"
+    );
+    let ledger = fx.get("/api/ledger?limit=500").await;
+    assert!(
+        ledger
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "outcome_unknown" && e["id"] == json!(id)),
+        "{ledger}"
+    );
+    assert_eq!(
+        fx.recipe_record().matches("call\n").count(),
+        1,
+        "nothing was run again"
+    );
 }

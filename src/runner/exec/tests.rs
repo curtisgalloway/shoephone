@@ -1203,3 +1203,24 @@ fn terraform_output_is_logged_whole_and_kept_whatever_a_recipes_limit_is() {
     assert!(kept.bytes().all(|b| b == b'a' || b == b'b'));
     assert!(text.ends_with("\n== exit 0\n"));
 }
+
+#[test]
+fn only_a_recipe_has_a_log_limit_and_a_bounded_queue() {
+    // Terraform's limits are the ones it had before recipes: no log limit,
+    // no bound on the queue, 16 MiB of the stream kept.
+    let terraform = format!("{:?}", sandbox::Streaming::TERRAFORM);
+    assert_eq!(
+        terraform,
+        "Streaming { keep_stdout: 16777216, log_cap: None, queue: None }"
+    );
+    // A recipe's: its output is kept nowhere but the log, up to the limit,
+    // and at most 16 chunks of 64 KiB wait in memory.
+    let recipe = format!(
+        "{:?}",
+        sandbox::Streaming::recipe(recipe::MAX_RECIPE_LOG_BYTES)
+    );
+    assert_eq!(
+        recipe,
+        "Streaming { keep_stdout: 0, log_cap: Some(8388608), queue: Some(16) }"
+    );
+}

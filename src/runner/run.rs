@@ -455,6 +455,21 @@ fn run_view(run: &exec::RecipeRun) -> RunView {
     }
 }
 
+/// What a claimed recipe job reports, from how its run ended: the finish
+/// result, the failure and the run report. A run that never started (`Err`)
+/// sends only its category and no report: the daemon takes no addresses and
+/// no free text on a failed run, and would answer anything else with 400,
+/// leaving the job claimed until it lapsed.
+fn recipe_report(
+    outcome: &Result<exec::RecipeRun, Failure>,
+) -> (&'static str, Option<Failure>, Option<RunView>) {
+    let (result, f) = exec::recipe_finish_result(outcome);
+    match outcome {
+        Ok(run) => (result, f, Some(run_view(run))),
+        Err(_) => (result, f.as_ref().map(category_only), None),
+    }
+}
+
 // ---------------------------------------------------------------------
 // The trust install marker
 
@@ -1803,14 +1818,7 @@ impl Runner {
         } else {
             Err(failure("scope_mismatch"))
         };
-        let (result, f) = exec::recipe_finish_result(&outcome);
-        // Nothing was started: only the category is sent. The daemon takes
-        // no addresses and no free text on a failed run.
-        let f = match &outcome {
-            Ok(_) => f,
-            Err(_) => f.as_ref().map(category_only),
-        };
-        let run = outcome.as_ref().ok().map(run_view);
+        let (result, f, run) = recipe_report(&outcome);
         self.cleanup(&p.project, p.id);
         self.report_recipe(&p.project, p.id, result, f, run)
     }
@@ -2014,6 +2022,119 @@ mod tests {
         let order: Vec<_> = sent.iter().map(|w| (w.file.as_str(), w.line)).collect();
         assert_eq!(order, [("a.tf", 2), ("a.tf", 9), ("b.tf", 1)]);
         assert_eq!(omitted, 0);
+    }
+
+    fn recipe_run(
+        exit_status: Option<i32>,
+        timed_out: bool,
+        fields: &[(&str, &str)],
+    ) -> exec::RecipeRun {
+        exec::RecipeRun {
+            exit_status,
+            timed_out,
+            duration: Duration::from_millis(1234),
+            result: fields
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_recipe_report_is_in_the_form_the_daemon_takes() {
+        // A run that exited 0: `ran`, with its fields.
+        let ok = Ok(recipe_run(Some(0), false, &[("record_id", "abc123")]));
+        let (result, f, run) = recipe_report(&ok);
+        assert_eq!((result, f), ("ran", None));
+        let run = run.unwrap();
+        assert_eq!((run.exit_status, run.duration_ms), (Some(0), 1234));
+        assert_eq!(run.fields["record_id"], "abc123");
+
+        // A field the daemon would refuse (a value with a no-break space, a
+        // name that is not plain) is left out, so the finish is accepted.
+        let odd = Ok(recipe_run(
+            Some(0),
+            false,
+            &[
+                ("good", "v"),
+                ("note", "a\u{a0}b"),
+                ("Bad-Name", "v"),
+                ("long", &"x".repeat(257)),
+            ],
+        ));
+        let (_, _, run) = recipe_report(&odd);
+        assert_eq!(run.unwrap().fields.keys().collect::<Vec<_>>(), ["good"]);
+        let many: Vec<(String, String)> = (0..20)
+            .map(|i| (format!("f{i:02}"), "v".to_string()))
+            .collect();
+        let many: Vec<(&str, &str)> = many.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let (_, _, run) = recipe_report(&Ok(recipe_run(Some(0), false, &many)));
+        assert_eq!(run.unwrap().fields.len(), MAX_RUN_FIELDS);
+
+        // A run that failed: its status as the detail, and no field even if
+        // the executor had left one.
+        let (result, f, run) = recipe_report(&Ok(recipe_run(Some(7), false, &[("id", "x")])));
+        let f = f.unwrap();
+        assert_eq!(result, "recipe_failed");
+        assert_eq!(
+            (f.category.as_str(), f.detail.as_deref()),
+            ("exit_status", Some("7"))
+        );
+        assert!(f.addresses.is_empty());
+        let run = run.unwrap();
+        assert_eq!(run.exit_status, Some(7));
+        assert!(run.fields.is_empty());
+        let (result, f, run) = recipe_report(&Ok(recipe_run(None, true, &[])));
+        assert_eq!(
+            (result, f.unwrap().category.as_str()),
+            ("recipe_failed", "timeout")
+        );
+        assert_eq!(run.unwrap().exit_status, None);
+
+        // Nothing was started: the category alone, whatever else the
+        // refusal carried, and no run report.
+        let refusal = Err(Failure {
+            category: "param_constraint".into(),
+            addresses: vec!["name".into()],
+            detail: Some("free text".into()),
+        });
+        let (result, f, run) = recipe_report(&refusal);
+        assert_eq!(result, "recipe_failed");
+        assert_eq!(f, Some(failure("param_constraint")));
+        assert_eq!(run, None);
+    }
+
+    #[test]
+    fn a_recipe_refusal_names_parameters_only_and_says_which_side_was_at_fault() {
+        let named = Failure {
+            category: "param_constraint".into(),
+            addresses: vec!["name".into()],
+            detail: Some("free text".into()),
+        };
+        assert!(matches!(
+            recipe_stop(named),
+            Stop::Refuse("refused", f) if f.addresses == ["name"] && f.detail.is_none()
+        ));
+        // Anything that is not a plain parameter name is not sent.
+        let odd = Failure {
+            category: "param_unknown".into(),
+            addresses: vec!["Not A Name".into()],
+            detail: None,
+        };
+        assert!(matches!(recipe_stop(odd), Stop::Refuse("refused", f) if f.addresses.is_empty()));
+        for (category, result) in [
+            ("params_malformed", "refused"),
+            ("param_not_ascii", "refused"),
+            ("unknown_recipe", "refused"),
+            ("recipe_source_unsupported", "refused"),
+            ("recipe_program_unreadable", "plan_failed"),
+            ("sandbox_unavailable", "plan_failed"),
+        ] {
+            assert!(
+                matches!(recipe_stop(failure(category)), Stop::Refuse(r, _) if r == result),
+                "{category}"
+            );
+        }
     }
 
     #[test]
