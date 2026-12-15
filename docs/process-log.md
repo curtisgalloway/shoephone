@@ -59,3 +59,41 @@ plan's backlog, not here.
   plan naming a fallback for sessions that cannot delegate.
 - Fix belongs in: the `orchestrate-milestones` skill (say which session runs
   a review that needs subagents).
+
+## 2026-12-14T18:06-08:00 — The notebook chapter was opened at the end, not the start
+
+- Chapter: M3.
+- What happened: the session read the lab-notebook skill at the start and
+  then wrote the whole M3 chapter after the second commit. Every entry
+  carries one time.
+- Cost: the times between events are lost. One entry, written from memory,
+  first said a test gap was found by a failing check when it had been found
+  by reading the tests before any check ran; it was caught on re-reading
+  and corrected before the commit.
+- Would have prevented it: writing the opening entry before the first edit,
+  and each decision entry when the decision was made.
+- Fix belongs in: the agent's adherence to the `lab-notebook` skill. The
+  same thing happened in M2.
+
+## 2026-12-14T18:06-08:00 — A temporary change that proved nothing
+
+- Chapter: M3.
+- What happened: one of the temporary code changes used to check that the
+  tests can fail was written so that it changed no behavior, and all tests
+  passed. It read at first like a gap in the tests.
+- Cost: one extra build and test run.
+- Would have prevented it: stating, before running a temporary change, the
+  input for which the changed code gives a different answer.
+- Fix belongs in: the agent's own practice; no skill covers it.
+
+## 2026-12-14T18:06-08:00 — Two tests failed on assumptions about the test host
+
+- Chapter: M3.
+- What happened: a test that lists the command's open descriptors assumed
+  the listing program opens one descriptor of its own (it opens two here),
+  and a test that starts six recipes at once ran into an existing race in
+  creating log directories.
+- Cost: one extra test run. The second is a real finding and went to the
+  plan's backlog (B13).
+- Would have prevented it: nothing cheap; this is what a first run is for.
+- Fix belongs in: nowhere.
