@@ -609,7 +609,10 @@ entry, `<address>: <summary>: <detail>` with empty parts left out. Every run
 of white space becomes one space, every character outside printable ASCII
 becomes `?`, and an entry over 400 characters is cut to end in `...` within
 that limit. At most 8 entries are kept, empty and repeated ones dropped. File
-names and code snippets are never copied. A failed apply, and every recipe
+names and code snippets are never copied. An error from a precondition,
+postcondition, check, variable validation or function call keeps its address
+and summary and loses its detail, because the configuration's author writes
+or steers that text. A failed apply, and every recipe
 job, report a category and addresses only. An entry that contains a resolved
 secret of 8 or more characters is dropped whole, before it is journaled or
 sent. The accepted risk: a provider can echo a value inside an error message

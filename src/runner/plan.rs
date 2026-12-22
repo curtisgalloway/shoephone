@@ -151,6 +151,28 @@ pub fn summarize(show_json: &str) -> Result<Summary, Failure> {
     })
 }
 
+/// Parts of a Terraform summary that mark an error whose detail the
+/// configuration's author wrote or can steer: the `error_message` of a
+/// precondition, postcondition, check or variable validation, and a
+/// function's complaint about its arguments. Compared in lower case.
+const AUTHOR_WRITTEN_SUMMARIES: [&str; 6] = [
+    "condition failed",
+    "assertion failed",
+    "invalid value for",
+    "function call",
+    "function argument",
+    "error message",
+];
+
+/// True when an error with this summary has a detail the configuration's
+/// author wrote or can steer (see [`AUTHOR_WRITTEN_SUMMARIES`]). Such a
+/// detail never leaves the runner: a configuration could put an encoded
+/// secret in it, which the check for resolved secrets would not recognize.
+fn author_written(summary: &str) -> bool {
+    let lower = summary.to_ascii_lowercase();
+    AUTHOR_WRITTEN_SUMMARIES.iter().any(|m| lower.contains(m))
+}
+
 /// Turns a `terraform -json` diagnostic stream into a failure. Each
 /// diagnostic's `address` is kept. For `Init` and `Plan`, which end the job
 /// `plan_failed` before anyone is asked to approve, each diagnostic with
@@ -159,7 +181,8 @@ pub fn summarize(show_json: &str) -> Result<Summary, Failure> {
 /// most [`MAX_FAILURE_ERRORS`] of them with empty and repeated ones dropped
 /// (decided 2026-12-21, so the agent need not ask the operator to read the
 /// runner's log). `Apply` never carries text. No file name or snippet is
-/// copied. The text can echo a value a provider put in its message, so the
+/// copied, and the detail is left out when the summary says the
+/// configuration's author wrote it (see [`author_written`]). The text can echo a value a provider put in its message, so the
 /// caller must pass the failure through `Resolved::scrub`.
 #[cfg(test)]
 pub fn categorize(diagnostics_jsonl: &str, phase: Phase) -> Failure {
@@ -198,7 +221,9 @@ pub fn categorize_masked(
             && field("severity") == Some("error")
             && errors.len() < MAX_FAILURE_ERRORS
         {
-            let parts: Vec<&str> = [address, field("summary"), field("detail")]
+            let summary = field("summary");
+            let detail = field("detail").filter(|_| !summary.is_some_and(author_written));
+            let parts: Vec<&str> = [address, summary, detail]
                 .into_iter()
                 .flatten()
                 .map(str::trim)
@@ -364,6 +389,28 @@ mod tests {
         let plain = diag("error", "boom", "nothing to hide");
         let f = categorize_masked(&plain, Phase::Plan, &reveals);
         assert_eq!(f.errors, ["boom: nothing to hide"]);
+    }
+
+    #[test]
+    fn a_detail_the_configuration_wrote_is_left_out() {
+        for summary in [
+            "Resource precondition failed",
+            "Resource postcondition failed",
+            "Module output value precondition failed",
+            "Check block assertion failed",
+            "Invalid value for variable",
+            "Error in function call",
+            "Invalid function argument",
+            "Invalid error message",
+        ] {
+            let d = diag("error", summary, "c2VjcmV0LXZhbHVl");
+            assert_eq!(categorize(&d, Phase::Plan).errors, [summary], "{summary}");
+        }
+        let provider = diag("error", "Unable to read item", "the vault was not found");
+        assert_eq!(
+            categorize(&provider, Phase::Plan).errors,
+            ["Unable to read item: the vault was not found"]
+        );
     }
 
     #[test]
