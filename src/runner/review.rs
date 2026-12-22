@@ -46,6 +46,7 @@ fn fail(category: &str, detail: impl Into<String>) -> Failure {
         category: category.to_string(),
         addresses: Vec::new(),
         detail: Some(detail.into()),
+        errors: Vec::new(),
     }
 }
 

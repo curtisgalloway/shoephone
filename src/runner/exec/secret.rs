@@ -77,10 +77,12 @@ impl Resolved {
             .any(|m| m.0.chars().count() >= MIN_MASK_CHARS && text.contains(m.0.as_str()))
     }
 
-    /// `f` without any address that [reveals](Self::reveals) a secret, for
-    /// a failure about to be reported or journaled.
+    /// `f` without any address or error text that [reveals](Self::reveals)
+    /// a secret, for a failure about to be reported or journaled. An entry
+    /// is dropped whole, never masked.
     pub fn scrub(&self, mut f: Failure) -> Failure {
         f.addresses.retain(|a| !self.reveals(a));
+        f.errors.retain(|e| !self.reveals(e));
         f
     }
 }

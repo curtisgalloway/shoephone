@@ -665,7 +665,7 @@ fn hcl_string_escapes_every_special() {
 }
 
 #[test]
-fn plan_failure_carries_no_terraform_text() {
+fn plan_failure_error_text_is_kept_unless_it_holds_a_secret() {
     for (stage, category) in [("init", "init_failed"), ("plan", "plan_failed")] {
         let mut fx = fixture();
         fx.set_env("FAKE_TERRAFORM_FAIL", stage);
@@ -679,6 +679,7 @@ fn plan_failure_carries_no_terraform_text() {
         assert_eq!(err.category, category);
         assert_eq!(err.addresses, ["null_resource.broken"]);
         assert_eq!(err.detail, None);
+        assert!(err.errors.is_empty(), "{:?}", err.errors);
         assert!(!format!("{err:?}").contains(SENTINEL));
         // The full text is in the root-only log.
         let log = fs::read_to_string(fx.path("logs/web/7.log")).unwrap();
@@ -688,6 +689,25 @@ fn plan_failure_carries_no_terraform_text() {
             "{stage}: backend.hcl left"
         );
         assert!(!fx.path("state/projects/web/plans/7.tfplan").exists());
+    }
+}
+
+#[test]
+fn plan_failure_carries_the_error_text_of_init_and_plan_only() {
+    for (stage, category) in [("init", "init_failed"), ("plan", "plan_failed")] {
+        let mut fx = fixture();
+        fx.set_env("FAKE_TERRAFORM_FAIL", stage);
+        fx.set_env("FAKE_TERRAFORM_TEXT", "the provider said no");
+        no_sandbox();
+        let resolved = resolve(&fx.cfg, &fx.project).unwrap();
+        let dir = fx.job_dir();
+        let err = plan(&fx.cfg, &job(&dir), &Canonical("{}".into()), &resolved).unwrap_err();
+        assert_eq!(err.category, category);
+        assert_eq!(
+            err.errors,
+            ["null_resource.broken: the provider said no"],
+            "{stage}"
+        );
     }
 }
 
@@ -1053,9 +1073,29 @@ fn reveals_and_scrub_use_only_secrets_of_eight_or_more_characters() {
         category: "apply_failed".into(),
         addresses: vec!["ok.a".into(), "x.s3cr3t-value".into(), "x.short".into()],
         detail: None,
+        errors: Vec::new(),
     });
     assert_eq!(f.addresses, ["ok.a", "x.short"]);
     assert_eq!(f.category, "apply_failed");
+}
+
+#[test]
+fn scrub_drops_whole_error_entries_that_reveal_a_secret() {
+    let resolved = Resolved {
+        masks: vec![Secret("s3cr3t-value".into()), Secret("short".into())],
+        ..Resolved::default()
+    };
+    let f = resolved.scrub(Failure {
+        category: "plan_failed".into(),
+        addresses: Vec::new(),
+        detail: None,
+        errors: vec![
+            "a.b: bad input: s3cr3t-value was rejected".into(),
+            "a.b: fine".into(),
+            "a.b: short is kept".into(),
+        ],
+    });
+    assert_eq!(f.errors, ["a.b: fine", "a.b: short is kept"]);
 }
 
 #[test]

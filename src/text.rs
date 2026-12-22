@@ -56,9 +56,55 @@ pub fn printable(text: &str) -> String {
         .collect()
 }
 
+/// The most Terraform error texts a failed plan carries. Shared by the
+/// runner, which cuts to it, and the daemon, which refuses more.
+pub const MAX_FAILURE_ERRORS: usize = 8;
+/// The most characters in one such text, the closing `...` of a cut one
+/// included.
+pub const MAX_FAILURE_ERROR_CHARS: usize = 400;
+
+/// Cleans one Terraform error text for an agent: every run of white space
+/// (newlines and tabs too) becomes one space, every character outside
+/// printable ASCII becomes `?`, the ends are trimmed, and a text over
+/// [`MAX_FAILURE_ERROR_CHARS`] is cut to end in `...` within that limit.
+/// What it returns always satisfies `plain_ascii(text, MAX_FAILURE_ERROR_CHARS)`
+/// (and may be empty).
+pub fn clean_error(text: &str) -> String {
+    let spaced = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = spaced
+        .chars()
+        .map(|c| if (' '..='~').contains(&c) { c } else { '?' })
+        .collect();
+    if out.len() > MAX_FAILURE_ERROR_CHARS {
+        out.truncate(MAX_FAILURE_ERROR_CHARS - 3);
+        out = out.trim_end().to_string();
+        out.push_str("...");
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clean_error_flattens_replaces_and_cuts() {
+        assert_eq!(clean_error("  a\n\tb \r\n c  "), "a b c");
+        assert_eq!(
+            clean_error("a\u{a0}b"),
+            "a b",
+            "no-break space is white space"
+        );
+        assert_eq!(clean_error("x\u{202e}y\u{e9}z\0"), "x?y?z?");
+        assert_eq!(clean_error(" \n "), "");
+        let long = "a".repeat(2000);
+        let cut = clean_error(&long);
+        assert_eq!(cut.len(), MAX_FAILURE_ERROR_CHARS);
+        assert!(cut.ends_with("..."));
+        assert_eq!(clean_error(&"a".repeat(400)).len(), 400);
+        assert!(!clean_error(&"a".repeat(400)).ends_with("..."));
+        assert!(plain_ascii(&cut, MAX_FAILURE_ERROR_CHARS));
+    }
 
     #[test]
     fn readable_refuses_what_a_reader_cannot_see() {

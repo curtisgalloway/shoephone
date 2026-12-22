@@ -81,6 +81,7 @@ fn refuse(category: &str) -> Failure {
         category: category.to_string(),
         addresses: Vec::new(),
         detail: None,
+        errors: Vec::new(),
     }
 }
 

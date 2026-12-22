@@ -567,6 +567,13 @@ pub struct JobStatus {
 /// `addresses`, each `^[a-z_][a-z0-9_]{0,63}$` and at most 32, and carries
 /// no `detail`. A `recipe_failed` carries no `addresses`, and its `detail`
 /// is absent or an exit status in decimal (`^-?[0-9]{1,11}$`).
+///
+/// `errors` is the one place Terraform's own words reach the agent, and
+/// only for a Terraform job's `plan_failed` (decided 2026-12-21): at most
+/// [`crate::text::MAX_FAILURE_ERRORS`] entries of 1 to
+/// [`crate::text::MAX_FAILURE_ERROR_CHARS`] printable ASCII characters
+/// each, the summary and detail of a Terraform error. The daemon refuses
+/// it with any other result and on any recipe job.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FailureView {
     /// `[a-z0-9_]{1,64}`; the daemon refuses anything else.
@@ -576,6 +583,10 @@ pub struct FailureView {
     /// authentication.
     #[serde(default)]
     pub detail: Option<String>,
+    /// Bounded error text of a failed plan, as above. Left out when empty,
+    /// so a peer that does not know the field never sees it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
 }
 
 /// Most address lines a [`SummaryView`] carries.

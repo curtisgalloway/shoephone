@@ -95,6 +95,7 @@ fn failure(category: &str) -> Failure {
         category: category.to_string(),
         addresses: Vec::new(),
         detail: None,
+        errors: Vec::new(),
     }
 }
 
@@ -103,6 +104,7 @@ fn view(f: &Failure) -> FailureView {
         category: f.category.clone(),
         addresses: f.addresses.clone(),
         detail: f.detail.clone(),
+        errors: f.errors.clone(),
     }
 }
 
@@ -446,6 +448,7 @@ fn recipe_refusal(f: Failure) -> Failure {
         category: f.category,
         addresses: if names_only { f.addresses } else { Vec::new() },
         detail: None,
+        errors: Vec::new(),
     }
 }
 
@@ -1062,6 +1065,7 @@ impl Runner {
                     category: f.category.clone(),
                     addresses: f.addresses.clone(),
                     detail: f.detail.clone(),
+                    errors: f.errors.clone(),
                 });
                 let journal = state_paths(&self.cfg.state_dir, u.recipe, &u.project)
                     .map(|p| Journal::new(&p))
@@ -1641,6 +1645,7 @@ impl Runner {
                 category: f.category,
                 addresses: f.addresses,
                 detail: f.detail,
+                errors: Vec::new(),
             }));
         }
         let scope = review
@@ -1836,6 +1841,7 @@ impl Runner {
                 category: "destroy_not_requested".into(),
                 addresses,
                 detail: None,
+                errors: Vec::new(),
             }));
         }
         // Counts, the destructive flag and the address text all come from
@@ -2382,6 +2388,7 @@ mod tests {
             category: "param_constraint".into(),
             addresses: vec!["name".into()],
             detail: Some("free text".into()),
+            errors: Vec::new(),
         });
         let (result, f, run) = recipe_report(&refusal);
         assert_eq!(result, "recipe_failed");
@@ -2395,6 +2402,7 @@ mod tests {
             category: "param_constraint".into(),
             addresses: vec!["name".into()],
             detail: Some("free text".into()),
+            errors: Vec::new(),
         };
         assert!(matches!(
             recipe_stop(named),
@@ -2405,6 +2413,7 @@ mod tests {
             category: "param_unknown".into(),
             addresses: vec!["Not A Name".into()],
             detail: None,
+            errors: Vec::new(),
         };
         assert!(matches!(recipe_stop(odd), Stop::Refuse("refused", f) if f.addresses.is_empty()));
         for (category, result) in [

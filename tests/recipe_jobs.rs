@@ -1502,6 +1502,11 @@ async fn a_recipe_job_its_runner_refuses_ends_cleanly_with_no_cooldown() {
             "a resource address",
             json!({ "category": "plan_error", "addresses": ["aws_instance.web"], "detail": null }),
         ),
+        (
+            "error text",
+            json!({ "category": "param_constraint", "addresses": ["name"], "detail": null,
+                    "errors": ["PARAMVALUE123 is not allowed"] }),
+        ),
     ] {
         for result in ["refused", "plan_failed"] {
             let reply = rig

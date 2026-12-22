@@ -1098,9 +1098,13 @@ fn wait_for_job(opts: &Opts, client: &Client, reply: &JobReply, kind: &str) -> S
 
 fn report_job(opts: &Opts, job: &JobStatus) -> Status {
     let outcome = job.result.as_deref().unwrap_or("unknown");
-    let (category, addresses) = match &job.failure {
-        Some(f) => (Some(f.category.as_str()), f.addresses.as_slice()),
-        None => (None, &[][..]),
+    let (category, addresses, errors) = match &job.failure {
+        Some(f) => (
+            Some(f.category.as_str()),
+            f.addresses.as_slice(),
+            f.errors.as_slice(),
+        ),
+        None => (None, &[][..], &[][..]),
     };
     if let Some(f) = &job.failure {
         eprintln!(
@@ -1113,6 +1117,9 @@ fn report_job(opts: &Opts, job: &JobStatus) -> Status {
         );
         for a in &f.addresses {
             eprintln!("shoephone:   {a}");
+        }
+        for e in &f.errors {
+            eprintln!("shoephone: error: {}", printable(e));
         }
     }
     let status = match outcome {
@@ -1173,6 +1180,7 @@ fn report_job(opts: &Opts, job: &JobStatus) -> Status {
                     "outcome": outcome,
                     "category": category,
                     "addresses": addresses,
+                    "errors": errors,
                     "counts": counts,
                     "changed_variables": job.summary.as_ref().map(|s| &s.variables),
                 },

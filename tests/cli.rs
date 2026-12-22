@@ -309,6 +309,11 @@ fn run_apply_against_daemon(
             panic!("the binary never filed a job");
         };
         let (b2, k2) = (base.clone(), key.clone());
+        let errors = if result == "plan_failed" {
+            vec!["a.b: Bad thing: it went wrong"]
+        } else {
+            Vec::new()
+        };
         let reply = common::blocking(move || {
             common::runner_post(&b2, &k2, "r1", "/api/runner/poll", &json!({}), None);
             common::runner_post(
@@ -319,7 +324,12 @@ fn run_apply_against_daemon(
                 &json!({
                     "id": id,
                     "result": result,
-                    "failure": { "category": category, "addresses": ["a.b"], "detail": null },
+                    "failure": {
+                        "category": category,
+                        "addresses": ["a.b"],
+                        "detail": null,
+                        "errors": errors,
+                    },
                 }),
                 Some(id),
             )
@@ -337,6 +347,7 @@ fn apply_refused_exits_30_with_category_on_stderr() {
     let err = text(&out.stderr);
     assert!(err.contains("policy"), "{err}");
     assert!(err.contains("a.b"), "{err}");
+    assert!(!err.contains("error:"), "{err}");
 }
 
 #[test]
@@ -356,7 +367,13 @@ fn apply_plan_failed_exits_100_and_json_has_the_shape() {
     assert_eq!(r["outcome"], "plan_failed");
     assert_eq!(r["category"], "tf_error");
     assert_eq!(r["addresses"], json!(["a.b"]));
+    assert_eq!(r["errors"], json!(["a.b: Bad thing: it went wrong"]));
     assert!(r["counts"].is_null());
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("shoephone: error: a.b: Bad thing: it went wrong"),
+        "{err}"
+    );
     assert!(r["changed_variables"].is_null());
 }
 
