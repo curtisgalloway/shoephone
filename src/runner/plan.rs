@@ -161,7 +161,20 @@ pub fn summarize(show_json: &str) -> Result<Summary, Failure> {
 /// runner's log). `Apply` never carries text. No file name or snippet is
 /// copied. The text can echo a value a provider put in its message, so the
 /// caller must pass the failure through `Resolved::scrub`.
+#[cfg(test)]
 pub fn categorize(diagnostics_jsonl: &str, phase: Phase) -> Failure {
+    categorize_masked(diagnostics_jsonl, phase, &|_| false)
+}
+
+/// [`categorize`] for the runner: an error whose text `reveals` a resolved
+/// secret is left out. The check runs on the text as Terraform wrote it,
+/// before it is cleaned and cut, so a secret that the cut would split, or
+/// whose white space the cleaning would change, still drops its error.
+pub fn categorize_masked(
+    diagnostics_jsonl: &str,
+    phase: Phase,
+    reveals: &dyn Fn(&str) -> bool,
+) -> Failure {
     let mut addresses = std::collections::BTreeSet::new();
     let mut errors: Vec<String> = Vec::new();
     for line in diagnostics_jsonl.lines() {
@@ -191,8 +204,9 @@ pub fn categorize(diagnostics_jsonl: &str, phase: Phase) -> Failure {
                 .map(str::trim)
                 .filter(|p| !p.is_empty())
                 .collect();
-            let text = clean_error(&parts.join(": "));
-            if !text.is_empty() && !errors.contains(&text) {
+            let raw = parts.join(": ");
+            let text = clean_error(&raw);
+            if !text.is_empty() && !reveals(&raw) && !errors.contains(&text) {
                 errors.push(text);
             }
         }
@@ -338,6 +352,18 @@ mod tests {
         let f = categorize(&d, Phase::Apply);
         assert_eq!(f.category, "apply_failed");
         assert!(f.errors.is_empty());
+    }
+
+    #[test]
+    fn a_secret_is_checked_before_the_text_is_cleaned_and_cut() {
+        let secret = "s3cr3t\nvalue-0123456789";
+        let reveals = |t: &str| t.contains(secret);
+        let split = diag("error", "boom", &format!("{}{secret}", "x".repeat(385)));
+        let f = categorize_masked(&split, Phase::Plan, &reveals);
+        assert!(f.errors.is_empty(), "{:?}", f.errors);
+        let plain = diag("error", "boom", "nothing to hide");
+        let f = categorize_masked(&plain, Phase::Plan, &reveals);
+        assert_eq!(f.errors, ["boom: nothing to hide"]);
     }
 
     #[test]
