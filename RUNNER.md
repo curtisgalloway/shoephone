@@ -601,6 +601,24 @@ Full output goes to `log_dir/<project>/<job>.log` (0600, directories 0700),
 which only the operator reads; logs older than `log_days` are pruned at
 startup.
 
+**What leaves the runner about a failure.** For a failed `terraform plan`,
+`init` or `show` (the job ends `plan_failed`), the runner also reports the
+text of Terraform's errors, so the agent need not ask the operator to read
+the log (decided 2026-12-21). Each diagnostic with severity `error` yields one
+entry, `<address>: <summary>: <detail>` with empty parts left out. Every run
+of white space becomes one space, every character outside printable ASCII
+becomes `?`, and an entry over 400 characters is cut to end in `...` within
+that limit. At most 8 entries are kept, empty and repeated ones dropped. File
+names and code snippets are never copied. An error from a precondition,
+postcondition, check, variable validation or function call keeps its address
+and summary and loses its detail, because the configuration's author writes
+or steers that text. A failed apply, and every recipe
+job, report a category and addresses only. An entry that contains a resolved
+secret of 8 or more characters is dropped whole, before it is journaled or
+sent. The accepted risk: a provider can echo a value inside an error message
+that is not one of the runner's secrets, and the daemon serves job status
+without authentication, so such a value would be readable there.
+
 ## Recipe runs
 
 What the executor does for a claimed recipe job.

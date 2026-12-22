@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Reads `terraform show -json <planfile>` into the change list the approver
 //! signs, and turns `terraform -json` diagnostic streams into failure
-//! categories. Diagnostic text can carry credentials, so only resource
-//! addresses ever cross into a [`Failure`].
+//! categories. Diagnostic text can carry credentials, so a [`Failure`] gets
+//! resource addresses and, for a failed plan only, each error's cleaned and
+//! bounded text (see [`categorize`]).
 
 use crate::job::Failure;
 use crate::scope::{Action, Counts};
+use crate::text::{MAX_FAILURE_ERRORS, clean_error};
 
 /// The longest resource address the runner accepts.
 const MAX_ADDRESS_CHARS: usize = 512;
@@ -42,6 +44,7 @@ fn refuse(category: &str) -> Failure {
         category: category.to_string(),
         addresses: Vec::new(),
         detail: None,
+        errors: Vec::new(),
     }
 }
 
@@ -148,23 +151,89 @@ pub fn summarize(show_json: &str) -> Result<Summary, Failure> {
     })
 }
 
-/// Turns a `terraform -json` diagnostic stream into a failure. Keeps only
-/// each diagnostic's `address`; no summary, detail or file name is copied.
+/// Parts of a Terraform summary that mark an error whose detail the
+/// configuration's author wrote or can steer: the `error_message` of a
+/// precondition, postcondition, check or variable validation, and a
+/// function's complaint about its arguments. Compared in lower case.
+const AUTHOR_WRITTEN_SUMMARIES: [&str; 6] = [
+    "condition failed",
+    "assertion failed",
+    "invalid value for",
+    "function call",
+    "function argument",
+    "error message",
+];
+
+/// True when an error with this summary has a detail the configuration's
+/// author wrote or can steer (see [`AUTHOR_WRITTEN_SUMMARIES`]). Such a
+/// detail never leaves the runner: a configuration could put an encoded
+/// secret in it, which the check for resolved secrets would not recognize.
+fn author_written(summary: &str) -> bool {
+    let lower = summary.to_ascii_lowercase();
+    AUTHOR_WRITTEN_SUMMARIES.iter().any(|m| lower.contains(m))
+}
+
+/// Turns a `terraform -json` diagnostic stream into a failure. Each
+/// diagnostic's `address` is kept. For `Init` and `Plan`, which end the job
+/// `plan_failed` before anyone is asked to approve, each diagnostic with
+/// severity `error` also yields one text, `<address>: <summary>: <detail>`
+/// with empty parts left out, cleaned by [`crate::text::clean_error`], at
+/// most [`MAX_FAILURE_ERRORS`] of them with empty and repeated ones dropped
+/// (decided 2026-12-21, so the agent need not ask the operator to read the
+/// runner's log). `Apply` never carries text. No file name or snippet is
+/// copied, and the detail is left out when the summary says the
+/// configuration's author wrote it (see [`author_written`]). The text can echo a value a provider put in its message, so the
+/// caller must pass the failure through `Resolved::scrub`.
+#[cfg(test)]
 pub fn categorize(diagnostics_jsonl: &str, phase: Phase) -> Failure {
+    categorize_masked(diagnostics_jsonl, phase, &|_| false)
+}
+
+/// [`categorize`] for the runner: an error whose text `reveals` a resolved
+/// secret is left out. The check runs on the text as Terraform wrote it,
+/// before it is cleaned and cut, so a secret that the cut would split, or
+/// whose white space the cleaning would change, still drops its error.
+pub fn categorize_masked(
+    diagnostics_jsonl: &str,
+    phase: Phase,
+    reveals: &dyn Fn(&str) -> bool,
+) -> Failure {
     let mut addresses = std::collections::BTreeSet::new();
+    let mut errors: Vec<String> = Vec::new();
     for line in diagnostics_jsonl.lines() {
         let Ok(serde_json::Value::Object(obj)) = serde_json::from_str(line) else {
             continue;
         };
-        let address = obj
-            .get("diagnostic")
-            .and_then(|d| d.get("address"))
-            .and_then(|a| a.as_str());
+        let diagnostic = obj.get("diagnostic");
+        let field = |name: &str| {
+            diagnostic
+                .and_then(|d| d.get(name))
+                .and_then(|a| a.as_str())
+        };
+        let address = field("address");
         if let Some(a) = address
             && a.chars().count() <= MAX_ADDRESS_CHARS
             && crate::scope::address_text(&[(Action::Create, a.to_string())]).is_some()
         {
             addresses.insert(a.to_string());
+        }
+        if phase != Phase::Apply
+            && field("severity") == Some("error")
+            && errors.len() < MAX_FAILURE_ERRORS
+        {
+            let summary = field("summary");
+            let detail = field("detail").filter(|_| !summary.is_some_and(author_written));
+            let parts: Vec<&str> = [address, summary, detail]
+                .into_iter()
+                .flatten()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .collect();
+            let raw = parts.join(": ");
+            let text = clean_error(&raw);
+            if !text.is_empty() && !reveals(&raw) && !errors.contains(&text) {
+                errors.push(text);
+            }
         }
     }
     let category = match phase {
@@ -176,6 +245,7 @@ pub fn categorize(diagnostics_jsonl: &str, phase: Phase) -> Failure {
         category: category.to_string(),
         addresses: addresses.into_iter().take(MAX_FAILURE_ADDRESSES).collect(),
         detail: None,
+        errors,
     }
 }
 
@@ -265,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn categorize_keeps_address_drops_text() {
+    fn categorize_keeps_address_and_error_text_but_no_file_names() {
         let f = categorize(DIAGS, Phase::Plan);
         assert_eq!(f.category, "plan_failed");
         assert_eq!(
@@ -276,9 +346,122 @@ mod tests {
             ]
         );
         assert_eq!(f.detail, None);
+        assert_eq!(
+            f.errors,
+            vec![
+                "module.net.aws_x.b[\"k\"]: bad LEAKME: token LEAKME".to_string(),
+                "null_resource.a: x: LEAKME".to_string(),
+                "null_resource.a: x".to_string(),
+                "no address LEAKME".to_string(),
+            ]
+        );
         let dbg = format!("{f:?}");
-        assert!(!dbg.contains("LEAKME"));
         assert!(!dbg.contains("main.tf"));
+        assert!(!dbg.contains("/home/"));
+    }
+
+    fn diag(severity: &str, summary: &str, detail: &str) -> String {
+        serde_json::json!({
+            "type": "diagnostic",
+            "diagnostic": {"severity": severity, "summary": summary, "detail": detail}
+        })
+        .to_string()
+            + "\n"
+    }
+
+    #[test]
+    fn init_and_plan_carry_errors_but_apply_does_not() {
+        let d = diag("error", "boom", "bad");
+        assert_eq!(categorize(&d, Phase::Init).errors, ["boom: bad"]);
+        assert_eq!(categorize(&d, Phase::Plan).errors, ["boom: bad"]);
+        let f = categorize(&d, Phase::Apply);
+        assert_eq!(f.category, "apply_failed");
+        assert!(f.errors.is_empty());
+    }
+
+    #[test]
+    fn a_secret_is_checked_before_the_text_is_cleaned_and_cut() {
+        let secret = "s3cr3t\nvalue-0123456789";
+        let reveals = |t: &str| t.contains(secret);
+        let split = diag("error", "boom", &format!("{}{secret}", "x".repeat(385)));
+        let f = categorize_masked(&split, Phase::Plan, &reveals);
+        assert!(f.errors.is_empty(), "{:?}", f.errors);
+        let plain = diag("error", "boom", "nothing to hide");
+        let f = categorize_masked(&plain, Phase::Plan, &reveals);
+        assert_eq!(f.errors, ["boom: nothing to hide"]);
+    }
+
+    #[test]
+    fn a_detail_the_configuration_wrote_is_left_out() {
+        for summary in [
+            "Resource precondition failed",
+            "Resource postcondition failed",
+            "Module output value precondition failed",
+            "Check block assertion failed",
+            "Invalid value for variable",
+            "Error in function call",
+            "Invalid function argument",
+            "Invalid error message",
+        ] {
+            let d = diag("error", summary, "c2VjcmV0LXZhbHVl");
+            assert_eq!(categorize(&d, Phase::Plan).errors, [summary], "{summary}");
+        }
+        let provider = diag("error", "Unable to read item", "the vault was not found");
+        assert_eq!(
+            categorize(&provider, Phase::Plan).errors,
+            ["Unable to read item: the vault was not found"]
+        );
+    }
+
+    #[test]
+    fn warnings_are_not_copied() {
+        let d = diag("warning", "careful", "") + &diag("error", "boom", "");
+        assert_eq!(categorize(&d, Phase::Plan).errors, ["boom"]);
+        assert!(
+            categorize(&diag("warning", "w", "d"), Phase::Plan)
+                .errors
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn error_text_is_cleaned() {
+        let d = diag(
+            "error",
+            "line one\nline\ttwo\r\n",
+            "bidi \u{202e}gnp and caf\u{e9} \u{1b}[31mred",
+        );
+        assert_eq!(
+            categorize(&d, Phase::Plan).errors,
+            ["line one line two: bidi ?gnp and caf? ?[31mred"]
+        );
+    }
+
+    #[test]
+    fn a_long_detail_is_cut_within_the_limit() {
+        let d = diag("error", "boom", &"x".repeat(2000));
+        let errors = categorize(&d, Phase::Plan).errors;
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].len(), 400);
+        assert!(errors[0].starts_with("boom: xxx"));
+        assert!(errors[0].ends_with("..."));
+    }
+
+    #[test]
+    fn at_most_eight_distinct_non_empty_errors_are_kept() {
+        let many: String = (0..20)
+            .map(|i| diag("error", &format!("e{i}"), ""))
+            .collect();
+        let errors = categorize(&many, Phase::Plan).errors;
+        assert_eq!(errors.len(), 8);
+        assert_eq!(errors[0], "e0");
+        assert_eq!(errors[7], "e7");
+        let repeats = diag("error", "same", "")
+            + &diag("error", "same", "")
+            + &diag("error", "", "")
+            + &diag("error", " \n", "  ")
+            + &diag("error", "other", "");
+        assert_eq!(categorize(&repeats, Phase::Plan).errors, ["same", "other"]);
     }
 
     #[test]

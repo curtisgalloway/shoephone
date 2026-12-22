@@ -110,11 +110,15 @@ impl JobScope {
 
 /// Why a job did not complete, as the runner reports it. `detail` is
 /// runner-authored text only; the daemon never puts agent prose in it.
+/// `errors` is Terraform's own error text, cleaned and bounded by the
+/// runner, and only ever set on a failed plan of a Terraform job (see
+/// [`crate::text::MAX_FAILURE_ERRORS`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
     pub category: String,
     pub addresses: Vec<String>,
     pub detail: Option<String>,
+    pub errors: Vec<String>,
 }
 
 /// How a job ended.
@@ -333,6 +337,7 @@ fn lapse_planning(
             category: "plan_timeout".into(),
             addresses: Vec::new(),
             detail: None,
+            errors: Vec::new(),
         }),
         now,
     );
@@ -420,6 +425,7 @@ fn refuse_unstruck(entry: &mut Entry, events: &mut Vec<JobEvent>, now: SystemTim
             category: category.into(),
             addresses: Vec::new(),
             detail: None,
+            errors: Vec::new(),
         }),
         now,
     );
@@ -1801,6 +1807,7 @@ mod tests {
             category: category.into(),
             addresses: vec![],
             detail: None,
+            errors: Vec::new(),
         }
     }
 
@@ -2659,6 +2666,7 @@ mod tests {
             category: "exit".into(),
             addresses: Vec::new(),
             detail: None,
+            errors: Vec::new(),
         };
         let mut r = Rig::new();
         r.approved_recipe(0, 1, "backup").unwrap();
@@ -2731,6 +2739,7 @@ mod tests {
             category: "bad_params".into(),
             addresses: Vec::new(),
             detail: None,
+            errors: Vec::new(),
         };
         r.jobs
             .refuse(

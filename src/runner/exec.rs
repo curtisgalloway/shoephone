@@ -5,7 +5,7 @@
 //! `terraform_user` inside a bubblewrap sandbox that sees only the job
 //! directory, the Terraform binary, the plugin directory and the system
 //! files TLS and DNS need. Full output goes to a root-only log; what comes
-//! back is an exit code and the `-json` stream, which only [`categorize`]
+//! back is an exit code and the `-json` stream, which only [`categorize_masked`]
 //! and [`summarize`] read.
 //!
 //! A job directory looks like this (`job_dir` must be owned by
@@ -46,7 +46,7 @@ use crate::job::Failure;
 use crate::runner::POLICY_VERSION;
 use crate::runner::config::{ProjectConfig, RunnerConfig, Source};
 use crate::runner::journal::Journal;
-use crate::runner::plan::{Phase, Summary, categorize, summarize};
+use crate::runner::plan::{Phase, Summary, categorize_masked, summarize};
 use crate::runner::schema::Canonical;
 use crate::runner::state::{ProjectPaths, write_atomic};
 
@@ -81,6 +81,7 @@ fn refuse(category: &str) -> Failure {
         category: category.to_string(),
         addresses: Vec::new(),
         detail: None,
+        errors: Vec::new(),
     }
 }
 
@@ -99,7 +100,7 @@ pub struct Job<'a> {
 /// A Terraform step's result: its exit code and up to 16 MiB of stdout,
 /// the `-json` stream (`truncated` when there was more). Stdout can hold
 /// anything Terraform printed, so `Debug` shows only the code, and the
-/// text goes only to [`categorize`] or [`summarize`].
+/// text goes only to [`categorize_masked`] or [`summarize`].
 pub struct Output {
     pub code: Option<i32>,
     pub stdout: String,
@@ -499,7 +500,9 @@ fn plan_steps(
         )?
     };
     if !init.success() {
-        return Err(categorize(&init.stdout, Phase::Init));
+        return Err(categorize_masked(&init.stdout, Phase::Init, &|t| {
+            resolved.reveals(t)
+        }));
     }
     if !still_wanted() {
         return Err(refuse("plan_cancelled"));
@@ -518,7 +521,9 @@ fn plan_steps(
     ];
     let planned = run(cfg, launch, job, &args, resolved, None, timeout)?;
     if !planned.success() {
-        return Err(categorize(&planned.stdout, Phase::Plan));
+        return Err(categorize_masked(&planned.stdout, Phase::Plan, &|t| {
+            resolved.reveals(t)
+        }));
     }
     if !still_wanted() {
         return Err(refuse("plan_cancelled"));
@@ -553,7 +558,9 @@ fn plan_steps(
             timeout,
         )?;
         if !shown.success() {
-            return Err(categorize(&shown.stdout, Phase::Plan));
+            return Err(categorize_masked(&shown.stdout, Phase::Plan, &|t| {
+                resolved.reveals(t)
+            }));
         }
         if shown.truncated {
             return Err(refuse("plan_too_large"));
@@ -618,7 +625,9 @@ pub fn apply(
                 // Killed by a signal: how far it got is unknown.
                 Err(refuse("terraform_crashed"))
             } else {
-                Err(categorize(&out.stdout, Phase::Apply))
+                Err(categorize_masked(&out.stdout, Phase::Apply, &|t| {
+                    resolved.reveals(t)
+                }))
             }
         })
         .map_err(|f| resolved.scrub(f));

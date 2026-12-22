@@ -1101,6 +1101,98 @@ async fn apply_manifests_must_be_json_objects() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_plan_carries_bounded_error_text_and_nothing_else_does() {
+    let dir = scratch("jobs-errors");
+    let key = runner_key();
+    let (client, _d) = start_runners(&dir, &[("net", "r1")], &[("r1", &key)]).await;
+    let rig = Rig::new(&client, "r1", &key);
+    let client = Arc::new(client);
+    let id = file_apply(&client, "net").await;
+    rig.poll().await;
+
+    let failure = |errors: serde_json::Value| {
+        json!({ "category": "plan_failed", "addresses": ["a.b"], "detail": null,
+                "errors": errors })
+    };
+    let refuse = |result: &'static str, errors: serde_json::Value| {
+        rig.post(
+            "/api/runner/refuse",
+            json!({ "id": id, "result": result, "failure": failure(errors) }),
+            Some(id),
+        )
+    };
+    let too_many: Vec<String> = (0..9).map(|i| format!("e{i}")).collect();
+    for (what, result, errors) in [
+        ("nine errors", "plan_failed", json!(too_many)),
+        ("401 characters", "plan_failed", json!(["x".repeat(401)])),
+        ("non-ASCII", "plan_failed", json!(["caf\u{e9}"])),
+        ("bidi override", "plan_failed", json!(["a\u{202e}b"])),
+        ("a newline", "plan_failed", json!(["a\nb"])),
+        ("a control character", "plan_failed", json!(["a\u{1b}b"])),
+        ("an empty entry", "plan_failed", json!([""])),
+        ("a refusal", "refused", json!(["boom"])),
+    ] {
+        let reply = refuse(result, errors).await;
+        assert_eq!(
+            (reply.http, reply.code().as_str()),
+            (400, "bad_request"),
+            "{what}"
+        );
+    }
+    assert_eq!(status_of(&client, id).await.state, "working");
+
+    let longest = "x".repeat(400);
+    let eight: Vec<String> = (0..7)
+        .map(|i| format!("e{i}"))
+        .chain([longest.clone()])
+        .collect();
+    let reply = refuse("plan_failed", json!(eight)).await;
+    assert_eq!(reply.http, 200, "{}", String::from_utf8_lossy(&reply.body));
+    let status = status_of(&client, id).await;
+    assert_eq!(status.result.as_deref(), Some("plan_failed"));
+    assert_eq!(status.failure.unwrap().errors, eight);
+    let raw = blocking({
+        let base = client.base().to_owned();
+        move || {
+            ureq::get(format!("{base}/api/job/{id}"))
+                .call()
+                .unwrap()
+                .into_body()
+                .read_to_string()
+                .unwrap()
+        }
+    })
+    .await;
+    assert!(raw.contains("\"errors\""), "{raw}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_apply_carries_no_error_text() {
+    let dir = scratch("jobs-apply-errors");
+    let key = runner_key();
+    let (client, _d) = start_runners(&dir, &[("net", "r1")], &[("r1", &key)]).await;
+    let rig = Rig::new(&client, "r1", &key);
+    let client = Arc::new(client);
+    let id = claimed_trust(&rig, &client).await;
+    let reply = rig
+        .post(
+            "/api/runner/finish",
+            json!({ "id": id, "result": "apply_failed",
+                    "failure": { "category": "apply_failed", "addresses": [],
+                                 "detail": null, "errors": ["boom"] } }),
+            Some(id),
+        )
+        .await;
+    assert_eq!(
+        (reply.http, reply.code().as_str()),
+        (400, "bad_request"),
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    assert_eq!(status_of(&client, id).await.state, "claimed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failure_category_is_restricted() {
     let dir = scratch("jobs-category");
     let key = runner_key();

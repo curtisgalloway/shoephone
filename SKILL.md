@@ -105,12 +105,18 @@ first, so the wait can be several minutes.
 `--json` prints, once the job is done:
 
 ```
-{"result": {"id", "project", "kind", "outcome", "category", "addresses", "counts", "changed_variables"}, "empty": false}
+{"result": {"id", "project", "kind", "outcome", "category", "addresses", "errors", "counts", "changed_variables"}, "empty": false}
 ```
 
 `outcome` is `trusted`, `applied`, `refused`, `plan_failed`, `apply_failed`,
 `outcome_unknown`, `declined`, `timed_out` or `killed`. `category` and
-`addresses` describe a failure (`null` and `[]` otherwise). `counts`
+`addresses` describe a failure (`null` and `[]` otherwise). `errors` is `[]`
+except for `plan_failed`, where it holds the text of Terraform's errors (at
+most 8 entries of 400 printable ASCII characters each, cleaned by the runner;
+on a terminal each is a `shoephone: error:` line on stderr). Read it to fix
+the code or manifest; a provider may echo a value in an error, so do not
+repeat it outside the task. A failed apply and a recipe carry no error text.
+`counts`
 (`create`, `update`, `replace`, `delete`) and `changed_variables` come from
 the plan summary and are `null` when there is none. Manifest values are never
 printed. `summary` is null for trust jobs; for an apply it appears once the
@@ -265,7 +271,7 @@ the hourly cap and the cooldown with SSH requests and jobs.
 | 22 | the daemon answered with an error or nonsense, or the connection failed after the request may have been sent; outcome unknown; for `trust`/`apply`/`run` also an unknown result, no result after the CLI's 8 hour backstop, or the daemon forgot the job before it was ever approved (nothing ran) | run `shoephone status` before retrying |
 | 23 | cooldown or hourly cap; stderr says until when | come back after that time |
 | 30 | permanent: unknown host, project or recipe, a malformed key, a manifest, archive or recipe parameter the runner or daemon refused | the request itself must change; stderr names the category |
-| 100 | `plan_failed`: the Terraform plan failed; nothing was applied. For `run`: the runner could not prepare the run; nobody was asked and nothing ran | read the category on stderr, fix the code or manifest, then file again; for `run`, tell the person |
+| 100 | `plan_failed`: the Terraform plan failed; nothing was applied. For `run`: the runner could not prepare the run; nobody was asked and nothing ran | read the category and the `error:` lines on stderr, fix the code or manifest, then file again; for `run`, tell the person |
 | 101 | `apply_failed`: the apply started and failed; infrastructure may be partly changed. For `trust`, the runner could not install the change and the previous trust stands | check the real state; do not blindly file the same apply again |
 | 102 | `outcome_unknown`: the runner cannot say whether the apply took effect or the recipe's command ran, or the daemon no longer knows a job it had approved (it restarted) | check the real state before anything else; do not retry |
 | 103 | `recipe_failed`: a recipe's run was approved and did not end with exit status 0. The command exited nonzero, ran out of time or was ended by a signal, or the runner stopped the run before the command started; `category` says which | for a command that started, check the real state before filing again |

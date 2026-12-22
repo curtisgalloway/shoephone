@@ -64,6 +64,7 @@ fn fail(category: &str, name: &str) -> Failure {
             vec![name.to_string()]
         },
         detail: None,
+        errors: Vec::new(),
     }
 }
 

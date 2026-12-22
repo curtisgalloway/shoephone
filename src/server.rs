@@ -52,7 +52,7 @@ use crate::notify::{Apns, Delivery, Notifier, Push};
 use crate::runner_auth::{self, Verifier};
 use crate::scope::{self, Action, ApplyScope, BaselineStatus, Counts, RecipeScope, TrustScope};
 use crate::store::{self, Device, EnrollCode, LedgerEntry, Store, TrustRecord};
-use crate::text::{plain_ascii, readable};
+use crate::text::{MAX_FAILURE_ERROR_CHARS, MAX_FAILURE_ERRORS, plain_ascii, readable};
 
 pub const PAGE: &str = include_str!("../assets/approve.html");
 
@@ -2550,6 +2550,17 @@ fn failure_from_view(v: FailureView) -> Result<Failure, Fail> {
     if !category_ok {
         return Err(bad_request("failure category must match [a-z0-9_]{1,64}"));
     }
+    if v.errors.len() > MAX_FAILURE_ERRORS
+        || !v
+            .errors
+            .iter()
+            .all(|e| !e.is_empty() && plain_ascii(e, MAX_FAILURE_ERROR_CHARS))
+    {
+        return Err(bad_request(format!(
+            "failure errors are at most {MAX_FAILURE_ERRORS} texts of 1 to \
+             {MAX_FAILURE_ERROR_CHARS} printable ASCII characters"
+        )));
+    }
     Ok(Failure {
         category: v.category,
         addresses: v
@@ -2559,6 +2570,7 @@ fn failure_from_view(v: FailureView) -> Result<Failure, Fail> {
             .map(|a| grant::printable(a, 512))
             .collect(),
         detail: v.detail.map(|d| grant::printable(&d, 2048)),
+        errors: v.errors,
     })
 }
 
@@ -2567,6 +2579,7 @@ fn failure_view(f: &Failure) -> FailureView {
         category: f.category.clone(),
         addresses: f.addresses.clone(),
         detail: f.detail.clone(),
+        errors: f.errors.clone(),
     }
 }
 
@@ -2929,6 +2942,20 @@ fn check_consistency(scope: &JobScopeWire, display: &DisplayWire) -> Result<(), 
     Ok(())
 }
 
+/// Refuse error text on a failure that may not carry it. Only a Terraform
+/// job's `plan_failed` does (decided 2026-12-21); a refusal, a failed
+/// apply, a failed recipe and any recipe job keep the closed forms, so
+/// nothing a command printed is carried anywhere.
+fn check_no_errors(f: &Failure, what: &str) -> Result<(), Fail> {
+    if f.errors.is_empty() {
+        Ok(())
+    } else {
+        Err(bad_request(format!(
+            "error text is carried only by a failed Terraform plan, not by {what}"
+        )))
+    }
+}
+
 /// Hold a recipe job's failure to a closed form before it is kept: it is
 /// served without authentication by `GET /api/job/{id}`, and nothing a
 /// command printed, and no parameter value, may reach it, whatever the
@@ -2937,6 +2964,7 @@ fn check_consistency(scope: &JobScopeWire, display: &DisplayWire) -> Result<(), 
 /// detail. A failed run (`ended` true) names nothing, and its detail is
 /// absent or an exit status in decimal.
 fn check_recipe_failure(f: &Failure, ended: bool) -> Result<(), Fail> {
+    check_no_errors(f, "a recipe job")?;
     if ended {
         if !f.addresses.is_empty() {
             return Err(bad_request("a failed recipe run names no addresses"));
@@ -3297,7 +3325,10 @@ async fn runner_refuse(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<
     let req: RefuseBody = parse_body(&body)?;
     let failure = failure_from_view(req.failure)?;
     let result = match req.result.as_str() {
-        "refused" => JobResult::Refused(failure),
+        "refused" => {
+            check_no_errors(&failure, "a refusal")?;
+            JobResult::Refused(failure)
+        }
         "plan_failed" => JobResult::PlanFailed(failure),
         other => return Err(bad_request(format!("unknown result {other:?}"))),
     };
@@ -3360,7 +3391,11 @@ async fn runner_finish(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<
         ("trusted", _) => JobResult::Trusted,
         ("applied", _) => JobResult::Applied,
         ("outcome_unknown", _) => JobResult::OutcomeUnknown,
-        ("apply_failed", Some(f)) => JobResult::ApplyFailed(failure_from_view(f)?),
+        ("apply_failed", Some(f)) => {
+            let failure = failure_from_view(f)?;
+            check_no_errors(&failure, "a failed apply")?;
+            JobResult::ApplyFailed(failure)
+        }
         ("apply_failed", None) => return Err(bad_request("apply_failed needs a failure")),
         ("ran", _) => JobResult::Ran,
         ("recipe_failed", Some(f)) => {
@@ -4181,6 +4216,7 @@ mod tests {
     fn a_recipe_failure_is_held_to_a_closed_form() {
         let failure = |addresses: &[&str], detail: Option<&str>| Failure {
             category: "exit_status".into(),
+            errors: Vec::new(),
             addresses: addresses.iter().map(|a| (*a).to_owned()).collect(),
             detail: detail.map(str::to_owned),
         };
@@ -4214,6 +4250,11 @@ mod tests {
             );
         }
         assert!(check_recipe_failure(&failure(&["name"], Some("3")), false).is_err());
+        for ended in [false, true] {
+            let mut with_text = failure(&[], None);
+            with_text.errors = vec!["boom".into()];
+            assert!(check_recipe_failure(&with_text, ended).is_err(), "{ended}");
+        }
         assert!(check_recipe_failure(&failure(&["p"; 33], None), false).is_err());
         check_recipe_failure(&failure(&["p"; 32], None), false).unwrap();
     }

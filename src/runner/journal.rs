@@ -102,6 +102,7 @@ impl Journal {
                     category: f.category,
                     addresses: f.addresses,
                     detail: f.detail,
+                    errors: f.errors,
                 }),
             }),
         })
@@ -191,6 +192,7 @@ impl Journal {
             category: f.category.clone(),
             addresses: f.addresses.clone(),
             detail: f.detail.clone(),
+            errors: f.errors.clone(),
         });
         self.write(
             job,
@@ -468,6 +470,7 @@ mod tests {
             category: "runner_restarted".into(),
             addresses: vec!["a.b".into()],
             detail: None,
+            errors: Vec::new(),
         };
         j.report(3, "apply_failed", Some(&f)).unwrap();
         assert_eq!(
@@ -487,6 +490,48 @@ mod tests {
         assert_eq!(j.unfinished().unwrap(), None);
         // A new job may now claim.
         j.claim(4, "apply").unwrap();
+    }
+
+    #[test]
+    fn a_failed_plans_error_text_survives_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProjectPaths::new(dir.path(), "web").unwrap();
+        let j = Journal::new(&paths);
+        j.claim(5, "apply").unwrap();
+        let f = Failure {
+            category: "plan_failed".into(),
+            addresses: vec!["a.b".into()],
+            detail: None,
+            errors: vec!["a.b: boom: bad".into(), "second".into()],
+        };
+        j.report(5, "plan_failed", Some(&f)).unwrap();
+        assert_eq!(
+            Journal::new(&paths).unfinished().unwrap(),
+            Some(Unfinished::Reporting {
+                job: 5,
+                result: "plan_failed".into(),
+                failure: Some(f),
+            })
+        );
+    }
+
+    #[test]
+    fn an_old_journal_line_without_errors_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ProjectPaths::new(dir.path(), "web").unwrap();
+        let path = paths.journal_json();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"job":"6","phase":"reporting","result":"apply_failed","failure":{"category":"x","addresses":["a.b"],"detail":null}}"#,
+        )
+        .unwrap();
+        let Some(Unfinished::Reporting { failure, .. }) =
+            Journal::new(&paths).unfinished().unwrap()
+        else {
+            panic!("not a reporting entry");
+        };
+        assert_eq!(failure.unwrap().errors, Vec::<String>::new());
     }
 
     fn report_of(fields: &[(&str, &str)]) -> RunView {
@@ -589,6 +634,7 @@ mod tests {
             category: "terraform_failed".into(),
             addresses: Vec::new(),
             detail: None,
+            errors: Vec::new(),
         };
         j.report(3, "apply_failed", Some(&f)).unwrap();
         assert_eq!(

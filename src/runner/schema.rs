@@ -38,6 +38,7 @@ fn fail(category: &str, name: &str) -> Failure {
             vec![name.to_string()]
         },
         detail: None,
+        errors: Vec::new(),
     }
 }
 
@@ -319,6 +320,7 @@ pub fn disjoint(schema: &Schema, runner_vars: &BTreeSet<String>) -> Result<(), F
             category: "schema_overlaps_runner_variables".to_string(),
             addresses: overlap,
             detail: None,
+            errors: Vec::new(),
         })
     }
 }

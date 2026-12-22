@@ -56,6 +56,10 @@ pub struct JournalFailure {
     pub addresses: Vec<String>,
     #[serde(default)]
     pub detail: Option<String>,
+    /// A failed plan's bounded error text. Old journal lines lack it, and a
+    /// line without any is written as it always was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
 }
 
 /// The crash journal for the job in flight.
