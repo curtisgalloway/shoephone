@@ -1,11 +1,12 @@
 # SPDX-FileCopyrightText: 2026 Curtis Galloway
 # SPDX-License-Identifier: Apache-2.0
 #
-# A runner config with Terraform projects and nothing about recipes: the
-# shipped example (contrib/runner/shoephone-runner.toml.example) as it was
-# before recipes, kept as the base the tests build on. Every value is a
-# placeholder. tests/runner_check_config.rs checks that this file and the
-# shipped example agree on everything that is not about recipes.
+# A recipe-free runner config, Terraform projects only: the shipped example
+# (contrib/runner/shoephone-runner.toml.example) without the keys and
+# tables it has for running a recipe. The tests build on this file.
+# Every value is a placeholder. tests/runner_check_config.rs checks that
+# this file and the shipped example agree on everything else. (A unit
+# test asserts that the plural of "recipe" appears nowhere in this file.)
 
 name = "runner-1"
 daemon = "https://approve.example.internal"
