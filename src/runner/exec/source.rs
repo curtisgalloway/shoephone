@@ -426,13 +426,39 @@ impl End {
 /// Either way nothing it started (a transport helper, a program an
 /// attribute or a configuration named) outlives it.
 fn end_group(child: &mut Child, stopped: Option<End>) -> End {
-    kill_group(child.id());
+    stop_group(child);
     match (child.wait(), stopped) {
         (_, Some(why)) => why,
         (Ok(status), None) => End::Exited(status),
         // It cannot be said to have succeeded.
         (Err(_), None) => End::TimedOut,
     }
+}
+
+/// Kills a git command and everything in its process group. The command
+/// must not have been reaped. A command stopped in its first moments may
+/// not have made its own group yet, and a signal to that group then
+/// reaches nothing; so the command itself is signaled as well, by its
+/// process id, and then the group once more, for anything it started in
+/// between.
+fn stop_group(child: &mut Child) {
+    kill_group(child.id());
+    let _ = child.kill();
+    kill_group(child.id());
+}
+
+/// [`stop_group`] for a thread that has only the process id. The caller
+/// keeps the command unreaped until that thread has been joined.
+fn stop_group_of(pid: u32) {
+    kill_group(pid);
+    if let Ok(pid) = i32::try_from(pid) {
+        // SAFETY: kill has no memory preconditions; the process is this
+        // one's own child and has not been reaped.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+    kill_group(pid);
 }
 
 /// Reads `pipe` on a thread of its own: at most `cap` bytes are kept and
@@ -777,8 +803,15 @@ fn export(
                 None
             };
             if stop.is_some() {
-                kill_group(pid);
-                return stop;
+                // Until the unpacker has let go of the pipe: one signal
+                // that arrived too early must not leave it reading.
+                loop {
+                    stop_group_of(pid);
+                    match watch.recv_timeout(Duration::from_millis(50)) {
+                        Err(RecvTimeoutError::Timeout) => {}
+                        _ => return stop,
+                    }
+                }
             }
         }
     });
@@ -800,7 +833,7 @@ fn export(
     drop(stdout);
     if unpacked.is_err() {
         // Nothing more is wanted from it.
-        kill_group(pid);
+        stop_group_of(pid);
     }
     drop(done);
     // Joined before the child is reaped, so the watchdog can never signal

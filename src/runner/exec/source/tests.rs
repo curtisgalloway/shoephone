@@ -1250,9 +1250,15 @@ fn git_is_started_with_its_standard_streams_and_no_other_descriptor() {
     // down by whatever started the runner would be.
     let mut fx = Fx::new();
     let file = std::fs::File::open("/dev/null").unwrap();
-    // SAFETY: dup returns a new descriptor, without close-on-exec, or -1.
-    let planted = unsafe { libc::dup(std::os::fd::AsRawFd::as_raw_fd(&file)) };
-    assert!(planted > 2);
+    // Numbered 100 or above: the shell that stands in for git here keeps
+    // descriptors of its own (10 for a stream it has redirected, 255 for
+    // its script), and a planted one with the same number would read as
+    // inherited when it was not.
+    // SAFETY: F_DUPFD returns a new descriptor numbered 100 or above,
+    // without close-on-exec, or -1.
+    let planted =
+        unsafe { libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&file), libc::F_DUPFD, 100) };
+    assert!((100..255).contains(&planted), "{planted}");
     let seen = fx.jobs.join("descriptors");
     // The last argument is the descriptor's number; the script says
     // whether it has it, and that it has its own standard output.
