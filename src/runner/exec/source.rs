@@ -59,8 +59,8 @@ use std::time::{Duration, Instant};
 
 use super::give::give;
 use super::refuse;
-use super::sandbox::{settle_before_fork, verify_dropped, worker_ids};
-use super::secret::kill_group;
+use super::sandbox::{cloexec_from, settle_before_fork, sweep_end, verify_dropped, worker_ids};
+use super::secret::{exited_unreaped, kill_group};
 use crate::job::Failure;
 use crate::runner::config::RunnerConfig;
 use crate::runner::tree::{self, Limits};
@@ -89,8 +89,43 @@ const READER_GRACE: Duration = Duration::from_secs(2);
 /// Most bytes of zero padding accepted after a tar stream's end marker. git
 /// pads to a record of 10,240 bytes.
 const MAX_TAR_PADDING: u64 = 64 * 1024;
-/// The shortest and longest `fetch_timeout_seconds` a recipe may set.
-pub const FETCH_TIMEOUT_SECONDS: std::ops::RangeInclusive<u32> = 1..=600;
+/// The longest one fetch and export may hold the runner's loop, whatever a
+/// recipe's `fetch_timeout_seconds` says: half the daemon's default limit
+/// on planning (10 minutes), so a job is never still being fetched when the
+/// daemon has given it up, and the jobs behind it do not age out.
+pub const MAX_SOURCE_STALL: Duration = Duration::from_secs(300);
+
+/// True for a `fetch_timeout_seconds` a recipe may set: at least 1, and
+/// small enough that [`SourceLimits::worst_case`] stays within
+/// [`MAX_SOURCE_STALL`].
+pub fn fetch_timeout_ok(seconds: u32) -> bool {
+    let limits = SourceLimits::with_fetch_timeout(Duration::from_secs(u64::from(seconds)));
+    seconds >= 1 && limits.worst_case() <= MAX_SOURCE_STALL
+}
+
+/// The largest `fetch_timeout_seconds` [`fetch_timeout_ok`] allows.
+pub fn max_fetch_timeout_seconds() -> u32 {
+    let fixed = SourceLimits::with_fetch_timeout(Duration::ZERO).worst_case();
+    u32::try_from(MAX_SOURCE_STALL.saturating_sub(fixed).as_secs()).unwrap_or(0)
+}
+
+/// What the fetch's repository is made with: no hooks, and an attributes
+/// file that outranks every `.gitattributes` in a commit. See
+/// [`ATTRIBUTES`].
+const TEMPLATE_DIR: &str = "template";
+
+/// `info/attributes` of every fetch's repository. git gives this file the
+/// highest precedence of all attribute sources ("gitattributes"(5): "Git
+/// consults `$GIT_DIR/info/attributes` file (which has the highest
+/// precedence)"; "git-archive"(1) names it as where attributes "that
+/// should apply while archiving any tree" go), so for every path it turns
+/// off what a commit's own `.gitattributes` could otherwise ask of
+/// `git archive`: leaving a file out (`export-ignore`), expanding
+/// `$Format:$` text, which can start a signature check (`export-subst`),
+/// re-encoding (`working-tree-encoding`), `$Id$` (`ident`), line-ending
+/// conversion (`text`, `eol`) and a filter program (`filter`). What is
+/// exported is then byte for byte what was committed.
+const ATTRIBUTES: &str = "* -export-ignore -export-subst -working-tree-encoding -ident -text -eol -filter -diff -merge\n";
 
 /// The bounds on one fetch and export.
 #[derive(Debug, Clone)]
@@ -158,60 +193,26 @@ pub struct Pinned {
 }
 
 /// The one git transport a configured remote needs, or `None` for a remote
-/// this runner does not fetch: `https` for `https://`, `ssh` for `ssh://`
-/// and for `user@host:path`, `file` for `file://` and an absolute path.
-/// Plain `http://` and `git://` are refused (neither authenticates the
-/// server), and so is anything with `::` in it, which is how git spells a
-/// remote helper (`ext::` runs a command), and any remote that carries a
-/// credential: `https://token@host/...`, `https://user:password@host/...`,
-/// `ssh://user:password@host/...`.
+/// this runner does not fetch: `https` for `https://`, `file` for
+/// `file:///` and an absolute path. Nothing else. Plain `http://` and
+/// `git://` are refused (neither authenticates the server). `ssh://` and
+/// `user@host:path` are refused: no key is handled for a fetch, and git's
+/// ssh would use whatever SSH files the review user happens to have.
+/// Anything with `::` in it is refused, which is how git spells a remote
+/// helper (`ext::` runs a command). And any remote that could carry a
+/// credential is refused: a user part (`https://token@host/...`), a query
+/// (`?token=...`) or a fragment. A remote is an argument of a command,
+/// which every local user can read, and is written to logs.
 pub fn source_transport(remote: &str) -> Option<&'static str> {
-    if remote.contains("::") || remote.starts_with('-') {
+    if remote.contains("::") || remote.starts_with('-') || remote.contains(['?', '#']) {
         return None;
     }
-    // What stands before the host. Anything there for `https` is a
-    // credential, and a `user:password` is one for any transport; a remote
-    // is an argument of a command, which every local user can read, and is
-    // written to logs. Only a bare user name for `ssh` is allowed.
-    let userinfo_ok = |rest: &str, user_allowed: bool| {
-        let authority = rest.split('/').next().unwrap_or("");
-        match authority.rsplit_once('@') {
-            None => true,
-            Some((user, _)) => {
-                user_allowed
-                    && !user.is_empty()
-                    && user
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            }
-        }
-    };
     if let Some(rest) = remote.strip_prefix("https://") {
-        return userinfo_ok(rest, false).then_some("https");
+        let authority = rest.split('/').next().unwrap_or("");
+        return (!authority.is_empty() && !authority.contains('@')).then_some("https");
     }
-    if let Some(rest) = remote.strip_prefix("ssh://") {
-        return userinfo_ok(rest, true).then_some("ssh");
-    }
-    if remote.starts_with("file:///") || (remote.starts_with('/') && !remote.contains("://")) {
-        return Some("file");
-    }
-    if remote.contains("://") {
-        return None;
-    }
-    // `user@host:path`: a host part of plain characters before the first
-    // colon, at most one `@`, no slash before the colon, and no `@` after
-    // it (which would read as `user:password@host`).
-    let (host, path) = remote.split_once(':')?;
-    let plain = !host.is_empty()
-        && !path.is_empty()
-        && host.matches('@').count() <= 1
-        && !host.starts_with('@')
-        && !host.ends_with('@')
-        && !path.contains('@')
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._@-".contains(&b));
-    plain.then_some("ssh")
+    let path = remote.strip_prefix("file://").unwrap_or(remote);
+    (path.starts_with('/') && !path.contains("://") && !path.contains('@')).then_some("file")
 }
 
 /// True for a branch name that can sit in a refspec as written: 1 to 200
@@ -250,7 +251,6 @@ pub fn test_hooks_git_runs(state_dir: &Path) -> usize {
 
 /// Who runs git and how.
 struct Git<'a> {
-    #[cfg_attr(not(any(test, feature = "test-hooks")), allow(dead_code))]
     cfg: &'a RunnerConfig,
     /// `review_user`'s ids, or `None` when the tests run without the
     /// sandbox.
@@ -272,7 +272,7 @@ impl Git<'_> {
             .lock()
             .expect("git run list")
             .push(self.cfg.state_dir.clone());
-        let mut cmd = Command::new("git");
+        let mut cmd = Command::new(&self.cfg.git);
         for setting in [
             // No hook, no file-system monitor program, no attributes file
             // from outside the repository.
@@ -298,6 +298,11 @@ impl Git<'_> {
             "gc.auto=0".to_string(),
             "maintenance.auto=false".to_string(),
             "log.showSignature=false".to_string(),
+            // No signature is ever checked; if something asked for one,
+            // the program that would be started does nothing.
+            "gpg.program=/usr/bin/true".to_string(),
+            "gpg.x509.program=/usr/bin/true".to_string(),
+            "gpg.ssh.program=/usr/bin/true".to_string(),
             "core.pager=cat".to_string(),
         ] {
             cmd.arg("-c").arg(setting);
@@ -315,10 +320,6 @@ impl Git<'_> {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_ASKPASS", "")
             .env("SSH_ASKPASS", "")
-            .env(
-                "GIT_SSH_COMMAND",
-                "ssh -oBatchMode=yes -oStrictHostKeyChecking=yes",
-            )
             .env("GIT_NO_REPLACE_OBJECTS", "1")
             .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_LFS_SKIP_SMUDGE", "1")
@@ -335,13 +336,20 @@ impl Git<'_> {
             rlim_cur: self.limits.pack_bytes as libc::rlim_t,
             rlim_max: self.limits.pack_bytes as libc::rlim_t,
         };
+        // Worked out here, before the fork: the child may not call getrlimit.
+        let sweep_end = sweep_end();
         // SAFETY: the closure calls only async-signal-safe functions
-        // (getuid and friends, setrlimit) and does not allocate.
+        // (getuid and friends, fcntl, the close_range system call,
+        // setrlimit) and does not allocate.
         unsafe {
             cmd.pre_exec(move || {
                 if let Some((uid, gid)) = owner {
                     verify_dropped(uid, gid)?;
                 }
+                // git gets its three standard streams and nothing else:
+                // whatever this process was started with or some library
+                // opened without close-on-exec closes at exec.
+                cloexec_from(3, sweep_end);
                 // git and everything it starts can write no file larger
                 // than this: a pack that would be is the end of the fetch.
                 if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
@@ -362,27 +370,26 @@ impl Git<'_> {
 
     /// Runs one git command to its end, its time limit, or the moment this
     /// fetch's directory goes over its bounds, and returns how it ended
-    /// with at most [`MAX_ANSWER_BYTES`] of its standard output.
+    /// with at most [`MAX_ANSWER_BYTES`] of its standard output. However it
+    /// ended, everything it started is killed before it is reaped.
     fn run(&self, args: &[OsString], timeout: Duration) -> Result<(End, Vec<u8>), Failure> {
         let mut child = self.spawn(args)?;
         let out = drain(child.stdout.take(), MAX_ANSWER_BYTES);
         let err = drain(child.stderr.take(), MAX_STDERR_BYTES);
         let deadline = Instant::now() + timeout;
-        let end = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break End::Exited(status),
-                Ok(None) if self.over_its_bounds() => break End::TooLarge,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                _ => break End::TimedOut,
+        let stopped = loop {
+            if exited_unreaped(child.id()) {
+                break None;
             }
+            if self.over_its_bounds() {
+                break Some(End::TooLarge);
+            }
+            if Instant::now() >= deadline {
+                break Some(End::TimedOut);
+            }
+            std::thread::sleep(Duration::from_millis(20));
         };
-        if !matches!(end, End::Exited(_)) {
-            kill_group(child.id());
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        let end = end_group(&mut child, stopped);
         let stdout = out.recv_timeout(READER_GRACE).unwrap_or_default();
         log_stderr(args, end, &err);
         Ok((end, stdout))
@@ -409,6 +416,22 @@ enum End {
 impl End {
     fn success(self) -> bool {
         matches!(self, End::Exited(s) if s.success())
+    }
+}
+
+/// Ends a git command: kills its whole process group and then reaps it.
+/// The command has either exited by itself and not been reaped yet
+/// (`stopped` is `None`), so its process id and its group's id cannot have
+/// been given to anything else, or is being stopped for the reason given.
+/// Either way nothing it started (a transport helper, a program an
+/// attribute or a configuration named) outlives it.
+fn end_group(child: &mut Child, stopped: Option<End>) -> End {
+    kill_group(child.id());
+    match (child.wait(), stopped) {
+        (_, Some(why)) => why,
+        (Ok(status), None) => End::Exited(status),
+        // It cannot be said to have succeeded.
+        (Err(_), None) => End::TimedOut,
     }
 }
 
@@ -475,21 +498,26 @@ fn usage(dir: &Path) -> (u64, usize) {
         })
 }
 
-fn remove(path: &Path) {
+/// Removes `path`, a file or a whole directory, without following a
+/// symlink. An error unless nothing is there afterward.
+fn remove(path: &Path) -> io::Result<()> {
+    let gone = match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => Err(e),
+    };
     match fs::symlink_metadata(path) {
-        Ok(m) if m.is_dir() => {
-            let _ = fs::remove_dir_all(path);
-        }
-        Ok(_) => {
-            let _ = fs::remove_file(path);
-        }
-        Err(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        _ => Err(gone
+            .err()
+            .unwrap_or_else(|| io::Error::other("still there"))),
     }
 }
 
 /// A new directory `path`, with `mode`, replacing whatever was there.
 fn fresh(path: &Path, mode: u32) -> io::Result<()> {
-    remove(path);
+    remove(path)?;
     DirBuilder::new().mode(mode).create(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
@@ -570,11 +598,24 @@ pub fn fetch_source(
     }
     let owner = worker_ids(&cfg.review_user).map_err(|_| refuse("source_unavailable"))?;
     fs::set_permissions(job_dir, fs::Permissions::from_mode(0o711)).map_err(unavailable)?;
+    // What `git init` copies into the new repository: an attributes file
+    // and nothing else. Root's, and read by the review user.
+    let template = job_dir.join(TEMPLATE_DIR);
+    let written = fresh(&template, 0o755)
+        .and_then(|()| DirBuilder::new().mode(0o755).create(template.join("info")))
+        .and_then(|()| fs::write(template.join("info/attributes"), ATTRIBUTES))
+        .and_then(|()| {
+            fs::set_permissions(template.join("info"), fs::Permissions::from_mode(0o755))
+        })
+        .and_then(|()| {
+            fs::set_permissions(
+                template.join("info/attributes"),
+                fs::Permissions::from_mode(0o644),
+            )
+        });
     // A new, empty directory, made by root in a directory only root can
     // write, and then given to the review user.
     let dir = job_dir.join(FETCH_DIR);
-    fresh(&dir, 0o700).map_err(unavailable)?;
-    give(&dir, owner).map_err(|_| refuse("source_unavailable"))?;
     let git = Git {
         cfg,
         owner,
@@ -582,9 +623,22 @@ pub fn fetch_source(
         transport,
         limits,
     };
-    let pinned = pin(&git, remote, branch, job_dir, recipe_gid);
-    remove(&dir);
-    pinned
+    let pinned = written
+        .and_then(|()| fresh(&dir, 0o700))
+        .map_err(unavailable)
+        .and_then(|()| give(&dir, owner).map_err(|_| refuse("source_unavailable")))
+        .and_then(|()| pin(&git, remote, branch, job_dir, &template, recipe_gid));
+    // Whatever happened, nothing of the fetch stays: not for the recipe's
+    // command to find, and not for the review user to keep writing. If it
+    // cannot be removed the job does not go on.
+    let removed = remove(&dir).and(remove(&template));
+    match (pinned, removed) {
+        (Ok(_), Err(e)) => {
+            eprintln!("shoephone-runner: a fetch's directory could not be removed: {e}");
+            Err(refuse("source_unavailable"))
+        }
+        (pinned, _) => pinned,
+    }
 }
 
 fn pin(
@@ -592,6 +646,7 @@ fn pin(
     remote: &str,
     branch: &str,
     job_dir: &Path,
+    template: &Path,
     recipe_gid: Option<u32>,
 ) -> Result<Pinned, Failure> {
     let limits = git.limits;
@@ -601,7 +656,12 @@ fn pin(
         arg.push(&repository);
         arg
     };
-    let mut args = os(&["init", "--quiet", "--bare", "--template="]);
+    let mut args = os(&["init", "--quiet", "--bare"]);
+    args.push({
+        let mut arg = OsString::from("--template=");
+        arg.push(template);
+        arg
+    });
     args.push(repository.clone().into());
     let (end, _) = git.run(&args, limits.step_timeout)?;
     if !end.success() {
@@ -626,6 +686,12 @@ fn pin(
         (End::TooLarge, _) => return Err(refuse("source_too_large")),
         (end, _) if !end.success() => return Err(refuse("source_fetch_failed")),
         _ => {}
+    }
+    // The watch looks every 20 ms, and a fetch can end between two looks.
+    // What it left is measured once more, so a repository over its bounds
+    // is refused as that whether or not a look caught it.
+    if git.over_its_bounds() {
+        return Err(refuse("source_too_large"));
     }
 
     let unreadable = || refuse("source_commit_unreadable");
@@ -740,22 +806,18 @@ fn export(
     // Joined before the child is reaped, so the watchdog can never signal
     // a process id that has been given to something else.
     let stopped = watchdog.join().unwrap_or(None);
+    // Not reaped until its group has been killed, however it ended.
     let deadline = Instant::now() + READER_GRACE;
-    let end = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break End::Exited(status),
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            _ => {
-                kill_group(pid);
-                let _ = child.kill();
-                let _ = child.wait();
-                break End::TimedOut;
-            }
+    let mut late = None;
+    while stopped.is_none() && !exited_unreaped(pid) {
+        if Instant::now() >= deadline {
+            late = Some(End::TimedOut);
+            break;
         }
-    };
-    log_stderr(args, stopped.unwrap_or(end), &err);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let end = end_group(&mut child, stopped.or(late));
+    log_stderr(args, end, &err);
     match (stopped, unpacked) {
         (Some(End::TooLarge), _) => Err(refuse("source_too_large")),
         (Some(_), _) => Err(refuse("source_export_timeout")),

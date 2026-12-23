@@ -187,7 +187,7 @@ fn info_pid(info: &libc::siginfo_t) -> libc::pid_t {
 
 /// True once `pid` has exited. The child is left unreaped, so its pid and
 /// process group id cannot be reused while the group is killed.
-fn exited_unreaped(pid: u32) -> bool {
+pub(super) fn exited_unreaped(pid: u32) -> bool {
     // SAFETY: siginfo_t is plain data; zeroed means "nothing reported".
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     // SAFETY: info is valid for writing; WNOWAIT leaves the child waitable.

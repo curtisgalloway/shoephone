@@ -2816,6 +2816,18 @@ impl Runner {
                     );
                     refused_with(category_only(&f))
                 })?;
+                // A fetch can take minutes. If the daemon ended the job
+                // meanwhile (a kill, or its limit on planning), nothing is
+                // submitted for it. A status that cannot be read lets the
+                // submit go on; it is refused anyway if the job is over.
+                let wanted = match self.client.job(j.id) {
+                    Ok(Some(st)) => st.state == "working",
+                    Ok(None) => false,
+                    Err(_) => true,
+                };
+                if !wanted {
+                    return Err(Stop::Cancelled);
+                }
                 Some(pinned)
             }
         };
@@ -3625,6 +3637,7 @@ mod tests {
             terraform: "/usr/bin/false".into(),
             plugin_dir: dir.path().join("plugins"),
             bwrap: "/usr/bin/bwrap".into(),
+            git: "/usr/bin/git".into(),
             review_user: "shoephone-review".into(),
             terraform_user: "shoephone-terraform".into(),
             secret_command: vec!["/usr/bin/false".into()],

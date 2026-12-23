@@ -78,8 +78,12 @@ const DIRECT_PROGRAM: &str = "recipe-program";
 #[derive(Debug, Clone, Copy)]
 pub struct RecipeJob<'a> {
     pub id: u64,
-    /// The job directory, absolute. It must exist and belong to the
-    /// recipe's user (see [`recipe_owner`]); the command runs in it.
+    /// The one directory the command can write, absolute. It must exist
+    /// and belong to the recipe's user (see [`recipe_owner`]). For a recipe
+    /// with no source it is the job directory and the command runs in it.
+    /// For a recipe with a source it is the job directory's `work`, and
+    /// the command runs in the source tree beside it, which it can only
+    /// read (see [`run_recipe_in_tree`]): `work` is `../work` from there.
     pub dir: &'a Path,
 }
 

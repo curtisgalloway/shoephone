@@ -30,8 +30,8 @@ use crate::api::{CatalogRecipe, MAX_DISPLAY_ARG_BYTES, ParamView};
 use crate::job::Failure;
 use crate::runner::config::{ParamConfig, RecipeConfig, Source, valid_project_name};
 use crate::runner::exec::{
-    FETCH_TIMEOUT_SECONDS, hash_reader, open_regular, recipe_env_name_allowed, source_branch_ok,
-    source_transport,
+    MAX_SOURCE_STALL, fetch_timeout_ok, hash_reader, max_fetch_timeout_seconds, open_regular,
+    recipe_env_name_allowed, source_branch_ok, source_transport,
 };
 use crate::runner::schema::{self, Kind, RawVariable, Val};
 use crate::scope::{RecipeScope, clean};
@@ -472,8 +472,8 @@ impl Recipe {
                 }
                 if source_transport(&s.remote).is_none() {
                     return Err(format!(
-                        "recipe {name}: source remote must be https://, ssh://, user@host:path, \
-                         file:// or an absolute path"
+                        "recipe {name}: source remote must be https://host/path, file:///path or \
+                         an absolute path, with no user, password, query or fragment in it"
                     ));
                 }
                 if !source_branch_ok(&s.branch) {
@@ -482,11 +482,13 @@ impl Recipe {
                          [A-Za-z0-9._/-] that name one branch"
                     ));
                 }
-                if !FETCH_TIMEOUT_SECONDS.contains(&s.fetch_timeout_seconds) {
+                if !fetch_timeout_ok(s.fetch_timeout_seconds) {
                     return Err(format!(
-                        "recipe {name}: source fetch_timeout_seconds must be {} to {}",
-                        FETCH_TIMEOUT_SECONDS.start(),
-                        FETCH_TIMEOUT_SECONDS.end()
+                        "recipe {name}: source fetch_timeout_seconds must be 1 to {}: the \
+                         runner's loop waits for a fetch, and must not wait longer than {} s \
+                         in all",
+                        max_fetch_timeout_seconds(),
+                        MAX_SOURCE_STALL.as_secs()
                     ));
                 }
                 Some(RecipeSource {
@@ -1799,10 +1801,10 @@ id = { max_len = 20, pattern = "[a-z]+", type = "string" }
         // The fetch's time limit is not part of what is signed.
         let slower = sourced.replace(
             "branch = \"main\"",
-            "branch = \"main\"\nfetch_timeout_seconds = 300",
+            "branch = \"main\"\nfetch_timeout_seconds = 200",
         );
         let slower = on_disk(dir.path(), &slower);
-        assert_eq!(slower.fetch_timeout(), std::time::Duration::from_secs(300));
+        assert_eq!(slower.fetch_timeout(), std::time::Duration::from_secs(200));
         assert_eq!(
             slower.definition_digest().unwrap(),
             with.definition_digest().unwrap()
@@ -1816,8 +1818,7 @@ id = { max_len = 20, pattern = "[a-z]+", type = "string" }
         };
         for ok in [
             "https://git.example.internal/site.git",
-            "ssh://git@git.example.internal/site.git",
-            "git@git.example.internal:team/site.git",
+            "file:///srv/git/site.git",
             "/srv/git/site.git",
         ] {
             assert!(recipe(&text(ok, "")).source().is_some(), "{ok}");
@@ -1828,6 +1829,8 @@ id = { max_len = 20, pattern = "[a-z]+", type = "string" }
             "https://deploy:example-token-value@git.example.internal/site.git",
             "https://example-token-value@git.example.internal/site.git",
             "ssh://git:example-token-value@git.example.internal/site.git",
+            "https://git.example.internal/site.git?private_token=example-token-value",
+            "https://git.example.internal/site.git#example-token-value",
         ] {
             let message = refused(&text(bad, ""));
             assert!(message.contains("source remote"), "{message}");
@@ -1836,6 +1839,9 @@ id = { max_len = 20, pattern = "[a-z]+", type = "string" }
         for bad in [
             "http://git.example.internal/site.git",
             "git://git.example.internal/site.git",
+            // No key is handled for a fetch, so no ssh remote loads.
+            "ssh://git@git.example.internal/site.git",
+            "git@git.example.internal:team/site.git",
             "ext::sh -c 'touch x'",
             "relative/site.git",
         ] {
@@ -1846,11 +1852,14 @@ id = { max_len = 20, pattern = "[a-z]+", type = "string" }
             let message = refused(&text(ok, "").replace("\"main\"", &format!("{branch:?}")));
             assert!(message.contains("source branch"), "{message}");
         }
-        for seconds in ["0", "601"] {
+        // One fetch and export may hold the loop five minutes in all, which
+        // leaves 220 s for the fetch itself.
+        assert_eq!(max_fetch_timeout_seconds(), 220);
+        for seconds in ["0", "221", "600"] {
             let message = refused(&text(ok, &format!("fetch_timeout_seconds = {seconds}\n")));
             assert!(message.contains("fetch_timeout_seconds"), "{message}");
         }
-        for seconds in ["1", "600"] {
+        for seconds in ["1", "220"] {
             recipe(&text(ok, &format!("fetch_timeout_seconds = {seconds}\n")));
         }
     }

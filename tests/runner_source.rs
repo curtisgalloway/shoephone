@@ -33,10 +33,12 @@ const PLAIN: &str = "rotate-logs";
 /// holds, every entry in its working directory, the secret it was given
 /// and its arguments, writes a file into the directory that is its own,
 /// and then runs the tree's build script, which only an executable file in
-/// the working directory can satisfy. Shell built-ins only: a recipe's
-/// environment has no `PATH`.
+/// the working directory can satisfy. While a file `<record>.hold` exists
+/// it waits after its first line, so a test can keep one job running.
+/// Shell built-ins only: a recipe's environment has no `PATH`.
 const TOOL: &str = "#!/bin/sh\n\
 printf 'call\\n' >> \"$RECORD\"\n\
+while [ -e \"$RECORD.hold\" ]; do :; done\n\
 printf 'pwd:%s\\n' \"$PWD\" >> \"$RECORD\"\n\
 if [ -f page ]; then IFS= read -r line < page; printf 'page:%s\\n' \"$line\" >> \"$RECORD\"; fi\n\
 for f in * .[!.]*; do [ -e \"$f\" ] && printf 'entry:%s\\n' \"$f\" >> \"$RECORD\"; done\n\
@@ -61,7 +63,11 @@ fn agent() -> ureq::Agent {
 /// git as the remote's author uses it, with no configuration from the
 /// machine the tests run on.
 fn g(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    // By its absolute path: with a bare name and a cleared environment the
+    // standard library forks to search the child's `PATH`, and a fork in a
+    // test binary with many threads is what killed a child now and then on
+    // macOS before (see `settle_before_fork`).
+    let out = Command::new("/usr/bin/git")
         .arg("-C")
         .arg(dir)
         .args([
@@ -89,6 +95,9 @@ fn g(dir: &Path, args: &[&str]) -> String {
 }
 
 struct Fx {
+    /// This fixture's own directory, with a name nothing else can guess,
+    /// removed when the fixture is dropped.
+    _tmp: tempfile::TempDir,
     root: PathBuf,
     base: String,
     cfg: RunnerConfig,
@@ -137,7 +146,17 @@ impl Fx {
     /// the recipe `deploy-site` whose source is that remote's `main`, and
     /// the recipe `rotate-logs`, which has no source.
     async fn new(name: &str) -> Fx {
-        let root = scratch(&format!("source-{name}")).canonicalize().unwrap();
+        Fx::with(name, false).await
+    }
+
+    /// [`Fx::new`], with the daemon told whether runs of `deploy-site` may
+    /// overlap.
+    async fn with(name: &str, parallel: bool) -> Fx {
+        let tmp = tempfile::Builder::new()
+            .prefix(&format!("shoephone-source-{name}-"))
+            .tempdir()
+            .unwrap();
+        let root = tmp.path().canonicalize().unwrap();
         let key = runner_key();
         let daemon_dir = root.join("daemon");
         std::fs::create_dir_all(&daemon_dir).unwrap();
@@ -152,7 +171,7 @@ impl Fx {
                 recipe.to_owned(),
                 shoephone::config::RecipeConfig {
                     runner: "r1".into(),
-                    parallel: false,
+                    parallel: parallel && recipe == RECIPE,
                 },
             );
         }
@@ -198,6 +217,7 @@ impl Fx {
             terraform: "/usr/bin/false".into(),
             plugin_dir: root.join("plugins"),
             bwrap: "/usr/bin/bwrap".into(),
+            git: "/usr/bin/git".into(),
             review_user: "shoephone-review".into(),
             terraform_user: "shoephone-terraform".into(),
             secret_command: vec![
@@ -219,6 +239,7 @@ impl Fx {
         };
         exec::test_hooks_run_without_sandbox();
         let fx = Fx {
+            _tmp: tmp,
             root,
             base: client.base().to_owned(),
             cfg,
@@ -688,47 +709,113 @@ async fn a_recipe_with_no_source_starts_no_git_and_is_on_the_wire_and_on_disk_wh
     assert_eq!(fx.state_entries(), ["jobs", "recipes"]);
 }
 
+/// One pass of the loop and nothing more: a recipe it started is left
+/// running on its worker.
+async fn pass(mut runner: Runner) -> Runner {
+    blocking(move || {
+        runner.step().unwrap();
+        runner
+    })
+    .await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn each_job_runs_in_its_own_tree_and_nothing_one_wrote_reaches_another() {
-    // Two requests for a recipe whose runs may overlap, with the branch
-    // moved between them. Each has a tree of its own, fetched into a
-    // repository of its own, and each runs in the tree it was approved
-    // with. What the first command wrote is not there for the second.
-    let mut fx = Fx::new("parallel").await;
+async fn two_jobs_alive_at_once_each_have_their_own_tree_and_run_in_it() {
+    // Two jobs of a recipe whose runs may overlap, with the branch moved
+    // between them, and both alive at the same time: the first is running
+    // (its command held) when the second is fetched and exported. Each has
+    // a tree of its own from a repository of its own; the second export
+    // does not touch the first job's tree; each runs in what it was
+    // approved with.
+    let mut fx = Fx::with("together", true).await;
     let mut table = fx.cfg.recipes[RECIPE].clone();
     table.parallel = true;
     fx.cfg.recipes.insert(RECIPE.to_string(), table);
+    let hold = fx.root.join("recipe-record.hold");
+    std::fs::write(&hold, b"").unwrap();
+
     let runner = fx.runner().await;
     let first = fx.filed(RECIPE).await;
-    let runner = step(runner).await;
-    let first_tree = fx.pending().await["scope"]["tree"].clone();
-    fx.push("two", "Publish the second page");
-    assert_eq!(
-        json!(exec::source_tree_digest(&fx.job_dir(first)).unwrap()),
-        first_tree
-    );
+    let runner = pass(runner).await;
+    let first_tree = fx.pending().await["scope"]["tree"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     fx.approve(first).await;
-    let runner = step(runner).await;
-    assert_eq!(fx.status(first).await["result"], "ran");
+    let mut runner = pass(runner).await;
+    // The first command has started and is held.
+    for _ in 0..3000 {
+        if fx.record().contains("call\n") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(fx.record(), "call\n", "the first command is running, held");
+    assert_eq!(runner.running_recipes(), 1);
+
+    // The branch moves, and a second request is fetched and exported
+    // while the first job is still running in its tree.
+    fx.push("two", "Publish the second page");
     let second = fx.filed(RECIPE).await;
-    let runner = step(runner).await;
-    let second_tree = fx.pending().await["scope"]["tree"].clone();
+    runner = pass(runner).await;
+    let second_tree = fx.pending().await["scope"]["tree"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     assert_ne!(first_tree, second_tree);
-    let job_dir = fx.job_dir(second);
-    assert_eq!(
-        json!(exec::source_tree_digest(&job_dir).unwrap()),
-        second_tree
-    );
-    assert_eq!(std::fs::read_dir(job_dir.join("work")).unwrap().count(), 0);
+    // Both job directories exist together, each with its own tree and its
+    // own digest, and neither holds anything of a fetch.
+    let (a, b) = (fx.job_dir(first), fx.job_dir(second));
+    assert_eq!(exec::source_tree_digest(&a).unwrap(), first_tree);
+    assert_eq!(exec::source_tree_digest(&b).unwrap(), second_tree);
+    assert_eq!(std::fs::read(a.join("tree/page")).unwrap(), b"one\n");
+    assert_eq!(std::fs::read(b.join("tree/page")).unwrap(), b"two\n");
+    for dir in [&a, &b] {
+        assert!(!dir.join("fetch").exists() && !dir.join("template").exists());
+    }
+    assert_eq!(std::fs::read_dir(b.join("work")).unwrap().count(), 0);
+
+    // Both run: the second is approved and started while the first is
+    // still held, and then both are let go.
     fx.approve(second).await;
-    let _runner = step(runner).await;
-    assert_eq!(fx.status(second).await["result"], "ran");
+    runner = pass(runner).await;
+    for _ in 0..3000 {
+        if runner.running_recipes() == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        runner = pass(runner).await;
+    }
+    assert_eq!(runner.running_recipes(), 2, "both commands are running");
+    std::fs::remove_file(&hold).unwrap();
+    let mut left = vec![first, second];
+    for _ in 0..3000 {
+        runner = pass(runner).await;
+        let mut still = Vec::new();
+        for id in &left {
+            if fx.status(*id).await["state"] != "done" {
+                still.push(*id);
+            }
+        }
+        left = still;
+        if left.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(left.is_empty(), "jobs never ended: {left:?}");
+    for id in [first, second] {
+        assert_eq!(fx.status(id).await["result"], "ran");
+    }
     let record = fx.record();
-    let (one, two) = (
-        record.find("built:one").unwrap(),
-        record.find("built:two").unwrap(),
-    );
-    assert!(one < two, "{record}");
-    assert_eq!(record.matches("call\n").count(), 2);
-    assert_eq!(record.matches("entry:").count(), 6, "{record}");
+    assert_eq!(record.matches("call\n").count(), 2, "{record}");
+    // The two commands write one record at the same time, so their lines
+    // may be interleaved: each fact is looked for by itself.
+    for (dir, page) in [(&a, "one"), (&b, "two")] {
+        let ran_in = format!("pwd:{}\n", dir.join("tree").display());
+        assert_eq!(record.matches(&ran_in).count(), 1, "{record}");
+        assert_eq!(record.matches(&format!("page:{page}\n")).count(), 1);
+        assert_eq!(record.matches(&format!("built:{page}\n")).count(), 1);
+    }
+    fx.assert_no_job_dirs();
 }

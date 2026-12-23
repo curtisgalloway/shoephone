@@ -34,6 +34,10 @@ fn default_fetch_timeout_seconds() -> u32 {
     60
 }
 
+fn default_git() -> PathBuf {
+    PathBuf::from("/usr/bin/git")
+}
+
 fn default_max_running_recipes() -> u32 {
     4
 }
@@ -107,7 +111,8 @@ pub struct RecipeSourceConfig {
     pub branch: String,
     /// How long the fetch of the branch head may take, in seconds, before
     /// it is killed and the request refused. The runner's loop does nothing
-    /// else while it fetches. Default 60; 1 to 600.
+    /// else while it fetches, so the most allowed is what keeps one fetch
+    /// and export within five minutes in all. Default 60; 1 to 220.
     #[serde(default = "default_fetch_timeout_seconds")]
     pub fetch_timeout_seconds: u32,
 }
@@ -194,6 +199,10 @@ pub struct RunnerConfig {
     pub terraform: PathBuf,
     pub plugin_dir: PathBuf,
     pub bwrap: PathBuf,
+    /// The git program, absolute. Started only to fetch the source of a
+    /// recipe that has one, as `review_user`. Default `/usr/bin/git`.
+    #[serde(default = "default_git")]
+    pub git: PathBuf,
     pub review_user: String,
     pub terraform_user: String,
     /// Run with each reference appended as its last argument; the resolved
@@ -320,6 +329,15 @@ impl RunnerConfig {
         }
         if self.terraform_timeout_minutes == 0 {
             return Err("terraform_timeout_minutes must be at least 1".to_string());
+        }
+        // Never looked up on a search path: the program that is started is
+        // the one named here.
+        let git = self.git.to_str().unwrap_or("");
+        if !git.starts_with('/') || git.split('/').skip(1).any(|s| matches!(s, "" | "." | "..")) {
+            return Err(format!(
+                "git {:?} must be an absolute path with no empty, '.' or '..' segment",
+                self.git
+            ));
         }
         if self.max_running_recipes == 0 {
             return Err("max_running_recipes must be at least 1".to_string());
@@ -652,6 +670,29 @@ record_id = { pattern = "^[0-9a-f]{8}$" }
             ),
         ] {
             assert!(parse(&bad).is_err(), "accepted {what}");
+        }
+    }
+
+    #[test]
+    fn git_is_an_absolute_path_with_a_default() {
+        let cfg = parse(EXAMPLE).unwrap();
+        assert_eq!(cfg.git, PathBuf::from("/usr/bin/git"), "the default");
+        let with = |git: &str| parse(&format!("git = {git:?}\n{EXAMPLE}"));
+        assert_eq!(
+            with("/opt/example/bin/git").unwrap().git,
+            PathBuf::from("/opt/example/bin/git")
+        );
+        // Never a name to be searched for, and never a path with a step
+        // back in it.
+        for bad in [
+            "git",
+            "bin/git",
+            "",
+            "/usr/../bin/git",
+            "/usr//git",
+            "/usr/./git",
+        ] {
+            assert!(with(bad).unwrap_err().contains("git"), "{bad:?}");
         }
     }
 

@@ -30,7 +30,24 @@ fn last_error<T>() -> io::Result<T> {
     Err(io::Error::last_os_error())
 }
 
-/// The names in the directory `dir` is open on, without `.` and `..`.
+/// Sets this thread's error number to zero.
+fn clear_errno() {
+    // SAFETY: each returns the address of this thread's own error number,
+    // which is valid to write.
+    unsafe {
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        {
+            *libc::__error() = 0;
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd")))]
+        {
+            *libc::__errno_location() = 0;
+        }
+    }
+}
+
+/// The names in the directory `dir` is open on, without `.` and `..`. An
+/// error part way through is an error, never a shorter list.
 fn names(dir: RawFd) -> io::Result<Vec<CString>> {
     // SAFETY: dup returns a new descriptor or -1.
     let copy = unsafe { libc::fcntl(dir, libc::F_DUPFD_CLOEXEC, 0) };
@@ -47,11 +64,19 @@ fn names(dir: RawFd) -> io::Result<Vec<CString>> {
         return Err(e);
     }
     let mut out = Vec::new();
+    let mut failed = None;
     loop {
+        // A null answer is the end of the directory or an error, and only
+        // the error number tells them apart, so it is cleared first.
+        clear_errno();
         // SAFETY: stream is a valid directory stream until closedir below;
         // readdir returns a pointer valid until the next call on it.
         let entry = unsafe { libc::readdir(stream) };
         if entry.is_null() {
+            let e = io::Error::last_os_error();
+            if e.raw_os_error().is_some_and(|n| n != 0) {
+                failed = Some(e);
+            }
             break;
         }
         // SAFETY: d_name is a NUL-terminated string inside the entry.
@@ -62,7 +87,13 @@ fn names(dir: RawFd) -> io::Result<Vec<CString>> {
     }
     // SAFETY: stream came from fdopendir and is closed once.
     unsafe { libc::closedir(stream) };
-    Ok(out)
+    // A directory that could not be read to its end is not one whose
+    // entries are all known: the walk stops, before anything above it
+    // changes owner.
+    match failed {
+        Some(e) => Err(e),
+        None => Ok(out),
+    }
 }
 
 /// Gives everything inside the directory `dir` is open on to `uid`/`gid`,

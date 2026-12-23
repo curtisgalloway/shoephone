@@ -20,7 +20,11 @@ fn no_sandbox() {
 /// git as a test's own author uses it: quiet, with an identity, and with no
 /// configuration from the machine the tests run on.
 fn g(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    // By its absolute path: with a bare name and a cleared environment the
+    // standard library forks to search the child's `PATH`, and a fork in a
+    // test binary with many threads is what killed a child now and then on
+    // macOS before (see `settle_before_fork`).
+    let out = Command::new("/usr/bin/git")
         .arg("-C")
         .arg(dir)
         .args([
@@ -79,6 +83,7 @@ impl Fx {
             terraform: "/usr/bin/false".into(),
             plugin_dir: base.join("plugins"),
             bwrap: "/usr/bin/bwrap".into(),
+            git: "/usr/bin/git".into(),
             review_user: "shoephone-review".into(),
             terraform_user: "shoephone-terraform".into(),
             secret_command: vec!["/usr/bin/false".into()],
@@ -154,6 +159,17 @@ impl Fx {
     fn refused(&self) -> String {
         self.fetch().1.unwrap_err().category
     }
+}
+
+/// A program to stand in for git: a shell script with `body`. Returns its
+/// path, for a test to put in its configuration.
+fn fake_git(fx: &Fx, body: &str) -> PathBuf {
+    let n = fx.next_job.get();
+    fx.next_job.set(n + 1);
+    let path = fx.jobs.join(format!("fake-git-{n}"));
+    std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
 }
 
 fn mode(p: &Path) -> u32 {
@@ -526,8 +542,11 @@ fn a_repository_over_its_bounds_is_killed_while_it_is_fetched() {
     let (job, pinned) = fx.fetch_with(&limits);
     assert_eq!(pinned.unwrap_err().category, "source_too_large");
     assert!(!job.join("tree").exists());
-    // Too many files: a bound below what even an empty repository holds
-    // stops the fetch as soon as it is looked at.
+    // Too many files. A bound just above what a new repository holds and
+    // below what a fetch adds to it (a pack, its index, the ref): the
+    // fetch itself is what goes over, and the refusal says so. Because a
+    // fetch is kept as one pack, the number of files in the commit does
+    // not matter; 200 small ones are here to show that.
     let fx = Fx::new();
     for i in 0..200 {
         fx.write(
@@ -537,14 +556,35 @@ fn a_repository_over_its_bounds_is_killed_while_it_is_fetched() {
         );
     }
     fx.commit("many small files");
+    let after_init = {
+        let job = fx.job_dir();
+        let dir = job.join("fetch");
+        std::fs::create_dir_all(&dir).unwrap();
+        let limits = Fx::limits();
+        let git = Git {
+            cfg: &fx.cfg,
+            owner: None,
+            dir: &dir,
+            transport: "file",
+            limits: &limits,
+        };
+        let template = job.join("template");
+        std::fs::create_dir_all(template.join("info")).unwrap();
+        std::fs::write(template.join("info/attributes"), ATTRIBUTES).unwrap();
+        let mut args = os(&["init", "--quiet", "--bare"]);
+        args.push(format!("--template={}", template.display()).into());
+        args.push(dir.join("repo.git").into());
+        assert!(git.run(&args, limits.step_timeout).unwrap().0.success());
+        usage(&dir).1
+    };
     let mut limits = Fx::limits();
-    limits.repo_files = 3;
+    limits.repo_files = after_init + 1;
     let (_, pinned) = fx.fetch_with(&limits);
-    let category = pinned.unwrap_err().category;
-    assert!(
-        category == "source_too_large" || category == "source_unavailable",
-        "{category}"
-    );
+    assert_eq!(pinned.unwrap_err().category, "source_too_large");
+    // At exactly what a new repository holds, the same.
+    limits.repo_files = after_init;
+    let (_, pinned) = fx.fetch_with(&limits);
+    assert_eq!(pinned.unwrap_err().category, "source_too_large");
     // The same repository within the bounds is fetched and exported, and
     // within the tree's own bound on entries.
     assert_eq!(usage(&fx.remote.join("d0")).1, 10);
@@ -615,8 +655,15 @@ fn a_missing_branch_or_remote_is_a_failed_fetch() {
 fn only_the_transport_a_remote_needs_is_named() {
     for (remote, want) in [
         ("https://git.example.internal/site.git", Some("https")),
-        ("ssh://git@git.example.internal/site.git", Some("ssh")),
-        ("git@git.example.internal:team/site.git", Some("ssh")),
+        (
+            "https://git.example.internal:8443/team/site.git",
+            Some("https"),
+        ),
+        // No key is handled for a fetch, so neither spelling of ssh loads.
+        ("ssh://git@git.example.internal/site.git", None),
+        ("ssh://git.example.internal/site.git", None),
+        ("git@git.example.internal:team/site.git", None),
+        ("git.example.internal:team/site.git", None),
         ("file:///srv/git/site.git", Some("file")),
         ("/srv/git/site.git", Some("file")),
         ("http://git.example.internal/site.git", None),
@@ -656,10 +703,17 @@ fn only_the_transport_a_remote_needs_is_named() {
             "https://git.example.internal/team/site@v2.git",
             Some("https"),
         ),
+        ("https:///site.git", None),
+        // A token in a query or a fragment reaches git's arguments as a
+        // user part would.
         (
-            "ssh://deploy-bot@git.example.internal:2222/site.git",
-            Some("ssh"),
+            "https://git.example.internal/site.git?private_token=example",
+            None,
         ),
+        ("https://git.example.internal/site.git#example", None),
+        ("/srv/git/site.git?x=1", None),
+        ("file:///srv/git/site.git#x", None),
+        ("/srv/git/user@site.git", None),
     ] {
         assert_eq!(source_transport(remote), want, "{remote:?}");
     }
@@ -721,7 +775,10 @@ fn fetches_at_once_share_nothing_and_all_succeed() {
 }
 
 #[test]
-fn the_claims_rehash_sees_every_kind_of_change() {
+fn the_claims_rehash_sees_content_entries_entry_types_the_executable_bit_and_special_bits() {
+    // Not in the digest: a file's other permission bits (it records
+    // executable or not) and a directory's. The tree is root's, so only
+    // root could change them; a change of that kind is not looked for.
     let fx = Fx::new();
     fx.write("build.sh", b"#!/bin/sh\n", true);
     fx.write("site/page", b"one\n", false);
@@ -785,15 +842,65 @@ fn hostile_environment_child() {
     let Some(marker) = std::env::var_os(ENV_CHILD) else {
         return;
     };
-    let fx = Fx::new();
+    let mut fx = Fx::new();
     fx.write("page", b"the real remote\n", false);
+    // A commit that asks for its export to be expanded with a signature
+    // check, which would start `gpg` from the search path.
+    fx.write("signed", b"$Format:%G?$ $Format:%GK$\n", false);
+    fx.write(".gitattributes", b"signed export-subst\n", false);
     let head = fx.commit("the real remote");
+    // git itself, behind a step that writes down the environment it was
+    // started with.
+    let seen = fx.jobs.join("environment");
+    fx.cfg.git = fake_git(
+        &fx,
+        &format!(
+            "/usr/bin/env >> {}\nexec /usr/bin/git \"$@\"\n",
+            seen.display()
+        ),
+    );
     let (job, pinned) = fx.fetch();
     assert_eq!(pinned.unwrap().commit, head);
     assert_eq!(
         std::fs::read(job.join("tree/page")).unwrap(),
         b"the real remote\n"
     );
+    assert_eq!(
+        std::fs::read(job.join("tree/signed")).unwrap(),
+        b"$Format:%G?$ $Format:%GK$\n",
+        "exported as committed: nothing was expanded"
+    );
+    // Every variable git had is one the runner set. This process has many
+    // more, the sentinel among them.
+    let mut names: Vec<String> = std::fs::read_to_string(&seen)
+        .unwrap()
+        .lines()
+        .filter_map(|l| l.split_once('=').map(|(k, _)| k.to_string()))
+        .collect();
+    // The shell that stands in front of git here adds these itself.
+    names.retain(|n| !["PWD", "SHLVL", "_", "OLDPWD"].contains(&n.as_str()));
+    names.sort();
+    names.dedup();
+    assert_eq!(
+        names,
+        [
+            "GIT_ASKPASS",
+            "GIT_ATTR_NOSYSTEM",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_LFS_SKIP_SMUDGE",
+            "GIT_NO_LAZY_FETCH",
+            "GIT_NO_REPLACE_OBJECTS",
+            "GIT_PAGER",
+            "GIT_TERMINAL_PROMPT",
+            "HOME",
+            "LC_ALL",
+            "PATH",
+            "SSH_ASKPASS",
+        ]
+    );
+    assert!(std::env::var_os("HOSTILE_SENTINEL").is_some());
     assert!(
         !Path::new(&marker).exists(),
         "something from the environment ran"
@@ -834,6 +941,15 @@ fn nothing_in_the_runners_environment_reaches_git() {
     let hook = template.join("reference-transaction");
     std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // A `gpg` first on the search path, which a signature check would
+    // start.
+    let fake_bin = base.join("bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    for name in ["gpg", "gpgsm", "ssh", "ssh-keygen"] {
+        let program = fake_bin.join(name);
+        std::fs::write(&program, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let status = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -841,6 +957,15 @@ fn nothing_in_the_runners_environment_reaches_git() {
             "--test-threads=1",
         ])
         .env(ENV_CHILD, &marker)
+        .env("HOSTILE_SENTINEL", "must not reach git")
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                fake_bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
         .env("HOME", &base)
         .env("XDG_CONFIG_HOME", &base)
         .env("GIT_CONFIG_GLOBAL", &global)
@@ -864,7 +989,10 @@ fn nothing_in_the_runners_environment_reaches_git() {
 }
 
 #[test]
-fn the_git_command_has_only_the_environment_it_is_given() {
+fn the_git_command_sets_exactly_these_names_and_these_settings() {
+    // What the command is built with. That nothing else is inherited is
+    // shown by `nothing_in_the_runners_environment_reaches_git`, which
+    // reads the environment a started git really had.
     let fx = Fx::new();
     let limits = Fx::limits();
     let git = Git {
@@ -875,6 +1003,7 @@ fn the_git_command_has_only_the_environment_it_is_given() {
         limits: &limits,
     };
     let cmd = git.command(&os(&["version"]));
+    assert_eq!(cmd.get_program(), "/usr/bin/git");
     let names: Vec<String> = cmd
         .get_envs()
         .map(|(k, v)| {
@@ -894,7 +1023,6 @@ fn the_git_command_has_only_the_environment_it_is_given() {
             "GIT_NO_LAZY_FETCH",
             "GIT_NO_REPLACE_OBJECTS",
             "GIT_PAGER",
-            "GIT_SSH_COMMAND",
             "GIT_TERMINAL_PROMPT",
             "HOME",
             "LC_ALL",
@@ -917,6 +1045,8 @@ fn the_git_command_has_only_the_environment_it_is_given() {
         "transfer.unpackLimit=1",
         "fetch.recurseSubmodules=false",
         "gc.auto=0",
+        "gpg.program=/usr/bin/true",
+        "gpg.x509.program=/usr/bin/true",
     ] {
         assert!(args.iter().any(|a| a == setting), "{setting}");
     }
@@ -999,4 +1129,267 @@ fn an_export_git_did_not_finish_is_not_taken_for_a_tree() {
     args.push(head.into());
     let modes = export(&git, &args, &into, &limits.tree).unwrap();
     assert_eq!(modes.keys().collect::<Vec<_>>(), ["page"]);
+}
+
+/// True while a process with this id exists.
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only asks whether the process can be signaled.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// The process id a fake git wrote to `file`, once that process is gone or
+/// ten seconds have passed; and whether it is gone.
+fn gone(file: &Path) -> bool {
+    let pid: i32 = std::fs::read_to_string(file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while alive(pid) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    !alive(pid)
+}
+
+#[test]
+fn what_a_git_command_started_does_not_outlive_it() {
+    // A git that exits at once, successfully, and leaves a child running,
+    // as a transport helper could be left. The child is in git's process
+    // group and is killed when the command is ended, though nothing timed
+    // out and nothing failed.
+    let mut fx = Fx::new();
+    let pid_file = fx.jobs.join("left-behind");
+    fx.cfg.git = fake_git(
+        &fx,
+        &format!(
+            "/bin/sleep 300 > /dev/null 2>&1 &\nprintf '%s\\n' \"$!\" > {}\nexit 0\n",
+            pid_file.display()
+        ),
+    );
+    let limits = Fx::limits();
+    let git = Git {
+        cfg: &fx.cfg,
+        owner: None,
+        dir: &fx.jobs,
+        transport: "file",
+        limits: &limits,
+    };
+    let (end, _) = git.run(&os(&["version"]), Duration::from_secs(30)).unwrap();
+    assert!(end.success(), "{end:?}");
+    assert!(
+        gone(&pid_file),
+        "the child git left behind is still running"
+    );
+
+    // The same at the end of an export: git writes a whole archive, leaves
+    // a child behind and exits.
+    fx.write("page", b"one\n", false);
+    let head = fx.commit("one");
+    let pid_file = fx.jobs.join("left-behind-by-archive");
+    fx.cfg.git = fake_git(
+        &fx,
+        &format!(
+            "/bin/sleep 300 > /dev/null 2>&1 &\nprintf '%s\\n' \"$!\" > {}\n/usr/bin/git \"$@\"\n",
+            pid_file.display()
+        ),
+    );
+    let git = Git {
+        cfg: &fx.cfg,
+        owner: None,
+        dir: &fx.jobs,
+        transport: "file",
+        limits: &limits,
+    };
+    let into = fx.job_dir().join("tree");
+    std::fs::create_dir(&into).unwrap();
+    let mut args = vec![OsString::from(format!(
+        "--git-dir={}",
+        fx.remote.join(".git").display()
+    ))];
+    args.extend(os(&["archive", "--format=tar", &head]));
+    export(&git, &args, &into, &limits.tree).unwrap();
+    assert!(
+        gone(&pid_file),
+        "the child the export left behind is still running"
+    );
+}
+
+#[test]
+fn an_export_that_stalls_with_its_pipe_open_is_killed_at_its_time_limit() {
+    // git writes nothing and does not exit. The unpacker's own deadline is
+    // checked only between reads, and this read never returns: the
+    // watchdog is what ends it.
+    let mut fx = Fx::new();
+    fx.cfg.git = fake_git(&fx, "exec /bin/sleep 300\n");
+    let mut limits = Fx::limits();
+    limits.tree.timeout = Duration::from_millis(400);
+    let git = Git {
+        cfg: &fx.cfg,
+        owner: None,
+        dir: &fx.jobs,
+        transport: "file",
+        limits: &limits,
+    };
+    let into = fx.job_dir().join("tree");
+    std::fs::create_dir(&into).unwrap();
+    let started = std::time::Instant::now();
+    let err = export(&git, &os(&["archive"]), &into, &limits.tree).unwrap_err();
+    assert_eq!(err.category, "source_export_timeout");
+    assert!(started.elapsed() >= Duration::from_millis(400));
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn git_is_started_with_its_standard_streams_and_no_other_descriptor() {
+    // A descriptor this process holds without close-on-exec, as one handed
+    // down by whatever started the runner would be.
+    let mut fx = Fx::new();
+    let file = std::fs::File::open("/dev/null").unwrap();
+    // SAFETY: dup returns a new descriptor, without close-on-exec, or -1.
+    let planted = unsafe { libc::dup(std::os::fd::AsRawFd::as_raw_fd(&file)) };
+    assert!(planted > 2);
+    let seen = fx.jobs.join("descriptors");
+    // The last argument is the descriptor's number; the script says
+    // whether it has it, and that it has its own standard output.
+    fx.cfg.git = fake_git(
+        &fx,
+        &format!(
+            "for a; do last=$a; done\n\
+             if [ -e /dev/fd/$last ]; then echo open; else echo closed; fi > {seen}\n\
+             if [ -e /dev/fd/1 ]; then echo stdout >> {seen}; fi\n",
+            seen = seen.display()
+        ),
+    );
+    let limits = Fx::limits();
+    let git = Git {
+        cfg: &fx.cfg,
+        owner: None,
+        dir: &fx.jobs,
+        transport: "file",
+        limits: &limits,
+    };
+    let (end, _) = git
+        .run(
+            &[OsString::from(planted.to_string())],
+            Duration::from_secs(30),
+        )
+        .unwrap();
+    // SAFETY: planted was made here and is closed once.
+    unsafe { libc::close(planted) };
+    assert!(end.success());
+    assert_eq!(std::fs::read_to_string(&seen).unwrap(), "closed\nstdout\n");
+}
+
+/// [`Fx::fetch`] without its check that the fetch's directory is gone.
+fn fetch_unchecked(fx: &Fx) -> (PathBuf, Result<Pinned, Failure>) {
+    let job = fx.job_dir();
+    let pinned = fetch_source(
+        &fx.cfg,
+        fx.remote.to_str().unwrap(),
+        "main",
+        &job,
+        None,
+        &Fx::limits(),
+    );
+    (job, pinned)
+}
+
+#[test]
+fn a_fetch_directory_that_cannot_be_removed_refuses_the_job() {
+    // git, and before it a step that leaves something in the fetch's
+    // directory that cannot be removed: a file in a directory that may not
+    // be written. (As root nothing is unremovable this way, and the test
+    // would show nothing.)
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skipped: root can remove anything");
+        return;
+    }
+    let mut fx = Fx::new();
+    fx.write("page", b"one\n", false);
+    fx.commit("one");
+    fx.cfg.git = fake_git(
+        &fx,
+        "if [ ! -d locked ]; then /bin/mkdir locked && : > locked/x && /bin/chmod 500 locked; fi\n\
+         exec /usr/bin/git \"$@\"\n",
+    );
+    let (job, pinned) = fetch_unchecked(&fx);
+    assert_eq!(pinned.unwrap_err().category, "source_unavailable");
+    assert!(job.join("fetch/locked/x").exists());
+    // Let the test's own directory be cleaned up.
+    std::fs::set_permissions(
+        job.join("fetch/locked"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    // With nothing in the way the same repository is fetched, and its
+    // directory and the template are gone.
+    fx.cfg.git = "/usr/bin/git".into();
+    let (job, pinned) = fx.fetch();
+    pinned.unwrap();
+    assert!(!job.join("template").exists());
+}
+
+#[test]
+fn a_commits_own_attributes_change_nothing_of_what_is_exported() {
+    let fx = Fx::new();
+    // Committed first, with no attributes in force, so each file is in the
+    // repository exactly as written here.
+    let files: [(&str, &[u8]); 6] = [
+        ("subst.txt", b"$Format:%H$ $Format:%an$ $Format:%G?$\n"),
+        ("ignored.txt", b"left out of a release archive\n"),
+        ("encoded.txt", b"plain bytes, not UTF-16\n"),
+        ("ident.txt", b"$Id$\n"),
+        ("crlf.txt", b"one\ntwo\n"),
+        ("filtered.txt", b"as committed\n"),
+    ];
+    for (name, bytes) in files {
+        fx.write(name, bytes, false);
+    }
+    fx.commit("the files");
+    // Then the commit that is fetched asks for every one of them to be
+    // changed, left out or passed through a program on its way out.
+    let attributes = "subst.txt export-subst\n\
+        ignored.txt export-ignore\n\
+        encoded.txt working-tree-encoding=UTF-16\n\
+        ident.txt ident\n\
+        crlf.txt text eol=crlf\n\
+        filtered.txt filter=lfs\n";
+    std::fs::write(fx.remote.join(".gitattributes"), attributes).unwrap();
+    g(&fx.remote, &["add", ".gitattributes"]);
+    g(&fx.remote, &["commit", "--quiet", "-m", "attributes"]);
+    let (job, pinned) = fx.fetch();
+    pinned.unwrap();
+    for (name, bytes) in files {
+        assert_eq!(
+            std::fs::read(job.join("tree").join(name)).unwrap(),
+            bytes,
+            "{name} is exported byte for byte as committed"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(job.join("tree/.gitattributes")).unwrap(),
+        attributes
+    );
+    // What turns them off is in the repository git makes, where it
+    // outranks the commit's own file.
+    for off in [
+        "-export-ignore",
+        "-export-subst",
+        "-working-tree-encoding",
+        "-ident",
+        "-text",
+        "-eol",
+        "-filter",
+    ] {
+        assert!(
+            ATTRIBUTES.starts_with("* ") && ATTRIBUTES.contains(off),
+            "{off}"
+        );
+    }
 }

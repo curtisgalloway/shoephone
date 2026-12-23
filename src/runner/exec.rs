@@ -66,8 +66,8 @@ pub use secret::{Resolved, Secret, resolve};
 #[cfg(any(test, feature = "test-hooks"))]
 pub use source::test_hooks_git_runs;
 pub use source::{
-    FETCH_TIMEOUT_SECONDS, Pinned, SourceLimits, TREE_DIR, WORK_DIR, fetch_source,
-    source_branch_ok, source_transport, source_tree_digest,
+    MAX_SOURCE_STALL, Pinned, SourceLimits, TREE_DIR, WORK_DIR, fetch_source, fetch_timeout_ok,
+    max_fetch_timeout_seconds, source_branch_ok, source_transport, source_tree_digest,
 };
 
 use log::open_log;

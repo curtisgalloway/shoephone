@@ -522,7 +522,7 @@ const SWEEP_CAP: RawFd = 65_536;
 /// One past the highest descriptor number this process can have open now:
 /// its open-file limit, or [`SWEEP_CAP`] when the limit is higher or cannot
 /// be read.
-fn sweep_end() -> RawFd {
+pub(super) fn sweep_end() -> RawFd {
     // SAFETY: rlimit is plain data, and getrlimit only writes to it.
     let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
     // SAFETY: limit is valid for writing.

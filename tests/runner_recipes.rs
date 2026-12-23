@@ -261,6 +261,7 @@ impl Fx {
             terraform: FAKE_TERRAFORM.into(),
             plugin_dir: root.join("plugins"),
             bwrap: "/usr/bin/bwrap".into(),
+            git: "/usr/bin/git".into(),
             review_user: "shoephone-review".into(),
             terraform_user: "shoephone-terraform".into(),
             secret_command: vec![
