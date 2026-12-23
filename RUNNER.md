@@ -509,10 +509,15 @@ several recipes run at once, and a recipe runs beside a trust or an apply.
   submitted and not yet claimed is dropped, as at any restart: if it is
   approved later, the next start claims it and reports it failed with
   nothing run. A runner with no recipes does not handle the signal and is
-  ended by it, as before. Under systemd the shipped unit sends the first
+  ended by it, as before: **its Terraform command ends with it, at once,
+  and an apply that was running is reported `outcome_unknown`, so do not
+  stop, restart or reboot a Terraform-only runner while an apply is
+  running.** Under systemd the shipped unit sends the first
   signal to the runner alone (`KillMode=mixed`) and waits up to
-  `TimeoutStopSec` (15 minutes as shipped); to stop at once, send the
-  second signal with `systemctl kill --kill-whom=main shoephone-runner`.
+  `TimeoutStopSec` (15 minutes as shipped); to stop at once, start the
+  stop with `systemctl stop --no-block shoephone-runner` and then send
+  the second signal with `systemctl kill --kill-whom=main
+  shoephone-runner` (`--kill-who` before systemd 252).
   See the note on stopping in
   [Upgrading](#upgrading-a-runner-that-has-recipe-tables).
 
@@ -659,6 +664,17 @@ so a `file:///` or absolute-path remote that root or anyone else owns ends
 every request `source_fetch_failed`. Seen on Linux with a repository owned
 by root. Make `review_user` the owner of the repository's directory, or
 serve it over `https`.
+
+**Prefer an `https` remote.** A local repository owned by `review_user`
+is owned by the runner's least trusted account: the one that unpacks and
+reviews archives agents upload. Anything that can run as that user could
+then change the branch a recipe is built from, and so what the next
+request for it fetches. The approver is shown the commit and signs the
+tree's digest, but nobody reads a tree on a phone. If you do use a local
+remote, keep it where the runner's service cannot write (the shipped
+unit's `ProtectSystem=strict` does that for every path outside
+`state_dir` and `log_dir`) and where no other account can, and treat a
+change to it as a deploy.
 
 Every fetch is shallow (one commit), so git's object checks
 (`fetch.fsckObjects`) see only that commit's objects, not the
@@ -823,14 +839,29 @@ What changes for a runner that is upgraded to it:
   as it was before (the default `KillMode`, 30 s) a `systemctl stop` ended
   a running recipe `recipe_failed` / `signal` and cut off a running apply,
   which was reported `outcome_unknown`; with `KillMode=mixed` the recipe
-  and the apply both finished and the stop took about 10 s. **This changes
-  how a Terraform command is stopped too**: it no longer gets the signal,
-  so a stop waits for the step in progress. Keep `TimeoutStopSec` longer
-  than the longest recipe `timeout_minutes` and the longest apply you
-  expect; a stop, a restart or a reboot of the host can take that long.
+  and the apply both finished and the stop took about 10 s. **On a runner
+  with a recipe configured this changes how a Terraform command is
+  stopped too**: it no longer gets the signal, so a stop waits for the
+  step in progress. Keep `TimeoutStopSec` longer than the longest recipe
+  `timeout_minutes` and the longest apply you expect
+  (`terraform_timeout_minutes` is a cap on one command, 60 in the
+  example, so raise `TimeoutStopSec` if an apply can take longer than 15
+  minutes); a stop, a restart or a reboot of the host can take that long.
   When it runs out everything left is killed, and an apply still running
   is reported `outcome_unknown` at the next start. To stop at once, send
-  the second signal: `systemctl kill --kill-whom=main shoephone-runner`.
+  the second signal while the stop waits: `systemctl stop --no-block
+  shoephone-runner`, then `systemctl kill --kill-whom=main
+  shoephone-runner` (`--kill-who` before systemd 252). Measured with the
+  shipped unit: the runner was gone about 3 s after the stop began, and
+  the recipe that had been running was reported `outcome_unknown` at the
+  next start.
+  **A runner with no recipe configured is not changed by any of this.**
+  It does not handle the signal, so a stop ends it and its Terraform
+  command at once. Measured with a Terraform stand-in that traps
+  `SIGTERM`: a runner from before recipes under the old unit, this runner
+  under the old unit and this runner under the new one all did the same
+  (0 s, no chance for Terraform to act on a signal, the job
+  `outcome_unknown`). Only a runner with at least one recipe waits.
   If you installed the unit before this version, it still has the old
   settings until you copy the new file and run `systemctl daemon-reload`.
 - **Recipes now overlap, with no change to the configuration.** A runner
@@ -983,9 +1014,12 @@ names and code snippets are never copied. An error from a precondition,
 postcondition, check, variable validation or function call keeps its address
 and summary and loses its detail, because the configuration's author writes
 or steers that text. A failed apply, and every recipe
-job, report a category and addresses only. An entry that contains a resolved
-secret of 8 or more characters is dropped whole, before it is journaled or
-sent. The accepted risk: a provider can echo a value inside an error message
+job, report a category and addresses only. An entry is dropped whole,
+before it is journaled or sent, when it holds a resolved secret's whole
+value, or any one line of 8 or more characters of a secret that has
+several lines (a PEM key, say), in plain form, with backslash escapes
+(`\"`, `\\`, `\/`, `\'`, `\n`, `\r`, `\t`, `\uXXXX`) or percent-encoded.
+Other encodings (base64, hex, other escapes) are not recognized. The accepted risk: a provider can echo a value inside an error message
 that is not one of the runner's secrets, and the daemon serves job status
 without authentication, so such a value would be readable there.
 

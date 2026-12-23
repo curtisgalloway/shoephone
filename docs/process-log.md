@@ -632,3 +632,20 @@ plan's backlog, not here.
 - Fix belongs in: the plan's shape (an early Linux gate), and CI (run the
   sandbox test that needs no root).
 
+## 2026-12-23T15:40-08:00 — A general sentence written beside its own exception
+
+- Chapter: M9.
+- What happened: the systemd unit's comment said the stop behavior of a
+  runner with no recipes was "not measured". The install checklist, edited
+  in the same commit, said without qualification that a stop finishes the
+  Terraform step in progress. The review rated the second sentence high.
+  The evidence file likewise said "only documents changed since the Linux
+  run" without `git log` having been read after a merge.
+- Cost: one high and one medium finding, a measurement on the Linux host,
+  a fix commit.
+- Would have prevented it: when one document carries a caveat, search the
+  other documents changed in the same commit for the claim the caveat
+  limits; and derive "what changed since X" from `git diff X --stat`, not
+  from memory of one's own commits.
+- Fix belongs in: the agent's own practice.
+

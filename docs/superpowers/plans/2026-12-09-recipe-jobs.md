@@ -99,7 +99,7 @@ every milestone, and each milestone's evidence file says how it met them.
 | M6 | `shoephone run` and `shoephone recipes`, exit code 103, and the agent-facing docs | M4a | complete ([evidence](../../evidence/M6.md)) |
 | M7 | Several approved recipes run at once on the runner | M4b | complete ([evidence](../../evidence/M7.md)) |
 | M8 | Recipes that run from a source tree pinned by commit | M5, M7 | complete ([evidence](../../evidence/M8.md)) |
-| M9 | Final verification on Linux, and the operator-facing docs | M5, M6, M7, M8 | complete, review pending ([evidence](../../evidence/M9.md)) |
+| M9 | Final verification on Linux, and the operator-facing docs | M5, M6, M7, M8 | complete ([evidence](../../evidence/M9.md)) |
 
 ## Design coverage
 
@@ -408,29 +408,29 @@ every requirement and rollout rule has a named passing check; the
 operator documents, the example configuration and the design's "Changes
 during the build" describe what was built; the runner's systemd unit
 waits for running work at a stop. Dependencies: M5, M6, M7, M8.
-Status: **complete, review pending** (2026-12-23): every acceptance
-criterion is met and the milestone's review (`review-swarm` over the
-whole change since M1's starting revision) has not run yet. Evidence:
-[M9](../../evidence/M9.md), which holds the milestone's definition.
-Notebook: [M9](../../notebook/M9.md).
+Status: complete (2026-12-23). Evidence: [M9](../../evidence/M9.md),
+which holds the milestone's definition and its review. Notebook:
+[M9](../../notebook/M9.md).
 
 **Deployment:** a runner built from M9 or later may be deployed. One
 built from M3 to M8 should not be deployed for recipes.
 
 Limitations at completion (snapshot, M9, the commit `recipes: M9
-implementation — the Linux results, the unit's stop settings, records`):
+implementation — review fixes`):
 
 - Not shown: a real Terraform binary (a stand-in program was used), a
   physical hardware key or a phone as the approver, the daemon and the
   runner on two hosts, a second name for uid 0. → B73
 - The approver app does not handle recipes. → B1
-- The suite was run on Linux at `644d1a5`, not at the milestone's last
-  commit; what came after is documents, the systemd unit and one line of
-  text in the daemon.
+- A stop ends a Terraform-only runner at once, mid-apply, as it always
+  did; only a runner with a recipe waits. → B74
+- The Linux run was made at `644d1a5` and repeated at `a845a9b`, after
+  code changed for the review. The review's recheck and the root tests'
+  rerun at the merged head are marked PENDING in the evidence file.
+- The cross-milestone review was two reviewers, not the full swarm this
+  plan names; the orchestrating session's decision, for the operator.
 - Five daemon tests fail when the suite runs as root. → B71
 - A refused source tree's entry is not named in the runner's log. → B72
-- The shipped unit's stop behavior with no recipes configured was not
-  measured. → B51's note
 - The runner loads an approver key whose private half is public
   knowledge. → B70
 
@@ -474,7 +474,7 @@ The current obligations list.
 | B41 | Exit codes M6 chose where the plan was silent, for the operator's review: `recipe_unavailable`, `recipe_timeout_too_long` and a daemon with no recipe routes exit 3 (a missing precondition), not 30 or 23; `shoephone recipes` with nothing listed exits 1; and `recipe_failed` exits 103 whether the command started and failed or the runner stopped the run before the command started (the category and a `null` exit status tell them apart). Changing any of them later changes a shipped contract, so look before the first release that has the verbs. See the M6 evidence file's builder's calls. | M6 builder's calls | Decided by the orchestrating session, 2026-12-14, in the operator's place: keep all three as built ([evidence](../../evidence/M6.md#the-orchestrating-sessions-answers)). Open for the operator's review, not blocking. Recorded in the design's "Changes during the build" (M9) |
 | B42 | `shoephone doctor` says nothing about recipes: whether the daemon serves them and how many are listed. | M6 | optional |
 | B50 | An approved job is handed out by the daemon's poll ahead of anything queued, until it is claimed. Since M7 the runner leaves a recipe approval unclaimed while its own limit on running recipes (or its own rule against two runs of one recipe) is in the way, and for that time the daemon hands the runner no new request, a trust or an apply included. With the daemon's limits no looser than the runner's (both default to 4, and `parallel` the same on both sides) the daemon refuses such a request `busy` before anyone is asked and this cannot happen; `RUNNER.md` says to keep them so. To make it not matter, the poll could take a list of approvals the runner is holding off, and hand out queued work past them. That changes what the runner and the daemon say to each other, so it needs both mixed-version tests. | M7 builder's call | open, optional: the operator decides |
-| B51 | `contrib/systemd/shoephone-runner.service` has `TimeoutStopSec=30s` and the default `KillMode`, under which a stop signals every process of the service. Since M7 a runner with recipes waits for running recipes at the first signal, but under that unit the commands are signaled too, so a running recipe ends `recipe_failed` / `signal`. To let recipes finish, the unit needs `KillMode=mixed` and a `TimeoutStopSec` longer than the longest recipe timeout, which also changes how a Terraform command is stopped (it would no longer get the signal itself). M7 left the unit alone and described the choice in `RUNNER.md`. Decide with M9's operator documents, on the Linux host. | M7 | open, the operator's decision. M9 (2026-12-23) left the unit's settings as they were, because this row recommends neither, and wrote the choice and its cost into the unit's comments, `RUNNER.md` and the install checklist ([evidence](../../evidence/M9.md#decisions)). Decided 2026-12-23 by the orchestrating session on what was measured on Linux (evidence rows L13 and L15), for the operator's review: the unit ships `KillMode=mixed` and `TimeoutStopSec=15min`. Under the old settings a stop ended a running recipe `recipe_failed` / `signal` and cut off an apply (`outcome_unknown`); under `mixed` both finished. The cost is in the unit's comment and `RUNNER.md`: a stop or a reboot can take that long, and a second signal stops at once. Not measured: a runner with no recipes configured under the new settings. Resolved in M9 |
+| B51 | `contrib/systemd/shoephone-runner.service` has `TimeoutStopSec=30s` and the default `KillMode`, under which a stop signals every process of the service. Since M7 a runner with recipes waits for running recipes at the first signal, but under that unit the commands are signaled too, so a running recipe ends `recipe_failed` / `signal`. To let recipes finish, the unit needs `KillMode=mixed` and a `TimeoutStopSec` longer than the longest recipe timeout, which also changes how a Terraform command is stopped (it would no longer get the signal itself). M7 left the unit alone and described the choice in `RUNNER.md`. Decide with M9's operator documents, on the Linux host. | M7 | open, the operator's decision. M9 (2026-12-23) left the unit's settings as they were, because this row recommends neither, and wrote the choice and its cost into the unit's comments, `RUNNER.md` and the install checklist ([evidence](../../evidence/M9.md#decisions)). Decided 2026-12-23 by the orchestrating session on what was measured on Linux (evidence rows L13 and L15), for the operator's review: the unit ships `KillMode=mixed` and `TimeoutStopSec=15min`. Under the old settings a stop ended a running recipe `recipe_failed` / `signal` and cut off an apply (`outcome_unknown`); under `mixed` both finished. The cost is in the unit's comment and `RUNNER.md`: a stop or a reboot can take that long, and a second signal stops at once. Measured after the review: a runner with no recipes is ended at once by a stop under the old unit and the new alike (B74). Resolved in M9 |
 | B52 | Not run in M7, because the runner binary cannot run a recipe or Terraform without the sandbox and the build machine has none: a second `SIGTERM` while a recipe is running (the process must exit at once, and the next start must report that job `outcome_unknown`); a first signal while a Terraform step is in progress on the loop (the step must finish before the runner stops); and several recipes at once through bwrap as their own users. M9's Linux run must do all three. | M7 | Done in M9, 2026-12-23 ([evidence](../../evidence/M9.md#m7s-loop-b52), rows L12 to L15): the second signal and several recipes at once by root tests; a signal during a Terraform step on the test deployment, with a stand-in Terraform program (B73 for a real one). Resolved in M9 |
 | B53 | Since M7 each pass of the runner's loop asks the daemon for the status of every job it has submitted, other than the one the poll just answered about, one blocking request each. With a daemon that keeps its own rules that is none or one small request a pass. The runner's client allows 60 s for a whole request, so a daemon that accepts requests and does not answer could hold one pass for up to 16 minutes (the bound of 16 submitted jobs), where the poll alone could hold it for one; nothing is polled and no result is sent meanwhile, though running recipes go on. Give status reads a shorter limit of their own, or stop a pass's reads at the first one that times out. Raised by the first, interrupted run of M7's review and not by the second; judged by reading the code. | M7 review | open, optional |
 | B60 | Private remotes for a recipe's source. M8 resolves no credential for a fetch: a remote that carries one is refused at config load, and nothing passes a deploy key to git. The plan allows "a read-only deploy key resolved like any other runner secret", but a runner secret is resolved only after the runner has verified the approval, and a fetch happens before anyone is asked. That needs a decision: a secret resolved before approval (for the fetch only, never given to a recipe's command), written to a file only the fetching user can read and removed after. Until then only remotes anyone can read are supported. `ssh://` and `user@host:path` remotes are refused at load (the orchestrating session's decision after the review, S-F8: git's ssh would use whatever SSH files the review user happens to have, and no key is handled); a design for private remotes must cover ssh keys and host keys as well as tokens. | M8; orchestrator 2026-12-22; M8 review S-F8 | open, the operator's decision |
@@ -491,44 +491,49 @@ The current obligations list.
 | B71 | Five tests in `tests/jobs.rs` fail when the suite is run as root: `an_undone_trust_sends_no_push`, `finish_trusted_save_failure_leaves_job_claimed_and_retry_succeeds`, `finish_trusted_with_broken_ledger_is_refused`, `rollback_without_a_previous_record_removes_the_file_entry` and `finish_trusted_with_failing_ledger_rolls_the_trust_back`. Each simulates a write failure with `chmod` (a 0555 directory or a 0000 file), which root is not held by. They pass as an ordinary user, which is how CI runs them. Make them skip as root and say so, or fail the write another way. | M9, the suite as root (evidence row L2) | open, optional: test-only |
 | B72 | When a source tree is refused (`source_tree_refused`: a symbolic link, or a file name the unpacker does not take), the runner's own log says only `git archive: signal: 9 (SIGKILL)` and the category. It does not say which entry was refused or why, so an operator cannot tell what to change in the repository. Name the entry and the reason in the runner's log (never in what the daemon is told). | M9, the Linux run (evidence row L25) | open, optional |
 | B73 | What M9's verification did not show. Terraform ran as a stand-in program on the test deployment, so a real Terraform binary has not been through the sandbox as it is since the `/bin` fix, nor through a stop under the unit's new settings. The approver was a software security key, and separately a browser's virtual one: no physical hardware key and no phone approved a recipe in this milestone. The daemon and the runner were on one host, with the relying party's origin on loopback. The refusal of a recipe user that resolves to root was shown for a user whose primary group is root's, not for a second name of uid 0. Each of these is for the first real deployment to show; `contrib/runner/README.md`'s Linux checks are the place to run them. | M9 | open: to be shown at the first real deployment |
+| B74 | A runner with no recipe configured does not handle the stop signal: a `systemctl stop`, a restart or a reboot ends it at once and its Terraform command with it, and an apply that was running is reported `outcome_unknown`, which leaves real state to be checked by hand. Measured 2026-12-23 with a Terraform stand-in that traps `SIGTERM`: a runner from before recipes under the old unit, the M9 runner under the old unit and the M9 runner under the new unit (`KillMode=mixed`) all did the same (0 s, no chance for Terraform to act on a signal). Only a runner with at least one recipe installs the handler and waits. Make the first signal wait for the Terraform step in progress on every runner, recipes or not. That changes what a runner with no `[recipes]` table does, which rollout rule 2 says must stay as it was, so the decision is the operator's. Until then the documents say: do not stop, restart or reboot a Terraform-only runner while an apply is running. | M9 review (M-F2, high; M-F13) and the measurement that followed | open, **recommended next**: the operator decides |
 
 ## Next session
 
-Rewritten by the implementing session on 2026-12-23, at the end of M9's
-implementation.
+Rewritten by the implementing session on 2026-12-23, at M9's close.
 
-- Current milestone and status: M1 to M8 complete. **M9 is complete with
-  its review pending**, and that review is the next action. There is no
-  milestone after it.
-- Evidence: [M9](../../evidence/M9.md): the requirement and rollout-rule
-  tables, the Linux run (rows L1 to L32), the decisions and the open
-  items. Notebook: [M9](../../notebook/M9.md).
-- Uncommitted milestone work: none on `recipes-m9`.
-- Checks at the last commit, on the macOS build machine: `cargo fmt
-  --check` and `cargo clippy --all-targets -- -D warnings` clean;
-  `cargo test` 741 passed, 0 failed, 1 ignored; `cargo build --release`
-  succeeded. On Linux at `644d1a5`: 741 passed, 0 failed, 20 ignored as
-  an ordinary user, and the 18 root tests passed as root.
+- Current milestone and status: **M1 to M9 are complete. The plan has no
+  milestone left.**
+- Evidence: one file per milestone under `docs/evidence/`;
+  [M9](../../evidence/M9.md) has the requirement and rollout-rule tables,
+  the Linux run, and the closing review. Two lines there are marked
+  PENDING for the orchestrating session to fill in: the review's recheck,
+  and the root tests' rerun at the merged head (test files were still
+  being changed on another branch when this was written).
+- Uncommitted milestone work: none on `recipes-m9` from this session.
+- Checks at this session's last commit, on the macOS build machine:
+  `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
+  clean; `cargo test` 745 passed, 0 failed, 1 ignored; `cargo build
+  --release` succeeded. On Linux at `a845a9b`: 747 passed, 0 failed; both
+  ignored sandbox tests and the 18 root tests pass.
 - **Deployment:** the daemon and the CLI may be deployed from `main`. A
   runner built from M9 or later may be deployed; one built from M3 to M8
   should not be deployed for recipes. Installing the new systemd unit
-  changes how a stop behaves (B51).
-- Remaining work, in order:
-  1. The review: `review-swarm` over the whole change since M1's starting
-     revision, by the orchestrating session. Fix what it finds, confirm
-     with its recheck, record the artifact in the M9 evidence file's
-     "Review" section.
-  2. Then the checkpoint commit, `recipes: M9 — final verification and
-     operator docs`, with the status changed from "complete, review
-     pending" to "complete" here and in the evidence file.
-- Remaining decisions, all the operator's and none blocking: B17, B19,
-  B22, B23, B24, B30, B34, B41, B50, B60, B61, B62, B65, B66, B68, B70;
-  and two decisions made in the operator's place in M9, for review: the
-  unit's stop settings (B51) and the example configuration that lists no
-  approver.
-- Current obligations: the [backlog](#backlog). B1 lists what the
-  approver app has not seen; B32 stands in front of B4; B73 is what the
-  first real deployment should show; B21, B31, B35, B42, B53, B67, B68,
-  B69, B70, B71 and B72 are optional.
-- Read first to resume: this plan's Conventions and M9; the M9 evidence
-  file; the [notebook index](../../notebook/index.md).
+  changes how a stop behaves on a runner with a recipe (B51); a
+  Terraform-only runner is still ended at once by a stop (B74).
+- What comes next, none of it a milestone of this plan:
+  1. **B74**: make the first signal wait for the Terraform step on every
+     runner. Recommended next; the operator decides, because it changes
+     rollout rule 2.
+  2. **B1**: the approver app shows and signs a recipe scope. Until then
+     the web approve page is the approver for recipes, and B32 holds.
+  3. **B5**: the estate's own recipes, vault and service account, in the
+     operator's private infrastructure repository; B73 lists what that
+     first real deployment should show.
+- Decisions made in the operator's place in M9, for review: the unit's
+  stop settings (B51); the example configuration that lists no approver
+  (B70); the closing review's method (two reviewers across the
+  milestones, not the full swarm).
+- Remaining decisions, all the operator's: B17, B19, B22, B23, B24, B30,
+  B34, B41, B50, B60, B61, B62, B65, B66, B68, B70, B74.
+- Current obligations: the [backlog](#backlog). B32 stands in front of
+  B4; B21, B31, B35, B42, B53, B67, B68, B69, B70, B71 and B72 are
+  optional.
+- Read first for any later work on recipes: `AGENTS.md` ("Recipe jobs",
+  "Recipe rollout"); the design's "Changes during the build"; the M9
+  evidence file.

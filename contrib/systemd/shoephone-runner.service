@@ -27,32 +27,46 @@ Type=exec
 ExecStart=/usr/local/bin/shoephone-runner --config /etc/shoephone-runner/shoephone-runner.toml run
 Restart=on-failure
 RestartSec=10s
-# Stopping. KillMode=mixed sends the stop signal to the runner alone, not to
-# the commands it is running. The runner then takes no new work, lets the
-# Terraform step in progress and every running recipe finish, sends their
-# results and exits. With systemd's default (control-group) every process
-# gets the signal at once: measured on Debian 13 with this unit, a running
-# recipe ended recipe_failed / signal and a running apply was cut off and
-# reported outcome_unknown, which leaves real state to be checked by hand.
-# With mixed, both finished (ran, applied) and the stop took about 10 s.
+# Stopping.
 #
-# TimeoutStopSec is how long a stop waits before everything left is killed
-# without warning. Keep it longer than the longest recipe timeout_minutes
-# and the longest apply you expect. What it costs: `systemctl stop`,
-# `systemctl restart` and a reboot of this host can take that long. When
-# it runs out, an apply that was still running is reported outcome_unknown
-# at the next start, and a recipe likewise.
+# ONLY A RUNNER WITH AT LEAST ONE RECIPE CONFIGURED WAITS AT A STOP. A
+# runner with Terraform projects and no recipe does not handle the stop
+# signal: it is ended at once, its Terraform command with it, whatever
+# KillMode says. Measured on Debian 13 with a Terraform stand-in that traps
+# SIGTERM: a runner from before recipes with systemd's default KillMode,
+# this runner with the default, and this runner with mixed all did the
+# same: the stop took 0 s, Terraform got no chance to act on a signal, and
+# the job was reported outcome_unknown. So on a Terraform-only runner this
+# unit changes nothing, and the rule is the old one: do not stop, restart
+# or reboot it while an apply is running.
 #
-# To stop at once, send the runner a second SIGTERM:
+# With a recipe configured, KillMode=mixed sends the stop signal to the
+# runner alone, not to the commands it is running. The runner then takes no
+# new work, lets the Terraform step in progress and every running recipe
+# finish, sends their results and exits. Measured on the same host: with
+# systemd's default (control-group), where every process gets the signal,
+# a running recipe ended recipe_failed / signal and a running apply was
+# cut off and reported outcome_unknown, which leaves real state to be
+# checked by hand. With mixed, both finished (ran, applied) and the stop
+# took about 10 s.
+#
+# TimeoutStopSec is how long such a stop waits before everything left is
+# killed without warning. Keep it longer than the longest recipe
+# timeout_minutes and the longest apply you expect. The config's
+# terraform_timeout_minutes is a cap on one Terraform command (60 in the
+# example), not what an apply usually takes: if an apply here can run
+# longer than 15 minutes, raise TimeoutStopSec to cover it. What it costs:
+# `systemctl stop`, `systemctl restart` and a reboot of this host can take
+# that long. When it runs out, an apply that was still running is reported
+# outcome_unknown at the next start, and a recipe likewise.
+#
+# To stop at once while a stop is waiting, send the runner a SECOND
+# SIGTERM. The first is the stop itself, so start it without waiting:
+#   systemctl stop --no-block shoephone-runner
 #   systemctl kill --kill-whom=main shoephone-runner
-# It exits immediately; what was running is reported outcome_unknown at
-# the next start.
-#
-# A runner with no recipes configured does not handle the first signal: it
-# is ended by it at once, as it always was, and whatever Terraform command
-# it had running is then ended with it instead of being signaled itself.
-# That case was not measured; the measurements above are from a runner
-# with recipes configured.
+# (systemd before 252 spells the option --kill-who.) Measured with this
+# unit: the runner was gone about 3 s after the stop began, and the recipe
+# that had been running was reported outcome_unknown at the next start.
 KillMode=mixed
 TimeoutStopSec=15min
 UMask=0077

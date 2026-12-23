@@ -178,9 +178,14 @@ resolver. Everything else is counted and rejected. The example has no rule
 for a recipe's user, so a recipe's command reaches nothing until you add
 one: give each recipe user a `meta skuid` rule for exactly the endpoints
 that recipe needs (a DNS recipe's user reaches the DNS provider and
-nothing else). That is why each recipe names its own `user`. The review
-user also runs git for a recipe with a `source`, so it then needs a rule
-for that remote and for no other destination. Check, then load:
+nothing else), and for the resolver too when the endpoint is named by
+host and not by address. That is why each recipe names its own `user`.
+The review user also runs git for a recipe with a `source`. The example
+has one line that rejects everything that user sends, and nftables takes
+the first rule that matches, so the accept rules for the review user (the
+remote's address and port, and the resolver when the remote is named by
+host) must be written **before** that reject line, or the fetch still
+fails. Give it no other destination. Check, then load:
 
 ```bash
 nft -c -f /etc/nftables.d/shoephone-runner.conf
@@ -201,13 +206,35 @@ journalctl -u shoephone-runner -f
 Startup prints sandbox warnings on stderr; fix every one. Keep
 `ReadWritePaths=` in the unit equal to `state_dir` and `log_dir`.
 
-Read the unit's comment on stopping. As shipped (`KillMode=mixed`,
-`TimeoutStopSec=15min`) a stop signals the runner alone, which finishes
-the Terraform step in progress and any running recipes before it exits,
-so `systemctl stop`, `restart` and a reboot can take up to that long.
-Keep `TimeoutStopSec` longer than your longest recipe timeout and the
-longest apply you expect. To stop at once:
-`systemctl kill --kill-whom=main shoephone-runner`.
+Read the unit's comment on stopping. It depends on whether the runner
+has any recipe configured.
+
+- **No recipe configured (Terraform only):** the runner does not handle
+  the stop signal. A stop ends it at once and its Terraform command with
+  it, whatever the unit's `KillMode` says, and an apply that was running
+  is reported `outcome_unknown`. This is how the runner behaved before
+  recipes, and the shipped unit does not change it (measured: 0 s, the
+  same with the old unit and the new). **Do not stop, restart or reboot
+  such a runner while an apply is running.**
+- **At least one recipe configured:** as shipped (`KillMode=mixed`,
+  `TimeoutStopSec=15min`) a stop signals the runner alone, which finishes
+  the Terraform step in progress and any running recipes before it
+  exits, so `systemctl stop`, `restart` and a reboot can take up to that
+  long. Keep `TimeoutStopSec` longer than your longest recipe
+  `timeout_minutes` and the longest apply you expect;
+  `terraform_timeout_minutes` (60 in the example) is only a cap on one
+  Terraform command, so raise `TimeoutStopSec` if an apply here can take
+  longer than 15 minutes. To stop at once, start the stop without
+  waiting and then send the runner its second signal:
+
+  ```bash
+  systemctl stop --no-block shoephone-runner
+  systemctl kill --kill-whom=main shoephone-runner
+  ```
+
+  The first command is the first signal; the second alone would only
+  begin the wait. systemd before 252 spells the option `--kill-who`.
+  What was running is reported `outcome_unknown` at the next start.
 
 ## 10. First trust of a project
 
@@ -247,8 +274,9 @@ With recipes, also:
 cargo test bwrap_runs_a_recipe_from_the_verified_bytes -- --ignored
 ```
 
-which runs a recipe through the real sandbox and checks its result field,
-its environment and what the sandbox hides. A fuller set runs as root,
+which runs a recipe through the real sandbox and checks its result field
+and its environment. What the sandbox hides is checked by a fuller set
+that runs as root,
 with real drops to unprivileged users (the file's header says which users
 to create first):
 
@@ -262,8 +290,17 @@ that a `#!/bin/sh` program starts, and that git runs as the review user.
 What was shown on Linux, and what was not (a real Terraform binary, a
 physical key or phone, two hosts), is in `docs/evidence/M9.md`.
 
+Those root tests need five test accounts, one of them (`sp-gid0` by
+default) with root's group as its primary group. Do not leave them on a
+host that will hold credentials: remove all five when the run is over
+(`userdel`), the group-0 one above all, or run the tests on a disposable
+host built like the runner.
+
 For a recipe whose `source` is a local path, the repository must be owned
-by `review_user`: git refuses one that another user owns.
+by `review_user`: git refuses one that another user owns. That makes the
+runner's least trusted account the owner of what a recipe runs, so prefer
+an `https` remote; [RUNNER.md](../../RUNNER.md) has the precautions for a
+local one.
 
 The first compiles and tests the Linux-only code (the signal sender id and the
 file-descriptor binding for `bwrap`). The second runs a command in the real

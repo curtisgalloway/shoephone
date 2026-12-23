@@ -442,16 +442,19 @@ and sandbox it runs in. The agent asks for a recipe by name with
 parameter values; the approver reads the name and the exact arguments and
 signs a scope that pins the recipe's definition, the arguments, a source
 tree if the recipe builds from one, and two nonces. The secret never
-reaches the agent; only an exit status, a run time and declared, pattern
--checked result fields come back.
+reaches the agent; only an exit status, a run time and declared result
+fields, each checked against a pattern, come back.
 
 Three rules carry over from the rest of this design, and one is new.
 
 - **The agent never supplies code to anything holding credentials.** A
   recipe's command is runner configuration, deployed from the operator's
   private repository; a recipe that runs from a source tree runs one
-  commit already on a branch the forge protects, pinned by a digest the
-  approver signs.
+  commit already on the branch its configuration names, pinned by a
+  digest the approver signs. The review of that code is whatever protects
+  the branch on the forge, so the operator must name a branch the forge
+  protects: the runner fetches the branch it is told to and checks no
+  protection.
 - **The daemon holds no credential.** Recipe secrets live in a vault only
   the runner's own identity reads.
 - **Asking is one at a time.** Recipe requests share the gate with SSH

@@ -111,7 +111,8 @@ description = "Build and publish the example site from its main branch"
 program = "/usr/local/lib/shoephone-recipes/deploy-site"
 args = ["--target", "{target}"]
 user = "recipe-deploy"
-timeout_minutes = 20
+# Keep the unit's TimeoutStopSec (15 minutes as shipped) longer than this.
+timeout_minutes = 10
 source = { remote = "https://git.example.internal/team/site.git", branch = "main" }
 
 [recipes.deploy-site.params]
