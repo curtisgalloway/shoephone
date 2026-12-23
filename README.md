@@ -54,9 +54,9 @@ Deployed.
   holds the credentials agents must not have. It runs Terraform, so an
   agent can apply a change after a phone approval, and it runs
   **recipes**: named commands from its own configuration, each run once
-  per approval (both below). Recipes are built and tested in this
-  repository; whether a given release of the runner has passed its Linux
-  verification is recorded in [RUNNER.md](RUNNER.md).
+  per approval (both below). Recipes were verified on Linux on
+  2026-12-23; [RUNNER.md](RUNNER.md) says which builds may be deployed
+  and what that verification did not cover.
 - **The approver** is the iOS app
   [shoephone-app](https://github.com/curtisgalloway/shoephone-app), with its
   key in the Secure Enclave behind Face ID, or a hardware security key on the

@@ -509,7 +509,11 @@ several recipes run at once, and a recipe runs beside a trust or an apply.
   submitted and not yet claimed is dropped, as at any restart: if it is
   approved later, the next start claims it and reports it failed with
   nothing run. A runner with no recipes does not handle the signal and is
-  ended by it, as before. Under systemd, see the note on `KillMode` in
+  ended by it, as before. Under systemd the shipped unit sends the first
+  signal to the runner alone (`KillMode=mixed`) and waits up to
+  `TimeoutStopSec` (15 minutes as shipped); to stop at once, send the
+  second signal with `systemctl kill --kill-whom=main shoephone-runner`.
+  See the note on stopping in
   [Upgrading](#upgrading-a-runner-that-has-recipe-tables).
 
 - **The catalog.** At start, and whenever the answer to a poll carries the
@@ -649,6 +653,17 @@ runner resolves no credential for a fetch. Use a remote anyone on the
 runner's network may read. The branch is 1 to 200 characters of
 `[A-Za-z0-9._/-]`.
 
+**A local remote must be owned by `review_user`.** git runs as that user
+and refuses a repository another user owns ("detected dubious ownership"),
+so a `file:///` or absolute-path remote that root or anyone else owns ends
+every request `source_fetch_failed`. Seen on Linux with a repository owned
+by root. Make `review_user` the owner of the repository's directory, or
+serve it over `https`.
+
+Every fetch is shallow (one commit), so git's object checks
+(`fetch.fsckObjects`) see only that commit's objects, not the
+repository's history.
+
 These checks are stricter than what an earlier build accepted for a
 `source` table, which it parsed and never used. Before starting a new
 runner on a configuration that has one, run `check-config` with the new
@@ -719,10 +734,11 @@ directory. An older runner refuses a configuration that has
 A daemon older than this runner accepts the request but its approve page
 does not sign a scope that pins a tree, so upgrade the daemon first.
 
-**Not verified yet.** None of this has run as root, under bubblewrap or on
-Linux: git as `review_user`, the tree's ownership, and the read-only bind
-are checked in the Linux verification that also holds back every runner
-built since several recipes ran at once.
+**Verified on Linux, 2026-12-23** (`docs/evidence/M9.md`): as root, under
+bubblewrap, git ran as `review_user` with nothing inherited and left no
+child behind; the tree was root's with the recipe's user's group, readable
+and not writable by the command; `../work` was writable; a fetch over
+`https` ran and a remote that answered with a redirect was refused.
 
 ## Upgrading a runner that has recipe tables
 
@@ -768,13 +784,22 @@ before ran it once the daemon showed the job claimed.
 
 ### The version that runs several recipes at once
 
-**A runner built from the version that runs several recipes at once, or any
-later one, is not to be deployed until the Linux verification in the
-recipe plan's last milestone (M9) has passed.** That version changes the
-loop every Terraform job goes through, it was built and tested on a
-machine that cannot run the sandbox, and no test deployment was available
-when it was built. The daemon is not changed by it and may be upgraded at
-any time.
+**Which builds may be deployed.** The version that runs several recipes
+at once changed the loop every Terraform job goes through and was built
+on a machine that cannot run the sandbox, so it and every later build
+were held back until a verification on Linux. That verification passed on
+2026-12-23 (`docs/evidence/M9.md`), and found one fault on the way: the
+sandbox had no `/bin`, so a recipe whose program is a script starting
+`#!/bin/sh` could not start. **A runner built from the recipe plan's last
+milestone (M9) or later may be deployed. One built from M3 to M8 has that
+fault and should not be deployed for recipes.** The daemon may be upgraded
+at any time.
+
+What that verification did not show, so that nobody reads more into it:
+Terraform ran as a stand-in program, not a real Terraform binary; the
+approver was a software security key (and, separately, a browser's
+virtual one), not a physical hardware key or a phone; the daemon and the
+runner were on one host. The phone app does not handle recipes yet.
 
 What changes for a runner that is upgraded to it:
 
@@ -792,20 +817,22 @@ What changes for a runner that is upgraded to it:
   first `SIGTERM`; it waits for running recipes (see
   [Recipe jobs](#recipe-jobs)). If a Terraform step is in progress on the
   loop when the signal arrives, that step is finished first. The service
-  unit in `contrib/systemd/` keeps the settings it had before recipes:
-  with its default `KillMode`, systemd also signals the commands
-  themselves, so a running recipe is ended by the signal and reported
-  `recipe_failed` / `signal`, and `TimeoutStopSec=30s` ends whatever is
-  left. Under that unit a `systemctl stop` or `restart` therefore ends
-  running recipes; it does not wait for them. To let recipes finish at a
-  stop, set `KillMode=mixed` and a `TimeoutStopSec` longer than the longest
-  `timeout_minutes`. That also changes how a Terraform command is stopped:
-  it no longer gets the signal itself, so a stop waits for the Terraform
-  step in progress, up to `TimeoutStopSec`, and then kills it. The unit
-  file has both settings as comments with this trade written beside them.
-  Which one a runner should use is the operator's choice (the recipe
-  plan's backlog, B51); try either on the runner host before relying on
-  it.
+  unit in `contrib/systemd/` is set for this: `KillMode=mixed`, so that
+  systemd signals the runner alone and not the commands, and
+  `TimeoutStopSec=15min`. Measured on Linux (2026-12-23): under the unit
+  as it was before (the default `KillMode`, 30 s) a `systemctl stop` ended
+  a running recipe `recipe_failed` / `signal` and cut off a running apply,
+  which was reported `outcome_unknown`; with `KillMode=mixed` the recipe
+  and the apply both finished and the stop took about 10 s. **This changes
+  how a Terraform command is stopped too**: it no longer gets the signal,
+  so a stop waits for the step in progress. Keep `TimeoutStopSec` longer
+  than the longest recipe `timeout_minutes` and the longest apply you
+  expect; a stop, a restart or a reboot of the host can take that long.
+  When it runs out everything left is killed, and an apply still running
+  is reported `outcome_unknown` at the next start. To stop at once, send
+  the second signal: `systemctl kill --kill-whom=main shoephone-runner`.
+  If you installed the unit before this version, it still has the old
+  settings until you copy the new file and run `systemctl daemon-reload`.
 - **Recipes now overlap, with no change to the configuration.** A runner
   that has recipe tables used to run one job at a time. After the upgrade
   it runs up to four approved recipes at once, and a recipe's command may
@@ -820,6 +847,23 @@ What changes for a runner that is upgraded to it:
   it refuses any unknown key.
 
 ## Going back to an older runner
+
+**An older program does not start on a newer configuration.** Both the
+runner and the daemon refuse a key they do not know, so take out what the
+older build does not know before you start it. Seen on Linux (2026-12-23):
+a runner and a daemon from before recipes each refused to start with the
+recipe tables still in place (`unknown field`), and each started, with the
+open window still open and the project's trust kept, once they were
+removed.
+
+- From the runner's configuration: every `[recipes.<name>]` table,
+  `[approval]`, every `[approvers.<handle>]` table, and the top-level keys
+  `max_running_recipes` and `git`.
+- From the daemon's configuration, when the daemon goes back too: every
+  `[recipes.<name>]` table and `max_running_recipes` under `[policy]`.
+
+A build from partway through knows some of these (the steps below say
+which); removing all of them is always safe, and it turns recipes off.
 
 Do these first, in this order:
 
@@ -915,8 +959,9 @@ directory.
 ## Terraform runs
 
 Terraform runs as `terraform_user` inside bubblewrap, which sees only the
-job directory (read-write), the Terraform binary, `plugin_dir`, `/usr`, the
-`/lib` directories, and `/etc/ssl`, `/etc/pki` and `/etc/resolv.conf` where
+job directory (read-write), the Terraform binary, `plugin_dir`, `/usr`,
+`/bin`, `/sbin`, `/lib` and `/lib64` as the host has them (a link into
+`/usr` is made again as a link, a real directory is bound read-only), and `/etc/ssl`, `/etc/pki` and `/etc/resolv.conf` where
 present (a missing `/etc/ssl` or `/etc/resolv.conf` is warned about at
 startup). Its environment is only the project's values, `TF_IN_AUTOMATION`,
 `TF_INPUT`, `HOME` (the job directory), an empty `TF_CLI_CONFIG_FILE` and
@@ -950,7 +995,10 @@ What the executor does for a claimed recipe job.
 
 A recipe's command runs as the recipe's `user` inside the same bubblewrap
 sandbox, which sees only the job directory (read-write), the program, `/usr`,
-the `/lib` directories, and the same `/etc` entries as Terraform. Nothing of
+`/bin`, `/sbin`, `/lib` and `/lib64` as the host has them, and the same
+`/etc` entries as Terraform. (A runner built before the Linux verification
+of 2026-12-23 left `/bin` and `/sbin` out, so a program that is a script
+starting `#!/bin/sh` could not start in its sandbox at all.) Nothing of
 Terraform's is visible. The user is looked up when the command is launched;
 one that resolves to uid 0 or gid 0 is refused (`recipe_user_root`), and one
 that does not exist is refused (`recipe_user_unknown`).

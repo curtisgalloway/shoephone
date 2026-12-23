@@ -99,7 +99,7 @@ every milestone, and each milestone's evidence file says how it met them.
 | M6 | `shoephone run` and `shoephone recipes`, exit code 103, and the agent-facing docs | M4a | complete ([evidence](../../evidence/M6.md)) |
 | M7 | Several approved recipes run at once on the runner | M4b | complete ([evidence](../../evidence/M7.md)) |
 | M8 | Recipes that run from a source tree pinned by commit | M5, M7 | complete ([evidence](../../evidence/M8.md)) |
-| M9 | Final verification on Linux, and the operator-facing docs | M5, M6, M7, M8 | in progress: the documents are written and not yet reviewed; the Linux run and the test deployment are pending ([evidence](../../evidence/M9.md)) |
+| M9 | Final verification on Linux, and the operator-facing docs | M5, M6, M7, M8 | complete, review pending ([evidence](../../evidence/M9.md)) |
 
 ## Design coverage
 
@@ -325,9 +325,11 @@ running recipes. The daemon is not changed. Dependencies: M4b.
 Status: complete. Evidence: [M7](../../evidence/M7.md). Notebook:
 [M7](../../notebook/M7.md).
 
-**A runner built from M7 or later is not to be deployed until M9's Linux
-verification has passed** (rollout rule 5; no test deployment was
-available).
+**Deployment (updated 2026-12-23).** M7 held back every runner built
+from it until M9's Linux verification. That verification has passed: a
+runner built from M9 or later may be deployed; one built from M3 to M8
+cannot run a `#!/bin/sh` recipe and should not be deployed for recipes
+([M9 evidence](../../evidence/M9.md)).
 
 Limitations at completion (snapshot, M7, the review-fix commit
 `recipes: M7 review fixes — the limit holds, records are checked before
@@ -373,8 +375,8 @@ Dependencies: M5, M7.
 Status: complete. Evidence: [M8](../../evidence/M8.md). Notebook:
 [M8](../../notebook/M8.md).
 
-**A runner built from M7 or later is still not to be deployed until M9's
-Linux verification has passed**; M8 adds B64 to what that must cover.
+M8 added B64 to what M9's Linux verification had to cover; it was
+covered, and that verification has passed (see M7's note above).
 
 Limitations at completion (snapshot, M8, the checkpoint commit
 `recipes: M8 — recipes that run from a source tree`):
@@ -399,58 +401,38 @@ Limitations at completion (snapshot, M8, the checkpoint commit
 
 ## M9 — Final verification and operator docs
 
-**Design coverage:** all, across milestones; R9 on real hardware.
-**Dependencies:** M5, M6, M7, M8.
+Outcome: the recipe path was run on Linux as root through the real
+sandbox and on a test deployment, which found and fixed one fault (the
+sandbox had no `/bin`, so no `#!/bin/sh` recipe could start in M3 to M8);
+every requirement and rollout rule has a named passing check; the
+operator documents, the example configuration and the design's "Changes
+during the build" describe what was built; the runner's systemd unit
+waits for running work at a stop. Dependencies: M5, M6, M7, M8.
+Status: **complete, review pending** (2026-12-23): every acceptance
+criterion is met and the milestone's review (`review-swarm` over the
+whole change since M1's starting revision) has not run yet. Evidence:
+[M9](../../evidence/M9.md), which holds the milestone's definition.
+Notebook: [M9](../../notebook/M9.md).
 
-### Implementation steps
+**Deployment:** a runner built from M9 or later may be deployed. One
+built from M3 to M8 should not be deployed for recipes.
 
-1. On a Linux host: the full test suite and the real `bwrap` sandbox test,
-   extended to check that a recipe cannot read the runner's key,
-   configuration or another recipe's job directory. Reaching that host needs
-   the operator; record the result in the evidence file.
-2. One scenario by hand on a test deployment: enroll a device, copy its key
-   to the runner, run a recipe from the CLI, approve on the device.
-3. `RUNNER.md`, `README.md`, `docs/DESIGN.md`, `AGENTS.md` (the decisions
-   table, the invariants, the exit codes, the build status line, which
-   since M6 undercounts the CLI's verbs: it says five plus `trust` and
-   `apply`, and `run` and `recipes` exist), and
-   `contrib/runner/shoephone-runner.toml.example` with an invented recipe.
-4. Re-read the design against what was built; record each difference in the
-   design under "Changes during the build".
+Limitations at completion (snapshot, M9, the commit `recipes: M9
+implementation — the Linux results, the unit's stop settings, records`):
 
-### Acceptance criteria
-
-- [ ] Every requirement R1 to R13 has a passing check named in the evidence
-      file.
-- [ ] Each rollout rule has a passing check named in the evidence file,
-      including an upgrade and a rollback of both programs on the test
-      deployment with a window open and a Terraform job trusted.
-- [ ] The Linux run is recorded, or the milestone stays `blocked` with the
-      reason.
-- [ ] The docs describe what was built, and nothing in them names a real
-      host, vault or address.
-
-### Testing and review
-
-- Review method: `review-swarm` over the whole change since M1's starting
-  revision.
-
-### Evidence and findings
-
-Status: **in progress** (2026-12-23). Evidence:
-[M9](../../evidence/M9.md). Notebook: [M9](../../notebook/M9.md).
-
-- Steps 3 and 4 are implemented on `recipes-m9` and **not yet reviewed**:
-  the operator documents, the example configuration (with a test that
-  loads it), and the design's "Changes during the build".
-- Steps 1 and 2 are **pending**: the orchestrating session runs them on
-  the development VM the operator chose on 2026-12-23. The evidence file
-  lists each thing to run as a numbered row (L1 to L31) marked PENDING.
-- One thing step 1 names does not exist yet: the extension of the real
-  sandbox test (a recipe cannot read the runner's key, its configuration
-  or another recipe's job directory). Evidence row L11.
-- The milestone's review has not run.
-- **A runner built from M7 or later is still not to be deployed.**
+- Not shown: a real Terraform binary (a stand-in program was used), a
+  physical hardware key or a phone as the approver, the daemon and the
+  runner on two hosts, a second name for uid 0. → B73
+- The approver app does not handle recipes. → B1
+- The suite was run on Linux at `644d1a5`, not at the milestone's last
+  commit; what came after is documents, the systemd unit and one line of
+  text in the daemon.
+- Five daemon tests fail when the suite runs as root. → B71
+- A refused source tree's entry is not named in the runner's log. → B72
+- The shipped unit's stop behavior with no recipes configured was not
+  measured. → B51's note
+- The runner loads an approver key whose private half is public
+  knowledge. → B70
 
 ## Backlog
 
@@ -468,11 +450,11 @@ The current obligations list.
 | B8 | The runner loop treats any poll answer other than its approved job as the end of that job, and will be handed the same approved job on every poll until it claims it. M7 must replace both assumptions when the runner runs several jobs.  From the M4b recheck (N1): a job the runner declines to claim (a kind that does not fit its name) is handed to it again on every poll and holds the loop until it lapses; M7 must make such a job not hold the loop. | M1 review F1 | Done in M7, 2026-12-14 ([evidence](../../evidence/M7.md#backlog)): submitted jobs are kept by id and the daemon is asked what became of each one a poll did not answer about; a recipe approval that had to wait is claimed when there is room without being handed out again; a job whose kind does not fit its name is claimed and failed in one pass. No daemon change. What a runner-side answer cannot do is B50. Resolved in M7 |
 | B9 | M3's executor must (a) refuse a recipe whose `user` resolves to uid 0, since M2 refuses only the name `root`; (b) compile each result pattern with the anchoring compiler in `src/runner/schema.rs`, which M2 uses only to check that it compiles; and (c) run the program whose bytes were hashed. M4's claim step must call `Recipe::definition_digest` again and compare it with the signed scope before anything runs. | M2 review F2, F3 | M3's parts (a), (b) and (c) done 2026-12-14 ([evidence](../../evidence/M3.md#backlog-b9)); `run_recipe` takes the signed digest and refuses `recipe_changed`. The independent review found (a) tested at the lookup only, not through a launch; that part of the proof is in B15. The claim step done in M4b, 2026-12-14 ([evidence](../../evidence/M4b.md#backlog)): `run_claimed_recipe` takes the definition digest again and refuses `recipe_changed` before any secret is resolved, then passes the signed digest to `run_recipe`. Test: `a_definition_changed_between_submit_and_claim_runs_nothing`. Resolved in M4b |
 | B10 | M8 must remove the `// recipes: M8 wires this` refusal in `Recipe::prepare`, which gives a recipe with a `source` no scope so that it can never be signed with `tree=none`. | M2 | Done in M8, 2026-12-22 ([evidence](../../evidence/M8.md#b10)): the refusal in `Recipe::prepare`, the refusal of a scope with a tree after the approval check, the approve page's refusal, and a fourth the entry did not name (the runner's catalog left such a recipe out). A recipe with a source can still never get a scope that says `tree=none` (`recipe_tree_missing`). Resolved in M8. Since M4b the approve page also refuses to sign a recipe scope whose `tree` is set, because it has nothing to show for one; M8 must give the page the commit id and subject to show and remove that refusal (`verifyJob` and `renderRecipe` in `assets/approve.html`) |
-| B11 | M9's "Changes during the build" must record what M2 fixed beyond the design: parameters are `string`, `number` or `bool` (no lists, no defaults); a string's choice list is spelled `one_of`; a brace in `args` is allowed only as a whole `{name}`; a recipe's `env` may not use the `LD_` or `SHOEPHONE_` prefixes; the arguments digest and canonical definition formats (see the M2 evidence file); `timeout_minutes` defaults to 10; the parameters text is `name=value` lines (M4a kept it for the wire form, in `RunBody.params`). From M3: the result descriptor is number 3; fields are reported only for exit status 0; a field written twice is dropped; the limits (16 KiB, 64 lines, 256 characters); a recipe's environment has no `PATH` or `HOME`; the program is run from a staged copy; the recipe context digest and that it is not in the scope; a resolved secret anywhere on the result descriptor drops every field; a recipe may not have a project's name; recipes need bubblewrap 0.5 or later (see the M3 evidence file's builder's calls and review table). From M4a (see its evidence file's builder's calls): the catalog is uploaded to `POST /api/runner/recipes`, carries `timeout_minutes`, is kept in memory and is asked for again with a poll response header; a recipe is refused `recipe_unavailable` until its own runner lists it; the daemon refuses a recipe that shares a project's name; the ledger and push kinds, and which ones a recipe shares with the other job kinds; the limits on a display and on a run report; `kill` does not reach a recipe request; a recipe's arguments and secret names are printable ASCII only, so a recipe cannot take a non-ASCII argument; a recipe job's failure has a closed form (parameter names on a refusal, an exit status on a failed run). From M4b (see its evidence file's builder's calls): a recipe's journal is under `state_dir/recipes/<name>/`; a runner with no recipes uploads no catalog at all; the approver is shown each secret's reference as its name; the runner's own refusal `param_not_ascii`; a literal argument and a secret reference must be printable ASCII and a description, pattern and choice readable, at load; `refused` for a fault in the request and `plan_failed` for the runner's own; the log limit of 8 MiB per recipe run; the approve page shows arguments in JSON string form, labels the description and secret names as not covered by the signature (B22), and does not sign a scope with a source tree until M8. | M2, M3, M4a, M4b | "Changes during the build" written in M9, 2026-12-23 ([evidence](../../evidence/M9.md#backlog)), in the design, from this row, the evidence files' builder's calls and `AGENTS.md`; not yet reviewed. Resolved in M9 when its review has passed |
+| B11 | M9's "Changes during the build" must record what M2 fixed beyond the design: parameters are `string`, `number` or `bool` (no lists, no defaults); a string's choice list is spelled `one_of`; a brace in `args` is allowed only as a whole `{name}`; a recipe's `env` may not use the `LD_` or `SHOEPHONE_` prefixes; the arguments digest and canonical definition formats (see the M2 evidence file); `timeout_minutes` defaults to 10; the parameters text is `name=value` lines (M4a kept it for the wire form, in `RunBody.params`). From M3: the result descriptor is number 3; fields are reported only for exit status 0; a field written twice is dropped; the limits (16 KiB, 64 lines, 256 characters); a recipe's environment has no `PATH` or `HOME`; the program is run from a staged copy; the recipe context digest and that it is not in the scope; a resolved secret anywhere on the result descriptor drops every field; a recipe may not have a project's name; recipes need bubblewrap 0.5 or later (see the M3 evidence file's builder's calls and review table). From M4a (see its evidence file's builder's calls): the catalog is uploaded to `POST /api/runner/recipes`, carries `timeout_minutes`, is kept in memory and is asked for again with a poll response header; a recipe is refused `recipe_unavailable` until its own runner lists it; the daemon refuses a recipe that shares a project's name; the ledger and push kinds, and which ones a recipe shares with the other job kinds; the limits on a display and on a run report; `kill` does not reach a recipe request; a recipe's arguments and secret names are printable ASCII only, so a recipe cannot take a non-ASCII argument; a recipe job's failure has a closed form (parameter names on a refusal, an exit status on a failed run). From M4b (see its evidence file's builder's calls): a recipe's journal is under `state_dir/recipes/<name>/`; a runner with no recipes uploads no catalog at all; the approver is shown each secret's reference as its name; the runner's own refusal `param_not_ascii`; a literal argument and a secret reference must be printable ASCII and a description, pattern and choice readable, at load; `refused` for a fault in the request and `plan_failed` for the runner's own; the log limit of 8 MiB per recipe run; the approve page shows arguments in JSON string form, labels the description and secret names as not covered by the signature (B22), and does not sign a scope with a source tree until M8. | M2, M3, M4a, M4b | "Changes during the build" written in M9, 2026-12-23 ([evidence](../../evidence/M9.md#backlog)), in the design, from this row, the evidence files' builder's calls and `AGENTS.md`; not yet reviewed. Extended with what the Linux run showed. Resolved in M9, subject to its review |
 | B12 | M2's closing review was a self-review by the implementing session, checked by the `review-swarm` quote checker, because that session could not start reviewers. The planned full-tier run (seven reviewers) did not happen. The operator or the orchestrator may run it over `717f9a8..cc0b12d`; M9's whole-change review covers this code in any case. | M2 review | done 2026-12-14: the orchestrator ran it over `717f9a8..bc34f04`; one low finding, fixed (evidence M2) |
 | B13 | `private_dir` in `src/runner/exec/log.rs` fails when two threads create the same log directory at once, so two jobs' first logs can end `log_unavailable`. Not reachable while the runner runs one job at a time. M7 must fix it (it is Terraform-path code) and remove the workaround in the test `several_recipes_at_once_each_get_their_own_fields`. | M3 | Done in M7, 2026-12-14 ([evidence](../../evidence/M7.md#backlog)): the calls take turns within the process; the checks a single caller sees are unchanged; the workaround is removed, and that test and a new one fail with the fix taken out. Resolved in M7 |
 | B14 | A recipe's `timeout_minutes` has no upper bound in the runner, and one longer than the daemon's claim lifetime has the daemon report `outcome_unknown` while the command still runs. M4 wires the daemon's side and must decide: refuse such a recipe, warn at `check-config`, or leave it documented in `RUNNER.md` as it is now. | M2 limitations; M3 | The daemon's side done in M4a, 2026-12-14, by the orchestrating session's decision ([evidence](../../evidence/M4a.md#backlog-b14)): a catalog entry whose `timeout_minutes` is not below `claim_ttl` is not listed, a request for it is refused `recipe_timeout_too_long`, and the daemon logs why. The runner's side done in M4b, 2026-12-14: the catalog carries `timeout_minutes` and the runner logs each `unlisted` entry with its reason. Resolved in M4b |
-| B15 | M9's Linux run must include `cargo test bwrap_runs_a_recipe_from_the_verified_bytes -- --ignored`, which has never passed anywhere, and must confirm what M3 could only build: `--perms 0555 --ro-bind-data` mounting the staged program executable at its own path (also over a file under the read-only `/usr`), descriptor 3 reaching the command through bwrap, and a recipe running as its own user as root starts it. Also, from the M3 review: `launch_recipe` reached past its not-root refusal, so that the uid 0 refusal (B9 part a) is shown through a launch and not only at the lookup (F5); and the bwrap version check for `--perms` run against the host's real bwrap, with the installed version recorded (F3). Also, from the CI failure after M3's checkpoint: through real bwrap, the command has only descriptors 0 to 3 open when the runner itself holds an inheritable one, and bwrap still receives the staged program's descriptor after the sweep. If bwrap cannot do the mount, B9 part (c) reopens. | M3 evidence, bypass list; M3 review F3, F5; M3 CI failure | open, blocks M9's completion |
+| B15 | M9's Linux run must include `cargo test bwrap_runs_a_recipe_from_the_verified_bytes -- --ignored`, which has never passed anywhere, and must confirm what M3 could only build: `--perms 0555 --ro-bind-data` mounting the staged program executable at its own path (also over a file under the read-only `/usr`), descriptor 3 reaching the command through bwrap, and a recipe running as its own user as root starts it. Also, from the M3 review: `launch_recipe` reached past its not-root refusal, so that the uid 0 refusal (B9 part a) is shown through a launch and not only at the lookup (F5); and the bwrap version check for `--perms` run against the host's real bwrap, with the installed version recorded (F3). Also, from the CI failure after M3's checkpoint: through real bwrap, the command has only descriptors 0 to 3 open when the runner itself holds an inheritable one, and bwrap still receives the staged program's descriptor after the sweep. If bwrap cannot do the mount, B9 part (c) reopens. | M3 evidence, bypass list; M3 review F3, F5; M3 CI failure | Done in M9, 2026-12-23 ([evidence](../../evidence/M9.md#m3s-sandbox-path-b15), rows L4 to L11). The ignored test failed on its first run on Linux: on a merged-`/usr` host the sandbox had no `/bin`, so no `#!/bin/sh` program could start; fixed (`3d5374f`), and it passes. The rest was shown by root tests in `tests/linux_root.rs` with bubblewrap 0.12.0, so B9 part (c) stays closed. Not done: the root refusal was shown for a user whose primary group is root's, not for a second name of uid 0 (B73). Resolved in M9 |
 | B16 | `run_streaming` in `src/runner/exec/sandbox.rs` writes a command's whole output to the log with no size cap, and its reader threads feed a channel with no bound. Terraform's output is known and bounded in practice; a recipe's is not, so a chatty or looping recipe could fill the log disk and the runner's memory for up to its timeout. Before a recipe can be reached, M4 must cap the bytes logged per recipe run (with a truncation marker in the log) and bound the reader channel, either without changing what a Terraform job gets or with a test that proves it unchanged. | M3 review F8 | Done in M4b, 2026-12-14 ([evidence](../../evidence/M4b.md#backlog)): a recipe's log keeps at most 8 MiB of one run's output with one truncation line, none of the output is kept in memory, and its reader threads feed a queue of at most 16 chunks. Terraform's entry point keeps its old limits; `terraform_output_is_logged_whole_and_kept_whatever_a_recipes_limit_is` runs 9 MiB through it and finds every byte. Resolved in M4b |
 | B17 | A Terraform command inherits any descriptor the runner process holds without close-on-exec (one handed down by whatever started the runner, or opened by a library). M3 closed this for recipe commands only, by the orchestrator's decision not to change Terraform's launch. Decide whether `command` in `src/runner/exec/sandbox.rs` should do the same sweep; it would change the path every Terraform job goes through, so it belongs with M7's loop change or M9's verification. | M3 CI failure | optional: the operator decides |
 | B18 | The executor's tests in `src/runner/exec/recipe/tests.rs` fail now and then when the library tests are run as a subset. Measured 2026-12-14 on the macOS build machine with `cargo test --lib -- server:: notify:: store:: recipe`: 9 of 24 runs failed at M3's head (`2cb5d98`, exported to a private directory) and 3 of 16 at M4a's, each time one to three of these tests, a different one each time (`a_changed_program_or_definition_runs_nothing` most often; the failing assertion seen was `run.success()`). The whole library suite passed 12 of 12 and `runner::exec::recipe` alone 8 of 8, so the project checks have not failed on it yet, but nothing says CI cannot. Not investigated: the likely cause is the test-only copy of the program being started while another test's thread holds a file open for writing across a fork. M4b works in this code and should find the cause and fix it, or serialize those tests. | M4a, found while running temporary code changes | Cause found and fixed in M4b, 2026-12-14 ([evidence](../../evidence/M4b.md#backlog-b18)). It was not the cause guessed here. On macOS the forked child crashed inside `fork` itself, in the C library's after-fork handler, when another test's thread was in the middle of the notification library's first-use setup; the system's crash reports name it, 26 of 26. Only a recipe launch forks, because it has a `pre_exec` step. In test builds on macOS that setup is now finished before the fork. Measured on the starting commit: 11 of 90 subset runs failed on an executor test before, 0 of 80 with only this change. Linux and a deployed runner are not affected. Resolved in M4b |
@@ -492,62 +474,61 @@ The current obligations list.
 | B41 | Exit codes M6 chose where the plan was silent, for the operator's review: `recipe_unavailable`, `recipe_timeout_too_long` and a daemon with no recipe routes exit 3 (a missing precondition), not 30 or 23; `shoephone recipes` with nothing listed exits 1; and `recipe_failed` exits 103 whether the command started and failed or the runner stopped the run before the command started (the category and a `null` exit status tell them apart). Changing any of them later changes a shipped contract, so look before the first release that has the verbs. See the M6 evidence file's builder's calls. | M6 builder's calls | Decided by the orchestrating session, 2026-12-14, in the operator's place: keep all three as built ([evidence](../../evidence/M6.md#the-orchestrating-sessions-answers)). Open for the operator's review, not blocking. Recorded in the design's "Changes during the build" (M9) |
 | B42 | `shoephone doctor` says nothing about recipes: whether the daemon serves them and how many are listed. | M6 | optional |
 | B50 | An approved job is handed out by the daemon's poll ahead of anything queued, until it is claimed. Since M7 the runner leaves a recipe approval unclaimed while its own limit on running recipes (or its own rule against two runs of one recipe) is in the way, and for that time the daemon hands the runner no new request, a trust or an apply included. With the daemon's limits no looser than the runner's (both default to 4, and `parallel` the same on both sides) the daemon refuses such a request `busy` before anyone is asked and this cannot happen; `RUNNER.md` says to keep them so. To make it not matter, the poll could take a list of approvals the runner is holding off, and hand out queued work past them. That changes what the runner and the daemon say to each other, so it needs both mixed-version tests. | M7 builder's call | open, optional: the operator decides |
-| B51 | `contrib/systemd/shoephone-runner.service` has `TimeoutStopSec=30s` and the default `KillMode`, under which a stop signals every process of the service. Since M7 a runner with recipes waits for running recipes at the first signal, but under that unit the commands are signaled too, so a running recipe ends `recipe_failed` / `signal`. To let recipes finish, the unit needs `KillMode=mixed` and a `TimeoutStopSec` longer than the longest recipe timeout, which also changes how a Terraform command is stopped (it would no longer get the signal itself). M7 left the unit alone and described the choice in `RUNNER.md`. Decide with M9's operator documents, on the Linux host. | M7 | open, the operator's decision. M9 (2026-12-23) left the unit's settings as they were, because this row recommends neither, and wrote the choice and its cost into the unit's comments, `RUNNER.md` and the install checklist ([evidence](../../evidence/M9.md#decisions)). What the decision needs from the Linux host is evidence row L15 |
-| B52 | Not run in M7, because the runner binary cannot run a recipe or Terraform without the sandbox and the build machine has none: a second `SIGTERM` while a recipe is running (the process must exit at once, and the next start must report that job `outcome_unknown`); a first signal while a Terraform step is in progress on the loop (the step must finish before the runner stops); and several recipes at once through bwrap as their own users. M9's Linux run must do all three. | M7 | open, blocks M9's completion |
+| B51 | `contrib/systemd/shoephone-runner.service` has `TimeoutStopSec=30s` and the default `KillMode`, under which a stop signals every process of the service. Since M7 a runner with recipes waits for running recipes at the first signal, but under that unit the commands are signaled too, so a running recipe ends `recipe_failed` / `signal`. To let recipes finish, the unit needs `KillMode=mixed` and a `TimeoutStopSec` longer than the longest recipe timeout, which also changes how a Terraform command is stopped (it would no longer get the signal itself). M7 left the unit alone and described the choice in `RUNNER.md`. Decide with M9's operator documents, on the Linux host. | M7 | open, the operator's decision. M9 (2026-12-23) left the unit's settings as they were, because this row recommends neither, and wrote the choice and its cost into the unit's comments, `RUNNER.md` and the install checklist ([evidence](../../evidence/M9.md#decisions)). Decided 2026-12-23 by the orchestrating session on what was measured on Linux (evidence rows L13 and L15), for the operator's review: the unit ships `KillMode=mixed` and `TimeoutStopSec=15min`. Under the old settings a stop ended a running recipe `recipe_failed` / `signal` and cut off an apply (`outcome_unknown`); under `mixed` both finished. The cost is in the unit's comment and `RUNNER.md`: a stop or a reboot can take that long, and a second signal stops at once. Not measured: a runner with no recipes configured under the new settings. Resolved in M9 |
+| B52 | Not run in M7, because the runner binary cannot run a recipe or Terraform without the sandbox and the build machine has none: a second `SIGTERM` while a recipe is running (the process must exit at once, and the next start must report that job `outcome_unknown`); a first signal while a Terraform step is in progress on the loop (the step must finish before the runner stops); and several recipes at once through bwrap as their own users. M9's Linux run must do all three. | M7 | Done in M9, 2026-12-23 ([evidence](../../evidence/M9.md#m7s-loop-b52), rows L12 to L15): the second signal and several recipes at once by root tests; a signal during a Terraform step on the test deployment, with a stand-in Terraform program (B73 for a real one). Resolved in M9 |
 | B53 | Since M7 each pass of the runner's loop asks the daemon for the status of every job it has submitted, other than the one the poll just answered about, one blocking request each. With a daemon that keeps its own rules that is none or one small request a pass. The runner's client allows 60 s for a whole request, so a daemon that accepts requests and does not answer could hold one pass for up to 16 minutes (the bound of 16 submitted jobs), where the poll alone could hold it for one; nothing is polled and no result is sent meanwhile, though running recipes go on. Give status reads a shorter limit of their own, or stop a pass's reads at the first one that times out. Raised by the first, interrupted run of M7's review and not by the second; judged by reading the code. | M7 review | open, optional |
 | B60 | Private remotes for a recipe's source. M8 resolves no credential for a fetch: a remote that carries one is refused at config load, and nothing passes a deploy key to git. The plan allows "a read-only deploy key resolved like any other runner secret", but a runner secret is resolved only after the runner has verified the approval, and a fetch happens before anyone is asked. That needs a decision: a secret resolved before approval (for the fetch only, never given to a recipe's command), written to a file only the fetching user can read and removed after. Until then only remotes anyone can read are supported. `ssh://` and `user@host:path` remotes are refused at load (the orchestrating session's decision after the review, S-F8: git's ssh would use whatever SSH files the review user happens to have, and no key is handled); a design for private remotes must cover ssh keys and host keys as well as tokens. | M8; orchestrator 2026-12-22; M8 review S-F8 | open, the operator's decision |
 | B61 | `exec::hand_over` (Terraform's: a trust job's directory to the review user, a plan's checkout to the Terraform user) changes the top directory's owner first and then walks by path, so the new owner can swap an entry for a symbolic link while root is still walking and have root change the owner of a file of its choosing. It needs a process already running as that user at that moment. M8's security check found this in the recipe's use and M8 wrote `exec::give` (descriptors only, deepest first, the top last) for recipes; the Terraform path was left alone under rollout rule 5. Replace `hand_over` with `give` on the Terraform path, with the statement-by-statement account rule 5 asks for and a Linux run as root. Related, from the same check: git for a recipe's source runs as the review user, which also parses trust archives; a process running as that user during a fetch can decide what is exported (what runs is still what was signed). A user of its own for the fetch would close that. | M8 security check, finding 1 | open, the operator's decision; M9 |
 | B62 | A source tree with a symbolic link in it is refused whole (`source_tree_refused`): the export uses the trust archive's unpacker, which takes only regular files and directories. Many repositories have a link. Decide whether a link whose target stays inside the tree may be exported (as a link, and then covered by the digest), or whether such a repository must be changed. | M8 builder's call | open, the operator's decision |
 | B63 | The export is `git archive`, which honors `export-ignore`, `export-subst` and end-of-line attributes from the commit's own `.gitattributes`: a repository could leave files out of its export, have text expanded (and with `%G` have git start a signature program), or have files re-encoded, all before anyone approved. | M8 builder's call; M8 review S-F1 | Closed in M8's review fixes, 2026-12-22 ([evidence](../../evidence/M8.md#review)): each fetch's repository gets an `info/attributes` of the runner's own, which git ranks above every `.gitattributes` in a commit and which turns those attributes off for every path, and the signature programs are set to one that does nothing. A tree is exported byte for byte as committed (`a_commits_own_attributes_change_nothing_of_what_is_exported`). What this gives up, for M9's "Changes during the build": a tree is not what a release archive of the repository would hold where those attributes are used. Resolved in M8 |
-| B64 | What M9's Linux run must do for M8, none of which has run anywhere: git as the review user (the drop, its reach into `<job dir>/fetch` through 0711 directories, and no reach into `<job dir>/tree`); the tree owned by root with the recipe's user's group, readable and not writable by that user; bwrap as the recipe's user binding that tree read-only and `work` read-write, with the working directory in the tree; a write to the tree refused and a write to `../work` allowed; `exec::give` run as root over a tree with planted links; the file-size limit and the repository watch at small values; `/usr/bin/true` present (the signature programs are set to it) and `git` at the configured path; a git command's leftover child killed and no inherited descriptor, as root with the user dropped; the test `a_fetch_directory_that_cannot_be_removed_refuses_the_job`, which skips as root, run as an ordinary user; a fetch over `https` and one refused redirect; `fetch.fsckObjects` against a real repository with long history; a recipe with a source run end to end from the CLI. | M8 | open, blocks M9's completion |
+| B64 | What M9's Linux run must do for M8, none of which has run anywhere: git as the review user (the drop, its reach into `<job dir>/fetch` through 0711 directories, and no reach into `<job dir>/tree`); the tree owned by root with the recipe's user's group, readable and not writable by that user; bwrap as the recipe's user binding that tree read-only and `work` read-write, with the working directory in the tree; a write to the tree refused and a write to `../work` allowed; `exec::give` run as root over a tree with planted links; the file-size limit and the repository watch at small values; `/usr/bin/true` present (the signature programs are set to it) and `git` at the configured path; a git command's leftover child killed and no inherited descriptor, as root with the user dropped; the test `a_fetch_directory_that_cannot_be_removed_refuses_the_job`, which skips as root, run as an ordinary user; a fetch over `https` and one refused redirect; `fetch.fsckObjects` against a real repository with long history; a recipe with a source run end to end from the CLI. | M8 | Done in M9, 2026-12-23 ([evidence](../../evidence/M9.md#m8s-source-trees-b64), rows L16 to L26). Found on the way: a local remote must be owned by the review user, or git refuses it (now in `RUNNER.md`); the runner's log does not name the entry a tree was refused for (B72). A fetch is at depth 1, so git's object checks never see a repository's history; that is the design, and `RUNNER.md` says so. Resolved in M9 |
 | B65 | A recipe with a source runs with the exported tree as its working directory, read-only, and one writable directory at `../work`. Nothing but that position tells the command where to write, and a build that writes into its own tree must copy it first. The design says the command "runs in a copy of exactly that tree"; the read-only tree is the orchestrating session's decision after M8's security check. For the operator: confirm, or ask for a writable copy made after the hash; and decide whether the command should be told the two paths (an environment variable would be outside the recipe's signed `env`). M9's "Changes during the build" must record whichever stands. | M8 security check, finding 2; M8 builder's call | open, the operator's decision |
 | B66 | The commit id and subject line the approver is shown for a recipe with a source are not tied to the signed bytes: the signed `tree` is the runner's own digest of the exported files, which a device cannot recompute and which is not a git tree id. The page labels them as the daemon's word, with B22's description and secret names. The runner's check (M5) keeps a daemon from changing what runs; nothing lets the approver check that the tree is the commit's. Decide with B22 whether a later scope version carries the commit id. | M8 | open, the operator's decision, not blocking |
 | B67 | `runner::exec::recipe::tests::a_command_that_outlives_its_timeout_is_killed_with_its_children` and `one_runs_timeout_does_not_end_a_run_beside_it` failed together once in 26 runs of the library suite on the macOS build machine during M8's implementation (2026-12-22), in a run that took 30 s where the others take 6. Each starts a command with a time limit of 1.5 s or 3 s and needs it to have written a line first. | M8; M8 review T-F7 | A likely cause was found by the review and removed, 2026-12-22 ([evidence](../../evidence/M8.md#review)): M8's test helpers ran a bare `git` with a cleared environment, which makes the standard library fork to search for it, and a fork in this test binary is what M4b found can kill or stall a child on macOS. The helpers now start git by its absolute path. Afterward the library suite ran 131 times and neither test failed in any of them. That is consistent with the cause and does not prove it: one failure in 26 would be absent from that many runs about one time in 170 by chance alone. Still worth doing, test-only: give those two tests a start signal that does not depend on a time limit. Open, optional |
 | B68 | While a recipe's source is fetched the runner's loop does nothing else, and it reads the job's state only when the fetch has returned (then it submits nothing for a job the daemon has ended). A remote that hangs therefore holds the loop for the whole of the fetch's limit even when the daemon has already given the job up: up to 140 s at the default `fetch_timeout_seconds` and 300 s at most (the setting is refused above 220 so that one fetch and export stays within half the daemon's default planning limit). To stop a fetch as soon as its job is over, read the job's state while git runs, as a Terraform plan does between steps, and kill the fetch. That needs the status read to happen on the polling thread while it waits for git, or the fetch to move to a worker. | M8 review S-F14; orchestrator 2026-12-22 | open, optional: the operator's |
 | B69 | `tests/common/mod.rs`'s `scratch` makes each integration test's directory under the system's temporary directory with a name built from the process id and the test's name, which another local user could guess and create first. Pre-existing and test-only; M8's own fixture (`tests/runner_source.rs`) uses a `tempfile` directory instead, and the shared helper was left alone so that no existing test changed. Give the helper a `tempfile` directory. | M8 review T-F1 | open, optional: test-only |
 | B70 | The runner loads any point on the P-256 curve as an approver's key (`[approvers.<handle>] public_key`), including points whose private key is public knowledge: the curve's base point (private key 1) and its small multiples. M9's first example configuration listed the base point as a placeholder, which an operator copying the file unchanged would have deployed as an approver anyone can forge; an automated security check found it, and the example now lists no approver at all (the shape is in comments, with text that is not a key). A possible hardening: refuse known-weak keys at load and in `check-config` (at least the base point; a short list of small multiples). Existing unit tests use the base point as a fixture and would need another key. Also: the comment in `tests/runner_check_config.rs` that calls the base point "nobody's" is wrong and should say it is a fixture only. | M9; automated security check; orchestrator 2026-12-23 | open, optional: the operator decides |
+| B71 | Five tests in `tests/jobs.rs` fail when the suite is run as root: `an_undone_trust_sends_no_push`, `finish_trusted_save_failure_leaves_job_claimed_and_retry_succeeds`, `finish_trusted_with_broken_ledger_is_refused`, `rollback_without_a_previous_record_removes_the_file_entry` and `finish_trusted_with_failing_ledger_rolls_the_trust_back`. Each simulates a write failure with `chmod` (a 0555 directory or a 0000 file), which root is not held by. They pass as an ordinary user, which is how CI runs them. Make them skip as root and say so, or fail the write another way. | M9, the suite as root (evidence row L2) | open, optional: test-only |
+| B72 | When a source tree is refused (`source_tree_refused`: a symbolic link, or a file name the unpacker does not take), the runner's own log says only `git archive: signal: 9 (SIGKILL)` and the category. It does not say which entry was refused or why, so an operator cannot tell what to change in the repository. Name the entry and the reason in the runner's log (never in what the daemon is told). | M9, the Linux run (evidence row L25) | open, optional |
+| B73 | What M9's verification did not show. Terraform ran as a stand-in program on the test deployment, so a real Terraform binary has not been through the sandbox as it is since the `/bin` fix, nor through a stop under the unit's new settings. The approver was a software security key, and separately a browser's virtual one: no physical hardware key and no phone approved a recipe in this milestone. The daemon and the runner were on one host, with the relying party's origin on loopback. The refusal of a recipe user that resolves to root was shown for a user whose primary group is root's, not for a second name of uid 0. Each of these is for the first real deployment to show; `contrib/runner/README.md`'s Linux checks are the place to run them. | M9 | open: to be shown at the first real deployment |
 
 ## Next session
 
-Rewritten by the implementing session on 2026-12-23, with M9 in progress.
+Rewritten by the implementing session on 2026-12-23, at the end of M9's
+implementation.
 
-- Current milestone and status: M1 to M8 complete. **M9 is in progress
-  and is the milestone to resume.** Its steps 3 and 4 (documents, example
-  configuration, the design's changes) are implemented on `recipes-m9` and
-  await review. Its steps 1 and 2 (the Linux run and the test deployment)
-  are the orchestrating session's and their results are not recorded.
-- Evidence so far: [M9](../../evidence/M9.md), which names a passing check
-  for each requirement and rollout rule and lists everything still to run
-  as rows L1 to L31, each marked PENDING. Notebook:
-  [M9](../../notebook/M9.md).
+- Current milestone and status: M1 to M8 complete. **M9 is complete with
+  its review pending**, and that review is the next action. There is no
+  milestone after it.
+- Evidence: [M9](../../evidence/M9.md): the requirement and rollout-rule
+  tables, the Linux run (rows L1 to L32), the decisions and the open
+  items. Notebook: [M9](../../notebook/M9.md).
 - Uncommitted milestone work: none on `recipes-m9`.
-- Checks at the last implementation commit, on the macOS build machine:
-  `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`
-  clean; `cargo test` 740 passed, 0 failed, 1 ignored;
-  `cargo build --release` succeeded.
+- Checks at the last commit, on the macOS build machine: `cargo fmt
+  --check` and `cargo clippy --all-targets -- -D warnings` clean;
+  `cargo test` 741 passed, 0 failed, 1 ignored; `cargo build --release`
+  succeeded. On Linux at `644d1a5`: 741 passed, 0 failed, 20 ignored as
+  an ordinary user, and the 18 root tests passed as root.
 - **Deployment:** the daemon and the CLI may be deployed from `main`. A
-  runner built from M7 or later is not to be deployed until the Linux
-  rows in the M9 evidence file are recorded as passed.
-- Remaining work for M9, in order:
-  1. Run rows L1 to L31 on the development VM and write each result into
-     the evidence file in place of PENDING. Row L11 needs test code (or a
-     hand check) that does not exist yet.
-  2. Decide, with the operator, the M9 evidence file's open items: B51
-     (the unit's stop settings), B70, the firewall example.
-  3. When the Linux run has passed, take the "not to be deployed" and
-     "Not verified yet" statements out of `RUNNER.md`, `AGENTS.md`
-     ("Recipe jobs", "Recipe source trees", "Build status") and this
-     plan's M7 and M8 notes, and write the result in.
-  4. Run the review (`review-swarm` over the whole change since M1's
-     starting revision), fix what it finds, record its artifact.
-  5. Only then the checkpoint commit, `recipes: M9 — <title>`, and the
-     milestone's entry moves into its evidence file.
-- Remaining decisions, all the operator's: B17, B19, B22, B23, B24, B30,
-  B34, B41, B50, B51, B60, B61, B62, B65, B66, B68, B70.
-- Current obligations: the [backlog](#backlog). **B15, B52 and B64 bind
-  M9's completion**; B11 is written and awaits the review. B1 lists what
-  the approver app has not seen; B32 stands in front of B4; B21, B31, B35,
-  B42, B53, B67, B68, B69 and B70 are optional.
-- Read first to resume: this plan's Conventions, Rollout rules and M9; the
-  M9 evidence file whole; the [notebook index](../../notebook/index.md)
-  and the M9 chapter.
+  runner built from M9 or later may be deployed; one built from M3 to M8
+  should not be deployed for recipes. Installing the new systemd unit
+  changes how a stop behaves (B51).
+- Remaining work, in order:
+  1. The review: `review-swarm` over the whole change since M1's starting
+     revision, by the orchestrating session. Fix what it finds, confirm
+     with its recheck, record the artifact in the M9 evidence file's
+     "Review" section.
+  2. Then the checkpoint commit, `recipes: M9 — final verification and
+     operator docs`, with the status changed from "complete, review
+     pending" to "complete" here and in the evidence file.
+- Remaining decisions, all the operator's and none blocking: B17, B19,
+  B22, B23, B24, B30, B34, B41, B50, B60, B61, B62, B65, B66, B68, B70;
+  and two decisions made in the operator's place in M9, for review: the
+  unit's stop settings (B51) and the example configuration that lists no
+  approver.
+- Current obligations: the [backlog](#backlog). B1 lists what the
+  approver app has not seen; B32 stands in front of B4; B73 is what the
+  first real deployment should show; B21, B31, B35, B42, B53, B67, B68,
+  B69, B70, B71 and B72 are optional.
+- Read first to resume: this plan's Conventions and M9; the M9 evidence
+  file; the [notebook index](../../notebook/index.md).

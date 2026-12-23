@@ -614,3 +614,21 @@ plan's backlog, not here.
   before the first edit, as the lab-notebook skill says.
 - Fix belongs in: the agent's adherence to the `lab-notebook` skill.
 
+## 2026-12-23T15:30-08:00 — The test that would have found the fault was the one never run
+
+- Chapter: M9.
+- What happened: from M3 on, the plan carried an ignored test as "has
+  never passed anywhere" and deferred it to the last milestone, five
+  milestones later. Its first run failed on a fault (no `/bin` in the
+  sandbox) that made every shell-script recipe unable to start in every
+  build in between. Each milestone's evidence said so plainly and each
+  was still closed as complete.
+- Cost: none in a deployment, because the rollout rule held the runner
+  back; five milestones built on a path that had not once run.
+- Would have prevented it: when a milestone's central path cannot run on
+  the build machine, make reaching a machine where it can a dependency of
+  that milestone, not of the last one; CI runs on Linux and could have run
+  the ignored test as the current user from M3.
+- Fix belongs in: the plan's shape (an early Linux gate), and CI (run the
+  sandbox test that needs no root).
+

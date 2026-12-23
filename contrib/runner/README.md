@@ -201,10 +201,13 @@ journalctl -u shoephone-runner -f
 Startup prints sandbox warnings on stderr; fix every one. Keep
 `ReadWritePaths=` in the unit equal to `state_dir` and `log_dir`.
 
-With recipes, read the unit's comment on stopping before the first
-`systemctl restart`: as shipped, a stop ends running recipes; the unit
-says what to change to have it wait for them, and what that costs for
-Terraform.
+Read the unit's comment on stopping. As shipped (`KillMode=mixed`,
+`TimeoutStopSec=15min`) a stop signals the runner alone, which finishes
+the Terraform step in progress and any running recipes before it exits,
+so `systemctl stop`, `restart` and a reboot can take up to that long.
+Keep `TimeoutStopSec` longer than your longest recipe timeout and the
+longest apply you expect. To stop at once:
+`systemctl kill --kill-whom=main shoephone-runner`.
 
 ## 10. First trust of a project
 
@@ -227,9 +230,11 @@ credentials may reach only their provider and approved destinations.
 
 ## 11. Verify on Linux before relying on it
 
-The runner was written on a host without Linux or bubblewrap. These checks
-have not been run and must be, on the runner host, before it holds a real
-credential:
+The runner was written on a host without Linux or bubblewrap. It was
+verified on one Linux host on 2026-12-23 (Debian 13, bubblewrap 0.12.0;
+`docs/evidence/M9.md`), which found and fixed a fault no other test had
+shown. Your host is not that host: run these on the runner host before it
+holds a real credential:
 
 ```bash
 cargo test
@@ -243,9 +248,22 @@ cargo test bwrap_runs_a_recipe_from_the_verified_bytes -- --ignored
 ```
 
 which runs a recipe through the real sandbox and checks its result field,
-its environment and what the sandbox hides. The full list of what must be
-shown on Linux before a runner with recipes is deployed, and what has been
-shown so far, is in `docs/evidence/M9.md`.
+its environment and what the sandbox hides. A fuller set runs as root,
+with real drops to unprivileged users (the file's header says which users
+to create first):
+
+```bash
+cargo test --test linux_root -- --ignored --test-threads=1
+```
+
+It checks, among other things, that a recipe's command cannot read the
+runner's key, its configuration, its state or another job's directory,
+that a `#!/bin/sh` program starts, and that git runs as the review user.
+What was shown on Linux, and what was not (a real Terraform binary, a
+physical key or phone, two hosts), is in `docs/evidence/M9.md`.
+
+For a recipe whose `source` is a local path, the repository must be owned
+by `review_user`: git refuses one that another user owns.
 
 The first compiles and tests the Linux-only code (the signal sender id and the
 file-descriptor binding for `bwrap`). The second runs a command in the real

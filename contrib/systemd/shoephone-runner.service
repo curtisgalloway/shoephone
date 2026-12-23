@@ -27,27 +27,34 @@ Type=exec
 ExecStart=/usr/local/bin/shoephone-runner --config /etc/shoephone-runner/shoephone-runner.toml run
 Restart=on-failure
 RestartSec=10s
-# Stopping. With the two settings below as shipped (KillMode at systemd's
-# default, control-group), a stop signals every process of the service at
-# once: the runner and whatever it is running. A Terraform command and a
-# recipe's command are ended by that signal, a running recipe is reported
-# recipe_failed / signal, and anything left after 30 s is killed.
+# Stopping. KillMode=mixed sends the stop signal to the runner alone, not to
+# the commands it is running. The runner then takes no new work, lets the
+# Terraform step in progress and every running recipe finish, sends their
+# results and exits. With systemd's default (control-group) every process
+# gets the signal at once: measured on Debian 13 with this unit, a running
+# recipe ended recipe_failed / signal and a running apply was cut off and
+# reported outcome_unknown, which leaves real state to be checked by hand.
+# With mixed, both finished (ran, applied) and the stop took about 10 s.
 #
-# A runner with recipes would rather wait: at the first SIGTERM it takes
-# no new work and lets running recipes finish (RUNNER.md, "Recipe jobs",
-# Stopping). To let it, replace the TimeoutStopSec line with
+# TimeoutStopSec is how long a stop waits before everything left is killed
+# without warning. Keep it longer than the longest recipe timeout_minutes
+# and the longest apply you expect. What it costs: `systemctl stop`,
+# `systemctl restart` and a reboot of this host can take that long. When
+# it runs out, an apply that was still running is reported outcome_unknown
+# at the next start, and a recipe likewise.
 #
-#   KillMode=mixed
-#   TimeoutStopSec=<longer than the longest recipe timeout_minutes>
+# To stop at once, send the runner a second SIGTERM:
+#   systemctl kill --kill-whom=main shoephone-runner
+# It exits immediately; what was running is reported outcome_unknown at
+# the next start.
 #
-# so that only the runner gets the first signal. The cost: a Terraform
-# command no longer gets the signal either, so a stop waits for the
-# Terraform step in progress, and when the time runs out everything is
-# killed without warning (an apply killed that way is reported
-# outcome_unknown at the next start). Try it on the runner host before
-# relying on it. The shipped values are the ones this unit had before
-# recipes existed; the choice is the operator's.
-TimeoutStopSec=30s
+# A runner with no recipes configured does not handle the first signal: it
+# is ended by it at once, as it always was, and whatever Terraform command
+# it had running is then ended with it instead of being signaled itself.
+# That case was not measured; the measurements above are from a runner
+# with recipes configured.
+KillMode=mixed
+TimeoutStopSec=15min
 UMask=0077
 
 ReadWritePaths=/var/lib/shoephone-runner /var/log/shoephone-runner

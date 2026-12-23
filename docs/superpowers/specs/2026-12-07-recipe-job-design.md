@@ -10,8 +10,8 @@ milestones M1 to M8 of the build plan between 2026-12-14 and 2026-12-22.
 The sections down to [Risks](#risks) are the design as approved and are
 kept as written; where the build differs, [Changes during the
 build](#changes-during-the-build) at the end says how, and that section
-wins. The final verification on Linux (the plan's M9) had not been
-recorded when that section was written. Decisions marked **(operator)** were made by the operator, on
+wins. The final verification on Linux (the plan's M9) passed on
+2026-12-23; the section's last part says what it showed. Decisions marked **(operator)** were made by the operator, on
 2026-12-07 or 2026-12-09 as the table under [Decisions made](#decisions-made)
 says; **(builder's call)** marks the author's defaults, open to change in
 review. The build plan is
@@ -530,7 +530,7 @@ already reviews trust archives.
 | "The runner therefore runs each claimed job in its own worker." | A claimed recipe runs on a thread of its own; a trust and an apply stay on the loop's thread, one at a time. Only the loop's thread talks to the daemon. A worker that panics fails its own job only. | M7 |
 | "Its journal already records every claim." | A project's journal is unchanged. A recipe job's journal and nonce record are a directory of its own, `state_dir/recipes/<name>/jobs/<job>/`, removed when the job is over. (M4b first kept one journal per recipe; a runner still reads that older file at start.) | M4b, M7 |
 | Nothing about what the runner assumes of the daemon. | The loop assumes nothing about what a poll answers: every submitted job is kept until the daemon says it is over (at most 16), a job that is running or whose result is undelivered is never acted on again whatever the daemon names, and an approval whose kind does not fit its name is claimed and failed at once. | M7 (B8) |
-| Nothing about stopping the runner. | A runner with recipes takes the first `SIGTERM` or `SIGINT` as "take no new work and wait for running recipes", and warns at the stop when recipe job records are still open; a second signal ends it, and what was running is reported `outcome_unknown` at the next start. The shipped systemd unit still signals the commands too, so the wait does not happen under it; that is the operator's decision. | M7 (B51) |
+| Nothing about stopping the runner. | A runner with recipes takes the first `SIGTERM` or `SIGINT` as "take no new work and wait for running recipes", and warns at the stop when recipe job records are still open; a second signal ends it, and what was running is reported `outcome_unknown` at the next start. The shipped systemd unit was changed in M9 to signal the runner alone (`KillMode=mixed`, 15 minutes), so the wait happens under it, for a Terraform step as well. **(orchestrator)** | M7, M9 (B51) |
 | Nothing about directories left by a project that is no longer configured. | At start the runner recovers a stray directory under `state_dir/projects/` only when it holds a journal and nothing else (what the runner itself makes for a misnamed approval); a directory with anything else in it is a project's own state and is never touched. **(review)** | M7 |
 
 ### What comes back to the agent
@@ -573,15 +573,25 @@ already reviews trust archives.
 | Nothing about withdrawing a request. | A waiting recipe request cannot be withdrawn from the CLI. | M6 (B19) |
 | Nothing about messages. | No message repeats what might be a parameter value, and text from the daemon is filtered before it is printed. `shoephone doctor` says nothing about recipes. | M6 (B42) |
 
-### What was approved and has not been shown yet
+### What the Linux verification showed, and what is still not shown
 
-Written 2026-12-23; the build plan's M9 evidence file has the current
-state.
+Written 2026-12-23; the build plan's M9 evidence file has the detail.
 
 - The real sandbox path for a recipe, git as the review user, the tree's
-  ownership and the read-only bind had run only on a machine that cannot
-  run bubblewrap and not as root. The Linux verification covers them (B15,
-  B52, B64).
+  ownership and the read-only bind ran on Linux as root (B15, B52, B64).
+  The run found one fault: the sandbox bound `/usr` and recreated only
+  `/lib` and `/lib64`, so on a host where `/bin` is a link into `/usr`
+  there was no `/bin/sh` and no recipe that is a shell script could
+  start, in every build from M3 to M8. The sandbox now has `/bin` and
+  `/sbin` as the host has them, for Terraform and for recipes alike.
+- A local source repository must be owned by the review user, or git
+  refuses it.
+- The shipped systemd unit now signals the runner alone at a stop
+  (`KillMode=mixed`) and waits 15 minutes, so that running recipes and a
+  Terraform step finish. **(orchestrator)**, on measurements, for the
+  operator's review (B51).
+- Not shown: a real Terraform binary, a physical hardware key or a phone
+  as the approver, the daemon and the runner on two hosts.
 - The approver app: the web approve page is the approver for recipes
   until the app shows and signs a recipe scope (B1).
 - The same runner-side check for `trust` and `apply` is still under
