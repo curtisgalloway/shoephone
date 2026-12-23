@@ -502,7 +502,7 @@ fn plan_steps(
             cfg,
             launch,
             job,
-            &["init", "-input=false"],
+            &["init", "-json", "-input=false"],
             resolved,
             None,
             timeout,

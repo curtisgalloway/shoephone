@@ -615,7 +615,11 @@ fn manifest_file_is_outside_checkout() {
             dir.join(PLAN_FILE).display().to_string()
         ]
     );
-    assert_eq!(calls[0].0[2..], ["-input=false".to_string()]);
+    // Without -json, init prints errors the runner cannot read.
+    assert_eq!(
+        calls[0].0[2..],
+        ["-json".to_string(), "-input=false".to_string()]
+    );
 
     // The returned plan is the root-only copy, identical to what plan wrote.
     let copy = fx.path("state/projects/web/plans/7.tfplan");

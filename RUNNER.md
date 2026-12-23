@@ -1009,10 +1009,13 @@ Full output goes to `log_dir/<project>/<job>.log` (0600, directories 0700),
 which only the operator reads; logs older than `log_days` are pruned at
 startup.
 
-**What leaves the runner about a failure.** For a failed `terraform plan`,
-`init` or `show` (the job ends `plan_failed`), the runner also reports the
+**What leaves the runner about a failure.** For a failed `terraform init`
+or `plan` (the job ends `plan_failed`), the runner also reports the
 text of Terraform's errors, so the agent need not ask the operator to read
-the log (decided 2026-12-21). Each diagnostic with severity `error` yields one
+the log (decided 2026-12-21). Both run with `-json`, which `init` accepts
+from Terraform 1.9 on; an older Terraform fails `init` with no text. A failed
+`show` reports its category only: Terraform prints the errors of `show -json`
+as plain text, which the runner does not read. Each diagnostic with severity `error` yields one
 entry, `<address>: <summary>: <detail>` with empty parts left out. Every run
 of white space becomes one space, every character outside printable ASCII
 becomes `?`, and an entry over 400 characters is cut to end in `...` within
