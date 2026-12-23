@@ -8,16 +8,16 @@
 #           systemctl enable --now shoephone-runner
 #           (contrib/runner/README.md has the users, directories and firewall.)
 #
-# The runner runs as root because it must drop to two unprivileged users
-# (review_user and terraform_user), chown job directories to them, and read
-# the secrets identity. This unit therefore cannot be as tight as
+# The runner runs as root because it must drop to unprivileged users
+# (review_user, terraform_user and each recipe's user), chown job
+# directories to them, and read the secrets identity. This unit therefore cannot be as tight as
 # shoephoned.service. What it does take away: a read-only system, a private
 # /tmp, no home directories, and every capability except the six the runner
 # and bubblewrap use. State and logs are the only writable paths; keep
 # ReadWritePaths= equal to state_dir and log_dir in the config.
 
 [Unit]
-Description=shoephone runner (Terraform with phone-approved plans)
+Description=shoephone runner (phone-approved Terraform plans and recipes)
 Documentation=https://github.com/curtisgalloway/shoephone
 After=network-online.target
 Wants=network-online.target
@@ -27,13 +27,34 @@ Type=exec
 ExecStart=/usr/local/bin/shoephone-runner --config /etc/shoephone-runner/shoephone-runner.toml run
 Restart=on-failure
 RestartSec=10s
+# Stopping. With the two settings below as shipped (KillMode at systemd's
+# default, control-group), a stop signals every process of the service at
+# once: the runner and whatever it is running. A Terraform command and a
+# recipe's command are ended by that signal, a running recipe is reported
+# recipe_failed / signal, and anything left after 30 s is killed.
+#
+# A runner with recipes would rather wait: at the first SIGTERM it takes
+# no new work and lets running recipes finish (RUNNER.md, "Recipe jobs",
+# Stopping). To let it, replace the TimeoutStopSec line with
+#
+#   KillMode=mixed
+#   TimeoutStopSec=<longer than the longest recipe timeout_minutes>
+#
+# so that only the runner gets the first signal. The cost: a Terraform
+# command no longer gets the signal either, so a stop waits for the
+# Terraform step in progress, and when the time runs out everything is
+# killed without warning (an apply killed that way is reported
+# outcome_unknown at the next start). Try it on the runner host before
+# relying on it. The shipped values are the ones this unit had before
+# recipes existed; the choice is the operator's.
 TimeoutStopSec=30s
 UMask=0077
 
 ReadWritePaths=/var/lib/shoephone-runner /var/log/shoephone-runner
 
 # Capabilities, and why each is kept:
-#   CAP_SETUID CAP_SETGID  drop to review_user and terraform_user.
+#   CAP_SETUID CAP_SETGID  drop to review_user, terraform_user and a
+#                          recipe's user.
 #   CAP_CHOWN CAP_FOWNER   hand a job directory to the worker user.
 #   CAP_DAC_OVERRIDE       read and clean up files a worker user owns.
 #   CAP_KILL               kill a worker running as another uid when its

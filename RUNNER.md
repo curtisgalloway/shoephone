@@ -4,11 +4,35 @@ SPDX-License-Identifier: Apache-2.0
 -->
 # shoephone-runner {{VERSION}}
 
-The runner is the single-purpose host that holds Terraform credentials. It
-polls the shoephone daemon for jobs, reviews the agent's bundle in a
-credential-free worker, plans and applies only what a person approved on
-their phone, and reports digests back. Full Terraform output stays on the
+The runner is the single-purpose host that holds credentials agents must
+not have: Terraform's, and the secrets of any recipe. It polls the
+shoephone daemon for jobs and does three kinds of work, each only after a
+person approved it on their phone:
+
+- a **trust**: it reviews the agent's bundle of a Terraform project in a
+  credential-free worker;
+- an **apply**: it plans at the trusted revision and applies the one saved
+  plan that was approved;
+- a **recipe**: it runs one named command from its own configuration, with
+  the secrets that command needs, after checking the approver's signature
+  itself. An agent chooses the recipe and supplies parameter values, never
+  the command.
+
+It reports digests, an exit status and declared result fields back. Full
+Terraform output, and everything a recipe's command prints, stays on the
 runner. Agents do not run it; the operator does.
+
+Where to read what: [Config](#config) for every key;
+[Approver keys](#approver-keys), [Recipe jobs](#recipe-jobs),
+[Recipes that run from a source tree](#recipes-that-run-from-a-source-tree)
+and [Recipe runs](#recipe-runs) for recipes;
+[Upgrading](#upgrading-a-runner-that-has-recipe-tables) and
+[Going back to an older runner](#going-back-to-an-older-runner) before
+changing the binary; [State](#state) for what is on disk. Installing a
+runner is `contrib/runner/README.md`. Why recipes are built this way, and
+where the build differs from the approved design, is
+`docs/superpowers/specs/2026-12-07-recipe-job-design.md` ("Changes during
+the build").
 
 ## Verbs
 
@@ -24,7 +48,13 @@ runner. Agents do not run it; the operator does.
   version.
 
 `--config` defaults to `/etc/shoephone-runner/shoephone-runner.toml`. An
-example with placeholder values is `contrib/runner/shoephone-runner.toml.example`.
+example with placeholder values is
+`contrib/runner/shoephone-runner.toml.example`: a Terraform project, the
+`[approval]` table, a plain recipe and a recipe with a `source`. It lists
+no approver device, on purpose; the tables come only from `shoephoned
+devices --export-keys` (see [Approver keys](#approver-keys)). The
+repository's tests load that file through `check-config`, so it is a
+configuration this version accepts.
 
 ### run
 
@@ -89,7 +119,9 @@ Last, a runner with a `[recipes]` table uploads its **catalog** (see
 [Recipe jobs](#recipe-jobs)). A runner with none sends nothing.
 
 The loop polls every 2 s, backing off to 30 s while the daemon cannot be
-reached, and handles one job at a time. Every request is signed with the
+reached. It does a trust or an apply itself, one at a time; a claimed
+recipe runs on a thread of its own while the loop goes on polling (see
+[Recipe jobs](#recipe-jobs)). Every request is signed with the
 runner key over a fresh nonce and the current time; a `stale_signature`
 refusal is retried with a new signature. The daemon URL must be `https://`
 (rustls with the platform verifier, so a private CA in the system trust
@@ -760,13 +792,20 @@ What changes for a runner that is upgraded to it:
   first `SIGTERM`; it waits for running recipes (see
   [Recipe jobs](#recipe-jobs)). If a Terraform step is in progress on the
   loop when the signal arrives, that step is finished first. The service
-  unit in `contrib/systemd/` is unchanged: with its default `KillMode`,
-  systemd also signals the commands themselves, so a running recipe is
-  ended by the signal and reported `recipe_failed` / `signal`, and
-  `TimeoutStopSec=30s` ends whatever is left. To let recipes finish at a
+  unit in `contrib/systemd/` keeps the settings it had before recipes:
+  with its default `KillMode`, systemd also signals the commands
+  themselves, so a running recipe is ended by the signal and reported
+  `recipe_failed` / `signal`, and `TimeoutStopSec=30s` ends whatever is
+  left. Under that unit a `systemctl stop` or `restart` therefore ends
+  running recipes; it does not wait for them. To let recipes finish at a
   stop, set `KillMode=mixed` and a `TimeoutStopSec` longer than the longest
-  `timeout_minutes`; that also changes how a Terraform command is stopped,
-  so try it on the runner host first.
+  `timeout_minutes`. That also changes how a Terraform command is stopped:
+  it no longer gets the signal itself, so a stop waits for the Terraform
+  step in progress, up to `TimeoutStopSec`, and then kills it. The unit
+  file has both settings as comments with this trade written beside them.
+  Which one a runner should use is the operator's choice (the recipe
+  plan's backlog, B51); try either on the runner host before relying on
+  it.
 - **Recipes now overlap, with no change to the configuration.** A runner
   that has recipe tables used to run one job at a time. After the upgrade
   it runs up to four approved recipes at once, and a recipe's command may

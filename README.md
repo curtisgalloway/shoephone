@@ -50,9 +50,13 @@ Deployed.
   approver devices, sends push notifications, and logs every outcome.
 - **`shoephone`**, the CLI, requests, renews and ends access, and loads
   certificates into ssh-agent.
-- **`shoephone-runner`**, a third binary, runs Terraform on a dedicated
-  host that holds the credentials, so an agent can apply a change after a
-  phone approval (see below).
+- **`shoephone-runner`**, a third binary, runs on a dedicated host that
+  holds the credentials agents must not have. It runs Terraform, so an
+  agent can apply a change after a phone approval, and it runs
+  **recipes**: named commands from its own configuration, each run once
+  per approval (both below). Recipes are built and tested in this
+  repository; whether a given release of the runner has passed its Linux
+  verification is recorded in [RUNNER.md](RUNNER.md).
 - **The approver** is the iOS app
   [shoephone-app](https://github.com/curtisgalloway/shoephone-app), with its
   key in the Secure Enclave behind Face ID, or a hardware security key on the
@@ -92,6 +96,64 @@ of credentials; the daemon holds none. See
 [RUNNER.md](RUNNER.md), the
 [design](docs/superpowers/specs/2026-10-26-plan-approval-design.md) and the
 [deployment checklist](contrib/runner/README.md).
+
+## Recipes: one named command, with its secrets, after one tap
+
+Some work needs a secret an agent must never hold: deleting a DNS record
+with the zone's token, starting a backup, publishing a site. A **recipe**
+is one such command, written into the runner's configuration by the
+operator: the program, its arguments, the secrets it receives and the
+user it runs as. An agent picks a recipe by name and supplies values for
+its declared **parameters**, each checked against a type and a pattern.
+It never supplies the command, and no shell reads any part of it.
+
+```bash
+shoephone recipes                       # what may be asked for, with parameters
+shoephone run dns-record-delete --param name=old-host --param type=A \
+    --reason "the host was retired; remove its record"
+```
+
+The phone (today: the daemon's web approve page with a hardware key; the
+app does not show recipes yet) shows the recipe's name, the exact
+arguments and which secrets the command will receive, and signs them. The
+runner then checks that signature itself, against device keys in its own
+configuration, before it resolves a secret or starts anything: the
+daemon's word that a job was approved is not enough. One approval is one
+run. The agent gets back the outcome, the exit status, the run time and
+any **result fields** the recipe declares (each matched against a
+pattern); nothing the command printed leaves the runner. A recipe may
+also name a git remote and branch as its `source`: the runner fetches the
+branch head when the request is made, the approver signs a digest of that
+exact tree, and the command runs in it.
+
+Several approved recipes may run at once, and beside one Terraform job.
+Asking stays one at a time, so the phone never shows two questions.
+
+Recipes do nothing until they are configured on both sides. On the
+daemon, name each recipe and the runner that serves it:
+
+```toml
+[recipes.dns-record-delete]
+runner = "runner-1"
+parallel = false          # true lets two runs of this recipe overlap
+```
+
+On the runner, define it and list the approver devices; see
+[RUNNER.md](RUNNER.md) ("Config", "Approver keys") and the
+[example configuration](contrib/runner/shoephone-runner.toml.example).
+Two things to know before configuring one:
+
+- The runner's check proves which bytes an enrolled device signed. It
+  does not prove what the person was shown, because the web approve page
+  is served by the daemon. Do not configure recipes on a runner whose
+  daemon is trusted less than the runner itself.
+- Each secret's reference (the name the runner's secrets command is
+  given, never the value) is shown to the approver and is readable from
+  the daemon while a request waits. Do not put anything private in a
+  reference.
+
+The [design](docs/superpowers/specs/2026-12-07-recipe-job-design.md) has
+the reasoning, and its last section lists where the build differs from it.
 
 ## Attest: approvals for other services
 
@@ -195,6 +257,7 @@ a stopgap, and the daemon lists each such device at startup.
 | `approval_ttl_minutes` | 5 | how long a planned job waits for the phone |
 | `max_plan_age_minutes` | 15 | the oldest a plan may be when it is approved or claimed |
 | `claim_ttl_minutes` | 180 | how long a claimed job may go without a result before its outcome is recorded as unknown |
+| `max_running_recipes` | 4 | how many approved recipes may be running at once; a request over it is refused `busy` before anyone is asked. Keep it no larger than the runner's own `max_running_recipes` |
 
 ### 3. Create the CA and start the service
 
@@ -209,7 +272,9 @@ journalctl -u shoephoned -f
 [systemd unit](contrib/systemd/shoephoned.service) runs as root but drops all
 capabilities, keeps the filesystem read-only outside the state directory,
 and filters system calls. A restart keeps enrolled devices, open windows, a
-pending request and any cooldown; it drops Terraform jobs in progress. To
+pending request and any cooldown; it drops Terraform and recipe jobs in
+progress, and the recipe catalogs runners sent it (it asks for those
+again). To
 close a window, use `shoephone disavow <host>`: stopping the daemon does not.
 
 ### 4. Put TLS in front
