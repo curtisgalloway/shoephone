@@ -479,6 +479,31 @@ fn bwrap_args_expose_only_job_and_plugin_dirs() {
 }
 
 #[test]
+fn the_sandbox_has_bin_and_the_library_directories_as_the_host_has_them() {
+    // A script that starts `#!/bin/sh` needs `/bin` in the sandbox. What is
+    // expected is read from this host, whatever its layout.
+    let fx = fixture();
+    let dir = fx.job_dir();
+    let args: Vec<OsString> = bwrap_args(&fx.cfg, &dir, None);
+    let has = |seq: [&std::ffi::OsStr; 3]| args.windows(3).any(|w| w == seq);
+    assert!(Path::new("/bin").exists(), "every test host has /bin");
+    for path in ["/bin", "/sbin", "/lib", "/lib64"] {
+        let link = fs::read_link(path).ok();
+        let bound = has(["--ro-bind".as_ref(), path.as_ref(), path.as_ref()]);
+        let linked = link
+            .as_ref()
+            .is_some_and(|to| has(["--symlink".as_ref(), to.as_os_str(), path.as_ref()]));
+        let present = fs::symlink_metadata(path).is_ok();
+        assert_eq!(linked, link.is_some(), "{path} is made again as a link");
+        assert_eq!(
+            bound,
+            present && link.is_none(),
+            "{path} is bound exactly when it is a real directory"
+        );
+    }
+}
+
+#[test]
 fn log_file_is_0600() {
     let mut fx = fixture();
     fx.cfg.log_dir = fx.path("fresh-logs");
