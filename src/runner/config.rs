@@ -30,6 +30,10 @@ fn default_approval_max_age_minutes() -> u32 {
     15
 }
 
+fn default_fetch_timeout_seconds() -> u32 {
+    60
+}
+
 fn default_max_running_recipes() -> u32 {
     4
 }
@@ -93,13 +97,19 @@ pub struct ResultConfig {
     pub pattern: String,
 }
 
-/// Where a recipe's source tree comes from. Parsed and checked here; nothing
-/// fetches it until source trees are built.
+/// Where a recipe's source tree comes from: the head of one branch of one
+/// git remote, fetched when a request is prepared (see
+/// `crate::runner::exec::fetch_source`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecipeSourceConfig {
     pub remote: String,
     pub branch: String,
+    /// How long the fetch of the branch head may take, in seconds, before
+    /// it is killed and the request refused. The runner's loop does nothing
+    /// else while it fetches. Default 60; 1 to 600.
+    #[serde(default = "default_fetch_timeout_seconds")]
+    pub fetch_timeout_seconds: u32,
 }
 
 /// One `[recipes.<name>]` table: a command the runner may run by name.

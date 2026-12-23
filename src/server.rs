@@ -52,7 +52,9 @@ use crate::notify::{Apns, Delivery, Notifier, Push};
 use crate::runner_auth::{self, Verifier};
 use crate::scope::{self, Action, ApplyScope, BaselineStatus, Counts, RecipeScope, TrustScope};
 use crate::store::{self, Device, EnrollCode, LedgerEntry, Store, TrustRecord};
-use crate::text::{MAX_FAILURE_ERROR_CHARS, MAX_FAILURE_ERRORS, plain_ascii, readable};
+use crate::text::{
+    MAX_FAILURE_ERROR_CHARS, MAX_FAILURE_ERRORS, commit_id, plain_ascii, readable, subject,
+};
 
 pub const PAGE: &str = include_str!("../assets/approve.html");
 
@@ -2932,6 +2934,13 @@ fn check_consistency(scope: &JobScopeWire, display: &DisplayWire) -> Result<(), 
                 .as_ref()
                 .ok_or_else(|| inconsistent("the display carries no recipe"))?;
             check_recipe_display(shown)?;
+            // A scope that pins a source tree comes with the commit to
+            // show for it, and a commit is shown for no other scope.
+            if r.tree.is_some() != shown.source.is_some() {
+                return Err(inconsistent(
+                    "a recipe display's source commit does not go with the scope's tree",
+                ));
+            }
             if crate::runner::recipe::args_digest(&shown.args) != r.args {
                 return Err(inconsistent(
                     "the arguments digest does not match the display",
@@ -3031,6 +3040,16 @@ fn check_recipe_display(shown: &RecipeDisplay) -> Result<(), Fail> {
         .any(|s| s.is_empty() || !plain_ascii(s, 256))
     {
         return Err(inconsistent("a recipe display has an unusable secret name"));
+    }
+    // The commit id and the subject line are a repository author's text,
+    // relayed by the runner, and no digest ties them to the signed bytes:
+    // hex of a fixed length and one readable line, or nothing.
+    if let Some(source) = &shown.source
+        && !(commit_id(&source.commit) && subject(&source.subject))
+    {
+        return Err(inconsistent(
+            "a recipe display has an unusable source commit",
+        ));
     }
     Ok(())
 }
@@ -4085,6 +4104,7 @@ mod tests {
             description: "Delete one DNS record in the example zone".into(),
             args: args.iter().map(|a| (*a).to_owned()).collect(),
             secrets: vec!["dns-zone-token".into()],
+            source: None,
         }
     }
 

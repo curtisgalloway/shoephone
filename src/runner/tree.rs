@@ -209,6 +209,32 @@ pub fn unpack(
     run_unpack(guarded, into, limits, start, &stop).map_err(|r| r.into_failure(limits))
 }
 
+/// [`unpack`] for a tar stream that is not gzipped and is read as it
+/// arrives, such as the output of `git archive`: the same entry rules, the
+/// same bounds on bytes written, entries and time, and the same returned
+/// modes. `limits.compressed_bytes` does not apply; every byte read is
+/// counted against the unpacked bound instead. A reader that stops
+/// answering is the caller's to end: the deadline is checked at each read,
+/// not during one.
+pub fn unpack_stream<R: Read>(
+    reader: R,
+    into: &Path,
+    limits: &Limits,
+) -> Result<BTreeMap<String, u32>, Failure> {
+    require_empty(into)?;
+    let start = Instant::now();
+    let stop = Rc::new(Cell::new(None));
+    let slack = (limits.files as u64).saturating_mul(3 * 1024) + 1024 * 1024;
+    let guarded = Guarded {
+        inner: reader,
+        seen: 0,
+        cap: limits.unpacked_bytes.saturating_add(slack),
+        deadline: start + limits.timeout,
+        stop: Rc::clone(&stop),
+    };
+    run_unpack(guarded, into, limits, start, &stop).map_err(|r| r.into_failure(limits))
+}
+
 fn require_empty(dir: &Path) -> Result<(), Failure> {
     let mut entries = fs::read_dir(dir)
         .map_err(|_| fail("archive_write_failed", "the target directory is unreadable"))?;
@@ -594,6 +620,147 @@ pub fn copy_execution_input(tree: &Tree, from: &Path, into: &Path) -> Result<(),
         let dir = make_dirs(into, parent).map_err(failed)?;
         let mut out = create_private(&dir.join(name)).map_err(failed)?;
         io::copy(&mut input, &mut out).map_err(failed)?;
+    }
+    Ok(())
+}
+
+/// The mode a directory has in a [`whole_tree`]: the file-type bits of a
+/// directory and nothing else, so no file's mode can equal it.
+pub const DIR_MODE: u32 = 0o40000;
+
+fn walk_whole(
+    root: &Path,
+    dir: &[String],
+    limits: &Limits,
+    bytes: &mut u64,
+    files: &mut BTreeMap<String, FileEntry>,
+) -> Result<(), Failure> {
+    let refused = |what: &str| fail("tree_entry_refused", what);
+    let abs = dir.iter().fold(root.to_path_buf(), |p, c| p.join(c));
+    let entries = fs::read_dir(&abs).map_err(|_| refused("a directory is unreadable"))?;
+    for e in entries {
+        let e = e.map_err(|_| refused("a directory is unreadable"))?;
+        let Ok(name) = e.file_name().into_string() else {
+            return Err(refused("a file name is not UTF-8"));
+        };
+        if name.chars().any(is_hostile_char) {
+            return Err(refused(
+                "a file name holds a control or invisible character",
+            ));
+        }
+        let mut path = dir.to_vec();
+        path.push(name);
+        let rel = path.join("/");
+        if rel.chars().count() > MAX_PATH_CHARS {
+            return Err(refused("a path is too long"));
+        }
+        if files.len() >= limits.files {
+            return Err(fail("tree_too_large", "too many entries"));
+        }
+        let meta =
+            fs::symlink_metadata(e.path()).map_err(|_| refused("an entry cannot be examined"))?;
+        let mode = meta.permissions().mode();
+        if mode & 0o7000 != 0 {
+            return Err(refused("an entry has a set-id or sticky bit"));
+        }
+        if meta.is_dir() {
+            files.insert(
+                rel,
+                FileEntry {
+                    mode: DIR_MODE,
+                    sha256: String::new(),
+                    size: 0,
+                },
+            );
+            walk_whole(root, &path, limits, bytes, files)?;
+            continue;
+        }
+        if !meta.is_file() {
+            return Err(refused("an entry is not a regular file or directory"));
+        }
+        *bytes = bytes.saturating_add(meta.len());
+        if *bytes > limits.unpacked_bytes {
+            return Err(fail("tree_too_large", "too many bytes"));
+        }
+        let mut input = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(e.path())
+            .map_err(|_| refused("a file is unreadable"))?;
+        // What is hashed is counted as it is read, so a file that grows
+        // after it was measured cannot pass the bound.
+        let mut hasher = Sha256::new();
+        let left = limits.unpacked_bytes.saturating_sub(*bytes - meta.len());
+        let read = io::copy(&mut (&mut input).take(left.saturating_add(1)), &mut hasher)
+            .map_err(|_| refused("a file is unreadable"))?;
+        if read != meta.len() {
+            return Err(refused("a file changed while it was read"));
+        }
+        files.insert(
+            rel,
+            FileEntry {
+                mode: if mode & 0o100 != 0 { 0o755 } else { 0o644 },
+                sha256: hasher
+                    .finalize()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect(),
+                size: meta.len(),
+            },
+        );
+    }
+    Ok(())
+}
+
+/// Everything under `root`, for a source tree a recipe runs in: every
+/// regular file with its content hash and its mode (normalized as
+/// [`unpack`] does it, from the owner-execute bit on disk), and every
+/// directory, as an entry of mode [`DIR_MODE`], so that an added or removed
+/// empty directory changes the [`digest`] too. Nothing is skipped, unlike
+/// [`execution_input`], which knows what Terraform reads.
+///
+/// The tree is hostile twice over: its names come from a repository, and
+/// the recipe's user owns it between the submit and the claim. Refuses
+/// `tree_entry_refused` for anything that is not a regular file or a
+/// directory (a symlink, a device, a FIFO, a socket), a set-id or sticky
+/// bit, a name that is not UTF-8 or holds a control or invisible character,
+/// or a path over [`MAX_PATH_CHARS`]; and `tree_too_large` past
+/// `limits.files` entries or `limits.unpacked_bytes` of file content. No
+/// symlink is followed.
+pub fn whole_tree(root: &Path, limits: &Limits) -> Result<Tree, Failure> {
+    let meta = fs::symlink_metadata(root)
+        .map_err(|_| fail("tree_entry_refused", "the tree is missing"))?;
+    if !meta.is_dir() {
+        return Err(fail("tree_entry_refused", "the tree is not a directory"));
+    }
+    let mut files = BTreeMap::new();
+    let mut bytes = 0u64;
+    walk_whole(root, &[], limits, &mut bytes, &mut files)?;
+    Ok(Tree {
+        root: root.to_path_buf(),
+        files,
+    })
+}
+
+/// Gives every file under `root` the owner permissions its recorded mode
+/// asks for: 0700 when `modes` says executable, else 0600. [`unpack`] and
+/// [`unpack_stream`] write every file 0600; a source tree a command runs in
+/// needs its scripts executable, and [`whole_tree`] reads the mode back
+/// from the owner-execute bit. `modes` is what the unpack returned, so
+/// every path in it is a regular file this process just created.
+pub fn apply_modes(root: &Path, modes: &BTreeMap<String, u32>) -> Result<(), Failure> {
+    for (rel, mode) in modes {
+        if mode & 0o100 == 0 {
+            continue;
+        }
+        let abs = rel.split('/').fold(root.to_path_buf(), |p, c| p.join(c));
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&abs)
+            .map_err(|_| fail("tree_entry_refused", "a file is unreadable"))?;
+        file.set_permissions(fs::Permissions::from_mode(0o700))
+            .map_err(|_| fail("tree_entry_refused", "a mode cannot be set"))?;
     }
     Ok(())
 }

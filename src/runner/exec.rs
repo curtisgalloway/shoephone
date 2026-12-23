@@ -29,6 +29,7 @@ mod log;
 mod recipe;
 mod sandbox;
 mod secret;
+mod source;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -60,6 +61,12 @@ pub use sandbox::preflight;
 pub use sandbox::test_hooks_run_without_sandbox;
 pub(crate) use secret::recipe_env_name_allowed;
 pub use secret::{Resolved, Secret, resolve};
+#[cfg(any(test, feature = "test-hooks"))]
+pub use source::test_hooks_git_runs;
+pub use source::{
+    FETCH_TIMEOUT_SECONDS, Pinned, SourceLimits, TREE_DIR, fetch_source, source_branch_ok,
+    source_transport, source_tree_digest,
+};
 
 use log::open_log;
 use sandbox::{Launch, command, launch, run_streaming};

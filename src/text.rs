@@ -56,6 +56,42 @@ pub fn printable(text: &str) -> String {
         .collect()
 }
 
+/// The most characters of a commit's subject line the approver is shown.
+pub const MAX_SUBJECT_CHARS: usize = 200;
+
+/// True for a git commit id as it is shown to the approver: lowercase hex,
+/// exactly 40 characters (SHA-1) or 64 (SHA-256). Nothing else, so the text
+/// can be shown as it is.
+pub fn commit_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// True for a commit's subject line as it is shown to the approver:
+/// [`readable`] within [`MAX_SUBJECT_CHARS`]. Empty is allowed; a commit
+/// may have no message.
+pub fn subject(text: &str) -> bool {
+    readable(text, MAX_SUBJECT_CHARS)
+}
+
+/// A commit's subject line made fit to show: the first line of `raw`, every
+/// [`unseen`] character replaced by `?`, cut to [`MAX_SUBJECT_CHARS`]
+/// characters with the last three of a cut one being `...`. The text is a
+/// repository author's, so it is hostile. What this returns always
+/// satisfies [`subject`].
+pub fn clean_subject(raw: &str) -> String {
+    let line = raw.split(['\n', '\r']).next().unwrap_or("");
+    let mut out: Vec<char> = line
+        .chars()
+        .take(MAX_SUBJECT_CHARS + 1)
+        .map(|c| if unseen(c) { '?' } else { c })
+        .collect();
+    if out.len() > MAX_SUBJECT_CHARS {
+        out.truncate(MAX_SUBJECT_CHARS - 3);
+        out.extend("...".chars());
+    }
+    out.into_iter().collect::<String>().trim().to_string()
+}
+
 /// The most Terraform error texts a failed plan carries. Shared by the
 /// runner, which cuts to it, and the daemon, which refuses more.
 pub const MAX_FAILURE_ERRORS: usize = 8;
@@ -136,6 +172,57 @@ mod tests {
             assert!(!readable(&format!("a{c}b"), 200), "{:x}", c as u32);
         }
         assert!(!unseen(' '));
+    }
+
+    #[test]
+    fn a_commit_id_is_lowercase_hex_of_a_fixed_length() {
+        assert!(commit_id(&"a1".repeat(20)));
+        assert!(commit_id(&"0f".repeat(32)));
+        for bad in [
+            String::new(),
+            "a".repeat(39),
+            "a".repeat(41),
+            "a".repeat(63),
+            "A".repeat(40),
+            "g".repeat(40),
+            format!("{} ", "a".repeat(39)),
+            format!("{}\n", "a".repeat(39)),
+            "\u{430}".repeat(20),
+        ] {
+            assert!(!commit_id(&bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_cleaned_subject_is_one_bounded_readable_line() {
+        assert_eq!(clean_subject("Fix the footer\n\nbody"), "Fix the footer");
+        assert_eq!(clean_subject(""), "");
+        assert_eq!(clean_subject("a\rb"), "a");
+        // Characters a reader cannot see become `?`, never a gap.
+        assert_eq!(
+            clean_subject("Revert\u{202e}txet\u{a0}x\u{200b}y\tz\u{1b}[2J"),
+            "Revert?txet?x?y?z?[2J"
+        );
+        let long = clean_subject(&"x".repeat(5000));
+        assert_eq!(long.chars().count(), MAX_SUBJECT_CHARS);
+        assert!(long.ends_with("..."));
+        assert_eq!(
+            clean_subject(&"y".repeat(MAX_SUBJECT_CHARS)),
+            "y".repeat(MAX_SUBJECT_CHARS)
+        );
+        for raw in [
+            "plain",
+            "\u{202e}\u{202e}",
+            &"\u{feff}".repeat(400),
+            &"\u{e9}".repeat(400),
+            "  padded  ",
+        ] {
+            let cleaned = clean_subject(raw);
+            assert!(subject(&cleaned), "{raw:?} -> {cleaned:?}");
+        }
+        assert!(!subject("a\nb"));
+        assert!(!subject(&"x".repeat(MAX_SUBJECT_CHARS + 1)));
+        assert!(subject(""));
     }
 
     #[test]

@@ -93,8 +93,8 @@ use ssh_key::PrivateKey;
 use crate::api::{
     ApplyScopeWire, ApprovalWire, CatalogBody, ClaimReply, CountsWire, DisplayWire, FailureView,
     FinishBody, JobScopeWire, MAX_CATALOG_RECIPES, MAX_RUN_FIELDS, MAX_RUN_VALUE_CHARS,
-    MAX_WARNINGS, RecipeDisplay, RecipeScopeWire, RefuseBody, RunView, RunnerJob, SubmitBody,
-    TrustScopeWire, WarningView,
+    MAX_WARNINGS, RecipeDisplay, RecipeScopeWire, RefuseBody, RunView, RunnerJob, SourceDisplay,
+    SubmitBody, TrustScopeWire, WarningView,
 };
 use crate::client::Error;
 use crate::exit::Status;
@@ -663,11 +663,8 @@ fn recipe_refusal(f: Failure) -> Failure {
 /// have or cannot run), `plan_failed` when the runner could not prepare it.
 fn recipe_stop(f: Failure) -> Stop {
     let f = recipe_refusal(f);
-    let request = f.category.starts_with("param")
-        || matches!(
-            f.category.as_str(),
-            "unknown_recipe" | "recipe_source_unsupported"
-        );
+    let request =
+        f.category.starts_with("param") || matches!(f.category.as_str(), "unknown_recipe");
     if request {
         refused_with(f)
     } else {
@@ -2781,11 +2778,48 @@ impl Runner {
             return Err(plan_failed(failure("no_approver_keys")));
         }
         let given = parse_params(j.params.as_deref().unwrap_or("")).map_err(recipe_stop)?;
-        let prepared = recipe
-            .prepare(&given, fresh_runner_nonce())
-            .map_err(recipe_stop)?;
         // The command runs in the job directory as the recipe's user.
         let owner = exec::recipe_owner(recipe).map_err(|f| plan_failed(category_only(&f)))?;
+        // A recipe with a source: the head of its branch is fetched now,
+        // on this thread, and that commit's tree exported into the job
+        // directory. The digest of what was exported goes into the scope,
+        // so the approver signs this tree and no later push changes what
+        // runs. The parameters are checked first, so a request that would
+        // be refused anyway costs no fetch; and a fetch or an export that
+        // fails ends the job `refused`, before anyone is asked. A recipe
+        // with no source does none of this and starts no git.
+        let pinned = match recipe.source() {
+            None => None,
+            Some(source) => {
+                recipe.render(&given).map_err(recipe_stop)?;
+                let limits = exec::SourceLimits::with_fetch_timeout(recipe.fetch_timeout());
+                let pinned = exec::fetch_source(
+                    &self.cfg,
+                    recipe.name(),
+                    &source.remote,
+                    &source.branch,
+                    job_dir,
+                    &limits,
+                )
+                .map_err(|f| {
+                    eprintln!(
+                        "shoephone-runner: job {}: the source of recipe {} was not fetched: {}",
+                        j.id,
+                        recipe.name(),
+                        f.category
+                    );
+                    refused_with(category_only(&f))
+                })?;
+                Some(pinned)
+            }
+        };
+        let prepared = recipe
+            .prepare_at(
+                &given,
+                fresh_runner_nonce(),
+                pinned.as_ref().map(|p| p.tree.clone()),
+            )
+            .map_err(recipe_stop)?;
         exec::hand_over(job_dir, owner).map_err(|f| plan_failed(category_only(&f)))?;
         let context = exec::recipe_context_digest(&self.cfg, recipe)
             .map_err(|f| plan_failed(category_only(&f)))?;
@@ -2813,6 +2847,10 @@ impl Runner {
                 description: recipe.description().to_string(),
                 args: prepared.args.clone(),
                 secrets: recipe.secret_names(),
+                source: pinned.map(|p| SourceDisplay {
+                    commit: p.commit,
+                    subject: p.subject,
+                }),
             }),
             ..DisplayWire::default()
         };
@@ -3161,11 +3199,32 @@ impl RecipeCtx {
             .get(&p.project)
             .ok_or_else(|| failure("unknown_recipe"))?;
         if approved.recipe != recipe.name()
-            || approved.tree.is_some()
+            || approved.tree.is_some() != recipe.source().is_some()
             || args_digest(args) != approved.args
         {
             return Err(failure("scope_mismatch"));
         }
+        // A recipe with a source runs in the tree that was exported into
+        // its job directory at the submit. That directory has belonged to
+        // the recipe's user since then, so the tree is hashed again here,
+        // before any secret is resolved, and must still have the digest the
+        // approver signed. The branch is not fetched again: what runs is
+        // the tree that was signed, whatever has been pushed since.
+        let work_dir = match &approved.tree {
+            None => p.job_dir.clone(),
+            Some(signed) => {
+                let now = exec::source_tree_digest(&p.job_dir);
+                if now.as_ref().ok() != Some(signed) {
+                    eprintln!(
+                        "shoephone-runner: job {}: not run: the source tree in its job \
+                         directory is not the tree that was approved",
+                        p.id
+                    );
+                    return Err(failure("source_tree_changed"));
+                }
+                p.job_dir.join(exec::TREE_DIR)
+            }
+        };
         // The definition is hashed again here, before any secret is
         // resolved, and once more by the executor over the very bytes it
         // runs. A recipe or a program changed since the approver signed
@@ -3186,9 +3245,11 @@ impl RecipeCtx {
         if self.test_panic == Some(TestPanic::AfterStart) {
             panic!("injected by a test, after the start was journaled");
         }
+        // The command's directory: the job directory, or the source tree
+        // in it. Only that directory is bound into the sandbox.
         let job = exec::RecipeJob {
             id: p.id,
-            dir: &p.job_dir,
+            dir: &work_dir,
         };
         let outcome = exec::run_recipe(
             &self.cfg,
@@ -3445,7 +3506,7 @@ mod tests {
             ("params_malformed", "refused"),
             ("param_not_ascii", "refused"),
             ("unknown_recipe", "refused"),
-            ("recipe_source_unsupported", "refused"),
+            ("recipe_tree_missing", "plan_failed"),
             ("recipe_program_unreadable", "plan_failed"),
             ("sandbox_unavailable", "plan_failed"),
         ] {

@@ -212,7 +212,7 @@ pub(super) fn review_command(program: &Path, job_dir: &Path, uid: u32, gid: u32)
 /// (std ignores EPERM from setgroups, so this check is what makes the drop
 /// certain): refuse to exec unless every id is the target and no
 /// supplementary group is left.
-fn verify_dropped(uid: u32, gid: u32) -> io::Result<()> {
+pub(super) fn verify_dropped(uid: u32, gid: u32) -> io::Result<()> {
     // SAFETY: these only read the process credentials, and are
     // async-signal-safe, as a pre_exec closure requires.
     let dropped = unsafe {
@@ -575,7 +575,7 @@ pub(super) fn cloexec_from(first: RawFd, end: RawFd) {
 /// done. A deployed runner needs none of this: it runs on Linux, where the
 /// sandbox is.
 #[cfg(all(target_os = "macos", any(test, feature = "test-hooks")))]
-fn settle_before_fork() {
+pub(super) fn settle_before_fork() {
     unsafe extern "C" {
         fn notify_register_check(name: *const libc::c_char, out_token: *mut libc::c_int) -> u32;
         fn notify_cancel(token: libc::c_int) -> u32;
@@ -594,7 +594,7 @@ fn settle_before_fork() {
 }
 
 #[cfg(not(all(target_os = "macos", any(test, feature = "test-hooks"))))]
-fn settle_before_fork() {}
+pub(super) fn settle_before_fork() {}
 
 /// The two descriptors a recipe's command is started with. Both must be
 /// close-on-exec and numbered above [`RESULT_FD`].
