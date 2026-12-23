@@ -63,14 +63,22 @@ origins = ["https://approve.example.internal"]
 # Minutes from the submit within which the approval must arrive.
 max_age_minutes = 15
 
-# One table per approver device, pasted from `shoephoned devices
-# --export-keys` at the daemon's console. The table's name is the device's
-# handle. THESE VALUES ARE NOT A DEVICE: the credential id is the bytes 1
-# to 8 and the key is the P-256 base point, a public constant that nobody
-# holds the private half of. Replace the whole table.
-[approvers.00000000]
-credential_id = "AQIDBAUGBwg"
-public_key = "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU"
+# One table per approver device goes here. The tables come ONLY from
+# `shoephoned devices --export-keys`, run at the daemon's console when a
+# device is enrolled; paste its output whole. Never write a key by hand
+# and never copy one from a document or an example: whoever holds the
+# private half of a listed key can approve any recipe on this runner.
+#
+# This example lists no approver on purpose. With recipes configured and
+# no approver listed the runner fails closed: `check-config` warns, and
+# every recipe job ends plan_failed / no_approver_keys before anyone is
+# asked. Terraform is served as usual.
+#
+# The shape, with placeholders that do not load:
+#
+# [approvers.<handle>]
+# credential_id = "<paste from: shoephoned devices --export-keys>"
+# public_key = "<paste from: shoephoned devices --export-keys>"
 
 # A plain recipe: one program, arguments filled from checked parameters,
 # one secret in its environment, one declared result field.

@@ -5,6 +5,8 @@
 use std::path::Path;
 use std::process::Command;
 
+use base64::Engine;
+
 /// The example config as shipped, recipes included.
 const FULL_EXAMPLE: &str = include_str!("../contrib/runner/shoephone-runner.toml.example");
 
@@ -178,11 +180,15 @@ fn check_config_says_when_recipes_have_no_approver_and_lists_the_ones_there_are(
 }
 
 /// The example config is what an operator copies, so it must load as
-/// shipped: every key the documents name, the approval tables, a plain
+/// shipped: every key the documents name, the approval table, a plain
 /// recipe and one with a source. Only the two program paths are pointed at
 /// files that exist here, because `check-config` reads each program.
+///
+/// It ships with no approver, so that nobody who copies it lists a key
+/// from a document: as shipped it loads and says that every recipe request
+/// will be refused. With a table for a key made here, it loads clean.
 #[test]
-fn the_shipped_example_config_loads_with_its_recipes_and_approver() {
+fn the_shipped_example_config_loads_with_its_recipes_and_no_approver() {
     const PROGRAMS: [&str; 2] = [
         "/usr/local/lib/shoephone-recipes/dns-record-delete",
         "/usr/local/lib/shoephone-recipes/deploy-site",
@@ -201,18 +207,26 @@ fn the_shipped_example_config_loads_with_its_recipes_and_approver() {
         "\nmax_running_recipes = ",
         "\ngit = ",
         "\n[approval]\n",
-        "\n[approvers.",
         "\nsource = { remote = ",
     ] {
         assert!(text.contains(wanted), "the example lost {wanted:?}");
     }
+    // No approver table is live in it, and no line of it holds a key: the
+    // shape is shown in comments, with text that is not a key.
+    let parsed: toml::Table = toml::from_str(FULL_EXAMPLE).unwrap();
+    assert!(!parsed.contains_key("approvers"));
+    for line in FULL_EXAMPLE.lines().filter(|l| l.contains("public_key")) {
+        assert!(
+            line.starts_with('#') && line.contains("<paste from"),
+            "{line}"
+        );
+    }
     let file = dir.path().join("r.toml");
     std::fs::write(&file, &text).unwrap();
-    let file = file.to_str().unwrap();
+    let path = file.to_str().unwrap();
 
-    let out = runner(&["--config", file, "--json", "check-config"]);
+    let out = runner(&["--config", path, "--json", "check-config"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert!(out.stderr.is_empty(), "{out:?}");
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["projects"], serde_json::json!(["example"]));
     let names: Vec<&str> = v["recipes"]
@@ -222,10 +236,37 @@ fn the_shipped_example_config_loads_with_its_recipes_and_approver() {
         .map(|r| r["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["deploy-site", "dns-record-delete"]);
-    assert_eq!(v["approvers"], serde_json::json!(["00000000"]));
+    assert_eq!(v["approvers"], serde_json::json!([]));
+    assert_eq!(v["warnings"], serde_json::json!(["no_approver_keys"]));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("no [approvers]") && err.contains("EVERY RECIPE REQUEST WILL BE REFUSED"),
+        "{err}"
+    );
+
+    // With one device listed, the key a pair made here and now, it loads
+    // with nothing to say.
+    let rng = ring::rand::SystemRandom::new();
+    let alg = &ring::signature::ECDSA_P256_SHA256_ASN1_SIGNING;
+    let pkcs8 = ring::signature::EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
+    let pair = ring::signature::EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref(), &rng).unwrap();
+    let b64 = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let mut credential_id = [0u8; 16];
+    ring::rand::SecureRandom::fill(&rng, &mut credential_id).unwrap();
+    let approver = format!(
+        "\n[approvers.testdevice]\ncredential_id = \"{}\"\npublic_key = \"{}\"\n",
+        b64(&credential_id),
+        b64(ring::signature::KeyPair::public_key(&pair).as_ref()),
+    );
+    std::fs::write(&file, text + &approver).unwrap();
+    let out = runner(&["--config", path, "--json", "check-config"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["approvers"], serde_json::json!(["testdevice"]));
     assert_eq!(v["warnings"], serde_json::json!([]));
 
-    // As shipped, with programs that are not installed here, the only
+    // As shipped, with programs that are not installed here, the
     // complaint is about a program file: every table parsed.
     let shipped = dir.path().join("shipped.toml");
     std::fs::write(&shipped, FULL_EXAMPLE).unwrap();
@@ -240,13 +281,7 @@ fn the_shipped_example_config_loads_with_its_recipes_and_approver() {
 #[test]
 fn the_terraform_only_fixture_is_the_shipped_example_without_its_recipe_keys() {
     let mut shipped: toml::Table = toml::from_str(FULL_EXAMPLE).unwrap();
-    for key in [
-        "max_running_recipes",
-        "git",
-        "approval",
-        "approvers",
-        "recipes",
-    ] {
+    for key in ["max_running_recipes", "git", "approval", "recipes"] {
         assert!(shipped.remove(key).is_some(), "the example lost {key}");
     }
     let fixture: toml::Table = toml::from_str(EXAMPLE).unwrap();
