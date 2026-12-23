@@ -80,10 +80,9 @@ impl Resolved {
         let forms = [text.to_owned(), unescape(text), percent_decode(text)];
         self.masks
             .iter()
-            .flat_map(|m| m.0.lines())
-            .map(str::trim)
-            .filter(|line| line.chars().count() >= MIN_MASK_CHARS)
-            .any(|line| forms.iter().any(|f| f.contains(line)))
+            .flat_map(|m| std::iter::once(m.0.as_str()).chain(m.0.lines().map(str::trim)))
+            .filter(|part| part.chars().count() >= MIN_MASK_CHARS)
+            .any(|part| forms.iter().any(|f| f.contains(part)))
     }
 
     /// `f` without any address or error text that [reveals](Self::reveals)

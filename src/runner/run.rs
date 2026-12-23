@@ -1628,28 +1628,43 @@ impl Runner {
         }
     }
 
+    /// Writes a result to its journal when it is known, not when its turn to
+    /// be sent comes: several results may be waiting behind one the daemon
+    /// cannot take yet, and each must survive a restart. If this fails,
+    /// [`Runner::deliver`] tries again before it sends.
+    fn journal_now(&self, u: &mut Unreported) {
+        match self.journal_result(u) {
+            Ok(()) => u.journaled = true,
+            Err(e) => eprintln!("shoephone-runner: {e}"),
+        }
+    }
+
+    fn journal_result(&self, u: &Unreported) -> Result<(), String> {
+        let f = u.body.failure.as_ref().map(|f| Failure {
+            category: f.category.clone(),
+            addresses: f.addresses.clone(),
+            detail: f.detail.clone(),
+            errors: f.errors.clone(),
+        });
+        u.record
+            .paths(&self.cfg.state_dir, &u.project, u.body.id)
+            .map_err(|e| format!("journal for job {}: {e}", u.body.id))
+            .and_then(|paths| {
+                Journal::new(&paths)
+                    .report_run(u.body.id, &u.body.result, f.as_ref(), u.body.run.as_ref())
+                    .map_err(|e| format!("journal for job {}: {e}", u.body.id))
+            })
+    }
+
     /// Delivers every unreported result, oldest first. Stops at the first
     /// transient failure; nothing new is polled until all are through.
     fn deliver(&mut self) -> Result<(), String> {
-        while let Some(u) = self.unreported.first_mut() {
+        while let Some(u) = self.unreported.first() {
             if !u.journaled {
                 // Journal first: a result sent but never written down would
                 // be lost to a crash after the send.
-                let f = u.body.failure.as_ref().map(|f| Failure {
-                    category: f.category.clone(),
-                    addresses: f.addresses.clone(),
-                    detail: f.detail.clone(),
-                    errors: f.errors.clone(),
-                });
-                let journal = u
-                    .record
-                    .paths(&self.cfg.state_dir, &u.project, u.body.id)
-                    .map(|p| Journal::new(&p))
-                    .map_err(|e| format!("journal for job {}: {e}", u.body.id))?;
-                journal
-                    .report_run(u.body.id, &u.body.result, f.as_ref(), u.body.run.as_ref())
-                    .map_err(|e| format!("journal for job {}: {e}", u.body.id))?;
-                u.journaled = true;
+                self.journal_result(u)?;
+                self.unreported[0].journaled = true;
             }
             let u = &self.unreported[0];
             let delivered = match self.send_finish(&u.body) {
@@ -1695,7 +1710,7 @@ impl Runner {
         f: Option<Failure>,
         install: bool,
     ) -> Result<(), String> {
-        self.unreported.push(Unreported {
+        let mut unreported = Unreported {
             project: project.to_string(),
             body: FinishBody {
                 id,
@@ -1707,7 +1722,9 @@ impl Runner {
             install,
             journaled: false,
             record: Record::Project,
-        });
+        };
+        self.journal_now(&mut unreported);
+        self.unreported.push(unreported);
         self.deliver()
     }
 
@@ -1721,7 +1738,7 @@ impl Runner {
         f: Option<Failure>,
         run: Option<RunView>,
     ) -> Result<(), String> {
-        self.unreported.push(Unreported {
+        let mut unreported = Unreported {
             project: recipe.to_string(),
             body: FinishBody {
                 id,
@@ -1733,7 +1750,9 @@ impl Runner {
             install: false,
             journaled: false,
             record: Record::RecipeJob,
-        });
+        };
+        self.journal_now(&mut unreported);
+        self.unreported.push(unreported);
         self.deliver()
     }
 
@@ -1742,8 +1761,7 @@ impl Runner {
 
     /// What this runner can run, as the daemon lists it for agents: names,
     /// descriptions, parameter declarations, timeouts and definition
-    /// digests. A recipe whose program cannot be read now, or that names a
-    /// source tree (which this runner cannot fetch yet), is left out, so a
+    /// digests. A recipe whose program cannot be read now is left out, so a
     /// request for it is refused before it is queued.
     fn catalog(&self) -> CatalogBody {
         let mut recipes = Vec::new();
@@ -2976,24 +2994,7 @@ impl Runner {
                 journaled: false,
                 record: Record::RecipeJob,
             };
-            // Journaled now, not when its turn to be sent comes: several
-            // results may be waiting behind one the daemon cannot take yet,
-            // and each must survive a restart. If this fails, `deliver`
-            // tries again before it sends.
-            let journaled = ProjectPaths::for_recipe_job(&self.cfg.state_dir, &recipe, id)
-                .map_err(io::Error::other)
-                .and_then(|paths| {
-                    Journal::new(&paths).report_run(
-                        id,
-                        result,
-                        f.as_ref(),
-                        unreported.body.run.as_ref(),
-                    )
-                });
-            match journaled {
-                Ok(()) => unreported.journaled = true,
-                Err(e) => eprintln!("shoephone-runner: journal for job {id}: {e}"),
-            }
+            self.journal_now(&mut unreported);
             self.unreported.push(unreported);
         }
     }
@@ -3732,6 +3733,44 @@ mod tests {
         let requests = seen.lock().unwrap().clone();
         assert_eq!(requests.len(), 2, "{requests:?}");
         assert!(requests[1].1.contains("unknown_project"), "{requests:?}");
+    }
+
+    #[test]
+    fn a_result_waiting_behind_one_that_cannot_be_sent_is_journaled_at_once() {
+        // From the closing review. The first result cannot be sent, so the
+        // second is not reached; a restart must still find it.
+        let (runner, _seen, _dir) = runner_and_double("claimed");
+        let mut cfg = RunnerConfig::clone(&runner.cfg);
+        cfg.daemon = "http://127.0.0.1:1".into();
+        let mut runner = Runner::new(cfg).unwrap();
+        let state_dir = runner.cfg.state_dir.clone();
+        runner
+            .report_recipe("rotate-logs", 1, "recipe_failed", None, None)
+            .unwrap_err();
+        runner.report("web", 2, "trusted", None, false).unwrap_err();
+        runner
+            .report_recipe("rotate-logs", 3, "recipe_failed", None, None)
+            .unwrap_err();
+        for (paths, id, result) in [
+            (
+                ProjectPaths::for_recipe_job(&state_dir, "rotate-logs", 1).unwrap(),
+                1,
+                "recipe_failed",
+            ),
+            (ProjectPaths::new(&state_dir, "web").unwrap(), 2, "trusted"),
+            (
+                ProjectPaths::for_recipe_job(&state_dir, "rotate-logs", 3).unwrap(),
+                3,
+                "recipe_failed",
+            ),
+        ] {
+            match Journal::new(&paths).unfinished().unwrap() {
+                Some(Unfinished::Reporting {
+                    job, result: kept, ..
+                }) => assert_eq!((job, kept.as_str()), (id, result)),
+                other => panic!("job {id}: {other:?}"),
+            }
+        }
     }
 
     #[test]

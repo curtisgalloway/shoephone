@@ -1112,6 +1112,8 @@ fn reveals_finds_a_line_of_a_secret_and_its_escaped_forms() {
         masks: vec![
             Secret("first-line-of-key\nsecond-line-of-key\r\nshort\n\n".into()),
             Secret("p&ss\"w<rd\\9@x".into()),
+            Secret("one\ntwo\nsix".into()),
+            Secret("  padded".into()),
         ],
         ..Resolved::default()
     };
@@ -1122,6 +1124,9 @@ fn reveals_finds_a_line_of_a_secret_and_its_escaped_forms() {
         r#"password p&ss"w<rd\9@x refused"#,
         r#"password "p&ss\"w<rd\\9@x" refused"#,
         r#"{"password":"p\u0026ss\"w\u003crd\\9@x"}"#,
+        "whole value, lines too short alone: one\ntwo\nsix",
+        r"escaped: one\ntwo\nsix",
+        "white space counts:   padded",
         "parse https://u:p%26ss%22w%3Crd%5C9%40x@db.example.internal",
         "parse https://u:p&ss%22w%3crd%5c9@x@db.example.internal",
     ] {
@@ -1129,6 +1134,7 @@ fn reveals_finds_a_line_of_a_secret_and_its_escaped_forms() {
     }
     for text in [
         "a short word",
+        "one or two of six, padded",
         "first-line-of",
         r"C:\path \u12 \ud800 \",
         "100% of %zz %4 %",
