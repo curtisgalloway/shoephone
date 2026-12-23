@@ -58,10 +58,21 @@ and never claimed) is removed. Two open records that name one job are
 reported once: with the result both hold, or `outcome_unknown` when they
 differ.
 
+Startup also reads `journal.json` in every directory under
+`state_dir/projects/` that is not one of this runner's projects, and
+reports what is open there in the same way. The runner writes such a
+journal when it claims an approved trust or apply under a name it does not
+serve as a project (see "A kind that does not fit its name" under
+[Recipe jobs](#recipe-jobs)). Nothing else in such a directory is read or
+changed, and a journal there that cannot be read is logged and passed
+over.
+
 Startup does not finish until the daemon has every one of these (it retries
 with backoff). An unreadable journal, or a job directory whose journal
 names another job, stops the runner (exit 3) until the operator checks the
-project, or the recipe's last run, by hand. Anything
+project, or the recipe's last run, by hand. The recipe records are all read
+before any is written, so a start that is refused over one of them leaves
+every recipe journal as it found it. Anything
 directly under `state_dir/recipes/` that is not a directory, and anything
 under a recipe's `jobs/` that is not a directory named by a job id, is
 logged and passed over; it does not stop the runner. With no
@@ -241,6 +252,10 @@ stdout, at most 64 KiB with one trailing newline removed, is the secret.
 Runner-supplied `variables` must not overlap the project's schema; that is
 checked when the project is trusted.
 
+`max_running_recipes`, a top-level key beside `terraform_timeout_minutes`
+(default 4; 0 is refused), is how many approved recipes this runner runs at
+once; see [Recipe jobs](#recipe-jobs).
+
 A **recipe** is a command the runner may run by name; an agent supplies only
 parameter values. The runner's loop takes recipe jobs (see
 [Recipe jobs](#recipe-jobs) and [Recipe runs](#recipe-runs)). With no
@@ -275,10 +290,8 @@ starts with `-`. A result field is `{ pattern = "..." }`.
 
 Two more tables say whose approval of a recipe the runner accepts (see
 [Approver keys](#approver-keys)). `[approval]` has `rp_id`, `origins` (a
-list, at least one), `allow_synced_credentials` (default false),
-`max_age_minutes` (default 15; 0 is refused) and `max_running_recipes`
-(default 4; 0 is refused: how many approved recipes this runner runs at
-once, see [Recipe jobs](#recipe-jobs)). Each
+list, at least one), `allow_synced_credentials` (default false) and
+`max_age_minutes` (default 15; 0 is refused). Each
 `[approvers.<handle>]` has `credential_id` and `public_key`, both unpadded
 URL-safe base64, the key being the device's uncompressed P-256 point (65
 bytes). Refused at load: an approver with no `[approval]` table, an empty
@@ -414,7 +427,7 @@ recipe runs on a thread of its own while the loop goes on polling, so
 several recipes run at once, and a recipe runs beside a trust or an apply.
 
 - **Several at once, and the runner's own limits.** The runner runs at most
-  `[approval] max_running_recipes` recipes at once (default 4; 0 is
+  `max_running_recipes` recipes at once (a top-level key; default 4; 0 is
   refused), and never two runs of one recipe unless this runner's own
   `[recipes.<name>]` table says `parallel = true`. These are the runner's
   rules: it keeps them whatever the daemon's `[policy]
@@ -535,7 +548,9 @@ several recipes run at once, and a recipe runs beside a trust or an apply.
   answer and the daemon hands it out once. If that answer is lost the
   runner has nothing to check, so the job ends `recipe_failed`, category
   `approval_unverified`, with nothing run, and the request has to be made
-  and approved again. (A trust or an apply whose claim answer is lost is
+  and approved again. The loop itself reports it, once the daemon says the
+  job is claimed; no thread is started for it, so it does not count
+  against `max_running_recipes`, however many such jobs the daemon names. (A trust or an apply whose claim answer is lost is
   still carried out, as before.)
 - **A kind that does not fit its name.** The runner does not trust the
   daemon to pair a job's kind with its name. An approved trust or apply
@@ -622,9 +637,18 @@ What changes for a runner that is upgraded to it:
   stop, set `KillMode=mixed` and a `TimeoutStopSec` longer than the longest
   `timeout_minutes`; that also changes how a Terraform command is stopped,
   so try it on the runner host first.
-- **A new setting**, `[approval] max_running_recipes` (default 4). A runner
-  from before this version refuses a configuration that has it, as it
-  refuses any unknown key.
+- **Recipes now overlap, with no change to the configuration.** A runner
+  that has recipe tables used to run one job at a time. After the upgrade
+  it runs up to four approved recipes at once, and a recipe's command may
+  run while a Terraform plan or apply is in progress. `max_running_recipes
+  = 1` gives one recipe at a time again. Nothing puts a recipe back behind
+  Terraform: a recipe that must not run during a Terraform step has to
+  arrange that itself. The default of 4 is the operator's decision of
+  2026-12-09 to allow several to run and matches the daemon's own default;
+  no released runner ran recipes before this.
+- **A new setting**, the top-level key `max_running_recipes` (default 4). A
+  runner from before this version refuses a configuration that has it, as
+  it refuses any unknown key.
 
 ## Going back to an older runner
 
@@ -632,7 +656,11 @@ Do these first, in this order:
 
 1. Stop the runner with one signal and let it finish (it waits for the
    recipes that are running and sends their results), then check that no
-   recipe job is open: every `state_dir/recipes/<name>/jobs/` directory is
+   recipe job is open. **Read the runner's log for the stop:** if it has a
+   line starting `shoephone-runner: WARNING:` that says recipe job records
+   are still open, they are, and the line gives the count; the exit status
+   is 0 either way. With no such line, every
+   `state_dir/recipes/<name>/jobs/` directory is
    empty or absent, and every `state_dir/recipes/<name>/journal.json` that
    exists says `"phase":"done"`. If a `jobs/` directory is not empty, start
    the same runner once more: it reports what is there at start and removes
@@ -650,7 +678,7 @@ Do these first, in this order:
    approvals were checked. **Such a runner runs a recipe on the daemon's
    word alone**, so going back to it with recipe tables in place gives up
    the check; remove the recipe tables unless that is intended. Remove
-   `max_running_recipes` from `[approval]` too when going back to a runner
+   the top-level `max_running_recipes` too when going back to a runner
    from before several recipes ran at once: it refuses a key it does not
    know.
 
@@ -675,6 +703,8 @@ its result delivered, or the job ended without being claimed. What is under
   and marked `used` after the approval verified and before anything starts.
   An approval is acted on only for that job and that nonce, and only while
   `used` is false; once the directory is gone nothing can spend the nonce.
+  Writing the record compares nothing with any earlier one: a job's record
+  is its own.
   If the file cannot be written, the request ends `plan_failed` /
   `journal_unavailable`; if it cannot be read at the claim, the job ends
   `recipe_failed` / `journal_unavailable`. Nothing runs in either case, and
