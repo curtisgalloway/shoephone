@@ -91,8 +91,11 @@ const READER_GRACE: Duration = Duration::from_secs(2);
 const MAX_TAR_PADDING: u64 = 64 * 1024;
 /// The longest one fetch and export may hold the runner's loop, whatever a
 /// recipe's `fetch_timeout_seconds` says: half the daemon's default limit
-/// on planning (10 minutes), so a job is never still being fetched when the
-/// daemon has given it up, and the jobs behind it do not age out.
+/// on planning (10 minutes). That bounds one stall and no more. The daemon
+/// counts its planning limit from a job's creation, so jobs queued behind
+/// repeated stalls can still age out, and a job that waited behind one can
+/// still be fetching when the daemon gives it up; the state check after
+/// the fetch in `plan_recipe` is what stops a submit for such a job.
 pub const MAX_SOURCE_STALL: Duration = Duration::from_secs(300);
 
 /// True for a `fetch_timeout_seconds` a recipe may set: at least 1, and

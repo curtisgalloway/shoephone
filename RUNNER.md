@@ -608,7 +608,9 @@ path. Nothing else loads: not `http://` or `git://`, and not `ssh://` or
 ssh would use whatever SSH files `review_user` happens to have. A remote
 that could carry a credential is refused at load and by `check-config`: a
 user part (`https://token@host/...`, `https://user:password@host/...`), a
-query (`?private_token=...`) or a fragment. A remote is an argument of a
+query (`?private_token=...`) or a fragment. The same characters are refused
+in a local path too, so a path holding `@`, `?` or `#` does not load: rename
+the directory or reach it through a path without them. A remote is an argument of a
 command, which every local user can read, and is written to logs; the
 refusal does not repeat it. **Private remotes are not supported.** The
 runner resolves no credential for a fetch. Use a remote anyone on the
