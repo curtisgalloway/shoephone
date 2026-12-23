@@ -98,7 +98,7 @@ every milestone, and each milestone's evidence file says how it met them.
 | M5 | The runner verifies the approver's signature itself | M4b | complete ([evidence](../../evidence/M5.md)) |
 | M6 | `shoephone run` and `shoephone recipes`, exit code 103, and the agent-facing docs | M4a | complete ([evidence](../../evidence/M6.md)) |
 | M7 | Several approved recipes run at once on the runner | M4b | complete ([evidence](../../evidence/M7.md)) |
-| M8 | Recipes that run from a source tree pinned by commit | M5, M7 | pending |
+| M8 | Recipes that run from a source tree pinned by commit | M5, M7 | in_progress: implementation complete, review pending ([evidence](../../evidence/M8.md)) |
 | M9 | Final verification on Linux, and the operator-facing docs | M5, M6, M7, M8 | pending |
 
 ## Design coverage
@@ -362,48 +362,40 @@ they are written`):
 
 ## M8 — Recipes that run from a source tree
 
-**Design coverage:** R10.
-**Dependencies:** M5, M7.
-**In scope:** `source = { remote, branch }` on a recipe; fetching the branch
-head at submit; the tree digest in the scope; the commit id and subject in
-the display; running in a copy of that tree.
-**Out of scope:** private remotes that need a credential beyond a read-only
-deploy key resolved like any other runner secret.
+Outcome: a recipe with `source = { remote, branch }` is fetched when its
+request is planned, by the unprivileged review user into a repository of
+that job's own; the commit's tree is exported by the root process into the
+job directory and its digest is the scope's `tree`; the approver is shown
+the commit id and subject, labeled as not covered by the signature; at
+claim the tree is hashed again, and the command runs in it, read-only,
+with one writable directory beside it. Dependencies: M5, M7.
+Status: **in_progress: implementation complete, review pending.** The
+closing review is the orchestrating session's; the checkpoint commit
+follows it. Evidence: [M8](../../evidence/M8.md), which holds the
+milestone's steps and acceptance criteria. Notebook:
+[M8](../../notebook/M8.md).
 
-### Implementation steps
+**A runner built from M7 or later is still not to be deployed until M9's
+Linux verification has passed**; M8 adds B64 to what that must cover.
 
-1. Fetch as the unprivileged review user into a per-recipe mirror; resolve
-   the branch head to a commit; export that commit's tree to the job
-   directory. Reuse the tree digest in `src/runner/tree.rs`.
-2. The scope's `tree` is that digest. The display adds the commit id and the
-   subject line, sanitized like other display text.
-3. At claim, the job directory's tree is re-hashed and must equal the signed
-   digest. The branch is not fetched again.
-4. Size and file-count limits on the fetched tree, as for trust archives.
+Limitations as the implementation stands (to become the snapshot at the
+checkpoint):
 
-### Acceptance criteria
-
-- [ ] The command runs in exactly the approved commit's tree.
-- [ ] A commit pushed to the branch after the request does not change what
-      runs.
-- [ ] A tree altered on disk between submit and claim is refused.
-- [ ] A fetch failure ends the job `refused` before anyone is asked.
-
-### Testing and review
-
-- Tests: integration tests with a local bare git repository as the remote.
-- Verify with: the project checks.
-- Review focus: git run with a cleared environment; what a hostile
-  repository can make the fetch or export do; the limits.
-
-### Session sizing
-
-Files to start: `src/runner/tree.rs`, the trust path in `src/runner/run.rs`.
-
-### Evidence and findings
-
-Status: pending. Evidence: `docs/evidence/M8.md`. Notebook:
-`docs/notebook/M8.md`.
+- Nothing of M8 has run as root, under the sandbox, against a remote that
+  is not a local directory, or on Linux. → B64, M9
+- Private remotes are not supported: no credential is resolved for a
+  fetch. → B60
+- A tree with a symbolic link in it is refused whole. → B62
+- The repository's own export attributes shape what is exported. → B63
+- The tree is read-only to the command; a build that writes into its tree
+  must copy it to the writable directory beside it. → B65
+- The commit id and subject the approver is shown are not tied to the
+  signed bytes. → B66
+- Terraform's hand-over of a job directory has the by-path walk a security
+  check found in the recipe's; it is unchanged. → B61
+- A fetch holds the runner's loop for up to 140 s at the default time
+  limit.
+- Two existing executor tests failed once in 26 runs. → B67
 
 ## M9 — Final verification and operator docs
 
@@ -454,7 +446,7 @@ The current obligations list.
 
 | ID | Obligation | Source | Status |
 |----|------------|--------|--------|
-| B1 | The approver app shows and signs a recipe scope. It lives in its own repository and vendors `tests/fixtures/job-scope-vectors.json`. Until then the web approve page is the approver for recipes. Since M1 the daemon's copy of that file has two recipe vectors the app's copy lacks, so the app's comparison check fails until the file is copied and the app skips or handles the `recipe` kind. Since M4a the daemon also sends the app things it has never seen, all of them only once a recipe is configured and listed: a waiting job of kind `recipe` in `GET /api/pending`, whose `scope` and `display.recipe` an app that decodes strictly may fail on, taking the rest of that view with it; the push kinds `recipe_started`, `recipe_waiting`, `recipe_ran` and `recipe_failed`, which a device that registered a list of kinds does not receive until it adds them; and the ledger kinds `recipe_requested`, `recipe_started`, `recipe_waiting`, `recipe_ran` and `recipe_failed`. Until the app handles these, recipes should be configured only where approving on the web page is acceptable. Not checked from this repository: what the app does with each. | design, Risks; M1 review F4; M4a | open |
+| B1 | The approver app shows and signs a recipe scope. It lives in its own repository and vendors `tests/fixtures/job-scope-vectors.json`. Until then the web approve page is the approver for recipes. Since M1 the daemon's copy of that file has two recipe vectors the app's copy lacks, so the app's comparison check fails until the file is copied and the app skips or handles the `recipe` kind. Since M4a the daemon also sends the app things it has never seen, all of them only once a recipe is configured and listed: a waiting job of kind `recipe` in `GET /api/pending`, whose `scope` and `display.recipe` an app that decodes strictly may fail on, taking the rest of that view with it; the push kinds `recipe_started`, `recipe_waiting`, `recipe_ran` and `recipe_failed`, which a device that registered a list of kinds does not receive until it adds them; and the ledger kinds `recipe_requested`, `recipe_started`, `recipe_waiting`, `recipe_ran` and `recipe_failed`. Until the app handles these, recipes should be configured only where approving on the web page is acceptable. Not checked from this repository: what the app does with each. Since M8 a recipe scope may pin a `tree`, and its display then has `recipe.source` (`commit`, `subject`); the app must show the commit, labeled as not covered by the signature, before it signs such a scope, and until it does it should refuse one. | design, Risks; M1 review F4; M4a | open |
 | B2 | Runner-side approval verification for `trust` and `apply`. | design, Later | optional |
 | B3 | Phone-approved writes into the secrets manager. | design, Later; operator 2026-12-07 "Design it later" | deferred: needs its own design |
 | B4 | A hosted daemon: container packaging and a deploy guide. | the conversation that led to this plan | deferred: after M5 |
@@ -463,7 +455,7 @@ The current obligations list.
 | B7 | M4 must remove every `// recipes: M4 wires this` placeholder before it closes: recipe push kinds with their own wording (today a recipe would be pushed as "A plan was applied."); a wire form for the recipe scope, so the pending view shows a waiting recipe and `runner_claim` stops refusing one; final ledger kind names; the approve-page test no longer skipping recipe vectors; the daemon calling `Jobs::set_recipes` from a `[recipes.<name>]` table that carries `runner` and `parallel`. Record the `parallel` field in the design. | M1 limitations; M1 review F2, F3 | The daemon's part done in M4a, 2026-12-14 ([evidence](../../evidence/M4a.md#backlog-b7)): every placeholder in `src/` is gone, and the design records `parallel`. The last placeholder, the approve-page test's skip of recipe vectors, was removed in M4b, 2026-12-14 ([evidence](../../evidence/M4b.md#backlog)): `rg 'recipes: M4 wires this'` finds nothing, and `page_shows_and_signs_a_recipe` checks both recipe vectors. Resolved in M4b |
 | B8 | The runner loop treats any poll answer other than its approved job as the end of that job, and will be handed the same approved job on every poll until it claims it. M7 must replace both assumptions when the runner runs several jobs.  From the M4b recheck (N1): a job the runner declines to claim (a kind that does not fit its name) is handed to it again on every poll and holds the loop until it lapses; M7 must make such a job not hold the loop. | M1 review F1 | Done in M7, 2026-12-14 ([evidence](../../evidence/M7.md#backlog)): submitted jobs are kept by id and the daemon is asked what became of each one a poll did not answer about; a recipe approval that had to wait is claimed when there is room without being handed out again; a job whose kind does not fit its name is claimed and failed in one pass. No daemon change. What a runner-side answer cannot do is B50. Resolved in M7 |
 | B9 | M3's executor must (a) refuse a recipe whose `user` resolves to uid 0, since M2 refuses only the name `root`; (b) compile each result pattern with the anchoring compiler in `src/runner/schema.rs`, which M2 uses only to check that it compiles; and (c) run the program whose bytes were hashed. M4's claim step must call `Recipe::definition_digest` again and compare it with the signed scope before anything runs. | M2 review F2, F3 | M3's parts (a), (b) and (c) done 2026-12-14 ([evidence](../../evidence/M3.md#backlog-b9)); `run_recipe` takes the signed digest and refuses `recipe_changed`. The independent review found (a) tested at the lookup only, not through a launch; that part of the proof is in B15. The claim step done in M4b, 2026-12-14 ([evidence](../../evidence/M4b.md#backlog)): `run_claimed_recipe` takes the definition digest again and refuses `recipe_changed` before any secret is resolved, then passes the signed digest to `run_recipe`. Test: `a_definition_changed_between_submit_and_claim_runs_nothing`. Resolved in M4b |
-| B10 | M8 must remove the `// recipes: M8 wires this` refusal in `Recipe::prepare`, which gives a recipe with a `source` no scope so that it can never be signed with `tree=none`. | M2 | open, blocks M8's completion. Since M4b the approve page also refuses to sign a recipe scope whose `tree` is set, because it has nothing to show for one; M8 must give the page the commit id and subject to show and remove that refusal (`verifyJob` and `renderRecipe` in `assets/approve.html`) |
+| B10 | M8 must remove the `// recipes: M8 wires this` refusal in `Recipe::prepare`, which gives a recipe with a `source` no scope so that it can never be signed with `tree=none`. | M2 | Done in M8's implementation, 2026-12-22 ([evidence](../../evidence/M8.md#b10)), review pending: the refusal in `Recipe::prepare`, the refusal of a scope with a tree after the approval check, the approve page's refusal, and a fourth the entry did not name (the runner's catalog left such a recipe out). A recipe with a source can still never get a scope that says `tree=none` (`recipe_tree_missing`). Was: open, blocks M8's completion. Since M4b the approve page also refuses to sign a recipe scope whose `tree` is set, because it has nothing to show for one; M8 must give the page the commit id and subject to show and remove that refusal (`verifyJob` and `renderRecipe` in `assets/approve.html`) |
 | B11 | M9's "Changes during the build" must record what M2 fixed beyond the design: parameters are `string`, `number` or `bool` (no lists, no defaults); a string's choice list is spelled `one_of`; a brace in `args` is allowed only as a whole `{name}`; a recipe's `env` may not use the `LD_` or `SHOEPHONE_` prefixes; the arguments digest and canonical definition formats (see the M2 evidence file); `timeout_minutes` defaults to 10; the parameters text is `name=value` lines (M4a kept it for the wire form, in `RunBody.params`). From M3: the result descriptor is number 3; fields are reported only for exit status 0; a field written twice is dropped; the limits (16 KiB, 64 lines, 256 characters); a recipe's environment has no `PATH` or `HOME`; the program is run from a staged copy; the recipe context digest and that it is not in the scope; a resolved secret anywhere on the result descriptor drops every field; a recipe may not have a project's name; recipes need bubblewrap 0.5 or later (see the M3 evidence file's builder's calls and review table). From M4a (see its evidence file's builder's calls): the catalog is uploaded to `POST /api/runner/recipes`, carries `timeout_minutes`, is kept in memory and is asked for again with a poll response header; a recipe is refused `recipe_unavailable` until its own runner lists it; the daemon refuses a recipe that shares a project's name; the ledger and push kinds, and which ones a recipe shares with the other job kinds; the limits on a display and on a run report; `kill` does not reach a recipe request; a recipe's arguments and secret names are printable ASCII only, so a recipe cannot take a non-ASCII argument; a recipe job's failure has a closed form (parameter names on a refusal, an exit status on a failed run). From M4b (see its evidence file's builder's calls): a recipe's journal is under `state_dir/recipes/<name>/`; a runner with no recipes uploads no catalog at all; the approver is shown each secret's reference as its name; the runner's own refusal `param_not_ascii`; a literal argument and a secret reference must be printable ASCII and a description, pattern and choice readable, at load; `refused` for a fault in the request and `plan_failed` for the runner's own; the log limit of 8 MiB per recipe run; the approve page shows arguments in JSON string form, labels the description and secret names as not covered by the signature (B22), and does not sign a scope with a source tree until M8. | M2, M3, M4a, M4b | open, blocks M9's completion |
 | B12 | M2's closing review was a self-review by the implementing session, checked by the `review-swarm` quote checker, because that session could not start reviewers. The planned full-tier run (seven reviewers) did not happen. The operator or the orchestrator may run it over `717f9a8..cc0b12d`; M9's whole-change review covers this code in any case. | M2 review | done 2026-12-14: the orchestrator ran it over `717f9a8..bc34f04`; one low finding, fixed (evidence M2) |
 | B13 | `private_dir` in `src/runner/exec/log.rs` fails when two threads create the same log directory at once, so two jobs' first logs can end `log_unavailable`. Not reachable while the runner runs one job at a time. M7 must fix it (it is Terraform-path code) and remove the workaround in the test `several_recipes_at_once_each_get_their_own_fields`. | M3 | Done in M7, 2026-12-14 ([evidence](../../evidence/M7.md#backlog)): the calls take turns within the process; the checks a single caller sees are unchanged; the workaround is removed, and that test and a new one fail with the fix taken out. Resolved in M7 |
@@ -491,53 +483,53 @@ The current obligations list.
 | B51 | `contrib/systemd/shoephone-runner.service` has `TimeoutStopSec=30s` and the default `KillMode`, under which a stop signals every process of the service. Since M7 a runner with recipes waits for running recipes at the first signal, but under that unit the commands are signaled too, so a running recipe ends `recipe_failed` / `signal`. To let recipes finish, the unit needs `KillMode=mixed` and a `TimeoutStopSec` longer than the longest recipe timeout, which also changes how a Terraform command is stopped (it would no longer get the signal itself). M7 left the unit alone and described the choice in `RUNNER.md`. Decide with M9's operator documents, on the Linux host. | M7 | open, the operator's decision; M9 |
 | B52 | Not run in M7, because the runner binary cannot run a recipe or Terraform without the sandbox and the build machine has none: a second `SIGTERM` while a recipe is running (the process must exit at once, and the next start must report that job `outcome_unknown`); a first signal while a Terraform step is in progress on the loop (the step must finish before the runner stops); and several recipes at once through bwrap as their own users. M9's Linux run must do all three. | M7 | open, blocks M9's completion |
 | B53 | Since M7 each pass of the runner's loop asks the daemon for the status of every job it has submitted, other than the one the poll just answered about, one blocking request each. With a daemon that keeps its own rules that is none or one small request a pass. The runner's client allows 60 s for a whole request, so a daemon that accepts requests and does not answer could hold one pass for up to 16 minutes (the bound of 16 submitted jobs), where the poll alone could hold it for one; nothing is polled and no result is sent meanwhile, though running recipes go on. Give status reads a shorter limit of their own, or stop a pass's reads at the first one that times out. Raised by the first, interrupted run of M7's review and not by the second; judged by reading the code. | M7 review | open, optional |
+| B60 | Private remotes for a recipe's source. M8 resolves no credential for a fetch: a remote that carries one is refused at config load, and nothing passes a deploy key to git. The plan allows "a read-only deploy key resolved like any other runner secret", but a runner secret is resolved only after the runner has verified the approval, and a fetch happens before anyone is asked. That needs a decision: a secret resolved before approval (for the fetch only, never given to a recipe's command), written to a file only the fetching user can read and removed after. Until then only remotes anyone can read are supported. The `ssh` transport is accepted at load and runs in batch mode with strict host keys; whatever it reaches with the review user's own SSH files was not built or tested. | M8; orchestrator 2026-12-22 | open, the operator's decision |
+| B61 | `exec::hand_over` (Terraform's: a trust job's directory to the review user, a plan's checkout to the Terraform user) changes the top directory's owner first and then walks by path, so the new owner can swap an entry for a symbolic link while root is still walking and have root change the owner of a file of its choosing. It needs a process already running as that user at that moment. M8's security check found this in the recipe's use and M8 wrote `exec::give` (descriptors only, deepest first, the top last) for recipes; the Terraform path was left alone under rollout rule 5. Replace `hand_over` with `give` on the Terraform path, with the statement-by-statement account rule 5 asks for and a Linux run as root. Related, from the same check: git for a recipe's source runs as the review user, which also parses trust archives; a process running as that user during a fetch can decide what is exported (what runs is still what was signed). A user of its own for the fetch would close that. | M8 security check, finding 1 | open, the operator's decision; M9 |
+| B62 | A source tree with a symbolic link in it is refused whole (`source_tree_refused`): the export uses the trust archive's unpacker, which takes only regular files and directories. Many repositories have a link. Decide whether a link whose target stays inside the tree may be exported (as a link, and then covered by the digest), or whether such a repository must be changed. | M8 builder's call | open, the operator's decision |
+| B63 | The export is `git archive`, which honors `export-ignore`, `export-subst` and end-of-line attributes from the commit's own `.gitattributes`. The digest is taken of what was exported and that is what runs, so the signature covers what runs; but a repository can leave files out of its export or have text expanded, and the tree is then not byte for byte the commit's. Decide whether that is acceptable (it is what a release archive of the repository would hold) or whether the export should read objects directly. | M8 builder's call | open, optional |
+| B64 | What M9's Linux run must do for M8, none of which has run anywhere: git as the review user (the drop, its reach into `<job dir>/fetch` through 0711 directories, and no reach into `<job dir>/tree`); the tree owned by root with the recipe's user's group, readable and not writable by that user; bwrap as the recipe's user binding that tree read-only and `work` read-write, with the working directory in the tree; a write to the tree refused and a write to `../work` allowed; `exec::give` run as root over a tree with planted links; the file-size limit and the repository watch at small values; a fetch over `https` and one refused redirect; `fetch.fsckObjects` against a real repository with long history; a recipe with a source run end to end from the CLI. | M8 | open, blocks M9's completion |
+| B65 | A recipe with a source runs with the exported tree as its working directory, read-only, and one writable directory at `../work`. Nothing but that position tells the command where to write, and a build that writes into its own tree must copy it first. The design says the command "runs in a copy of exactly that tree"; the read-only tree is the orchestrating session's decision after M8's security check. For the operator: confirm, or ask for a writable copy made after the hash; and decide whether the command should be told the two paths (an environment variable would be outside the recipe's signed `env`). M9's "Changes during the build" must record whichever stands. | M8 security check, finding 2; M8 builder's call | open, the operator's decision |
+| B66 | The commit id and subject line the approver is shown for a recipe with a source are not tied to the signed bytes: the signed `tree` is the runner's own digest of the exported files, which a device cannot recompute and which is not a git tree id. The page labels them as the daemon's word, with B22's description and secret names. The runner's check (M5) keeps a daemon from changing what runs; nothing lets the approver check that the tree is the commit's. Decide with B22 whether a later scope version carries the commit id. | M8 | open, the operator's decision, not blocking |
+| B67 | `runner::exec::recipe::tests::a_command_that_outlives_its_timeout_is_killed_with_its_children` and `one_runs_timeout_does_not_end_a_run_beside_it` failed together once in 26 runs of the library suite on the macOS build machine during M8 (2026-12-22), in a run that took 30 s where the others take 6. Each starts a command with a time limit of 1.5 s or 3 s and needs it to have written a line first. Cause not found. M8 adds about 150 process starts to that suite. Find out whether the two tests fail without M8's tests under load, and give them a start signal that does not depend on a time limit. | M8 | open, optional: test-only |
 
 ## Next session
 
-Rewritten by the implementing session on 2026-12-22, at M7's checkpoint.
+Rewritten by the implementing session on 2026-12-22, with M8's
+implementation finished and its review pending.
 
-- Current milestone and status: M1 to M7 complete. M8 is next (it depended
-  on M5 and M7, both done); M9 follows it.
+- Current milestone and status: M1 to M7 complete. **M8 is in_progress:
+  implementation complete, review pending.** M9 follows it.
 - Completed work and evidence: the evidence files for
   [M1](../../evidence/M1.md), [M2](../../evidence/M2.md),
   [M3](../../evidence/M3.md), [M4a](../../evidence/M4a.md),
   [M4b](../../evidence/M4b.md), [M5](../../evidence/M5.md),
-  [M6](../../evidence/M6.md) and [M7](../../evidence/M7.md). Each records
-  its review and the decisions the orchestrating session made in the
-  operator's place. M7's recheck is the orchestrating session's and is
-  added to its evidence file when it has run.
-- Uncommitted milestone work: none.
+  [M6](../../evidence/M6.md) and [M7](../../evidence/M7.md), and for M8's
+  implementation [M8](../../evidence/M8.md), whose Review section is a
+  stub until the orchestrating session's review has run.
+- Uncommitted milestone work: none. Branch `recipes-m8`, from `dbde2bd`
+  (the orchestrating session rebases it onto `main`).
 - **Deployment:** the daemon and the CLI may be deployed from `main`. A
   runner built from M7 or later is not to be deployed until M9's Linux
   verification has passed.
-- Remaining decisions, all the operator's and none blocking M8: B17, B19,
-  B22, B23, B24, B30, B34, B41, B50, B51.
-- Current obligations: the [backlog](#backlog). B10 binds M8; B11, B15 and
-  B52 bind M9; B1 lists what the approver app has not seen; B32 stands in
-  front of B4; B21, B31, B35, B42 and B53 are optional.
-- What M8 inherits: the signed scope's `tree` is already part of what the
-  runner verifies; `run_claimed_recipe` refuses a scope with a tree after
-  the approval check, and `Recipe::prepare` refuses to build one (B10); the
-  approve page does not sign a scope that pins a source tree. From M7:
-  `run_claimed_recipe` is a method of `RecipeCtx`, runs on a worker thread
-  and has no client; planning (and so a fetch at submit) is the polling
-  thread's and holds up the loop while it runs, like a Terraform plan; a
-  per-recipe mirror would be state shared between the polling thread and
-  the workers, to be added to the table in the M7 evidence file; a job's
-  working directory is made by the polling thread and used by the worker;
-  a job that is running or whose result is undelivered must never be
-  acted on again (`Runner::busy`), which a tree export at claim must
-  respect too. `max_running_recipes` is a top-level runner key.
-- Context boundary: M7's implementation and its review fixes were one
-  session, interrupted for a week between them by a usage limit; the
-  process log has what that cost.
-- Resume action: begin M8 on a new branch `recipes-m8` from `origin/main`,
-  once M7's pull request is merged.
-- Read first for M8: the design (R10 and "Recipes that run from a source
-  tree"); this plan's Conventions, Rollout rules and M8; the
-  [notebook index](../../notebook/index.md); the M5 and M7 evidence files'
-  sections on what later milestones inherit, and M7's table of shared
-  state; `src/runner/tree.rs`; the trust path and `plan_recipe` in
-  `src/runner/run.rs`; `src/runner/recipe.rs` (`Recipe::prepare`);
-  `assets/approve.html` (`verifyJob`, `renderRecipe`);
-  `tests/runner_recipes.rs`.
+- Remaining decisions, all the operator's and none blocking the review:
+  B17, B19, B22, B23, B24, B30, B34, B41, B50, B51, and from M8 B60, B61,
+  B62, B63, B65, B66.
+- Current obligations: the [backlog](#backlog). B11, B15, B52 and B64 bind
+  M9; B1 lists what the approver app has not seen; B32 stands in front of
+  B4; B21, B31, B35, B42, B53 and B67 are optional.
+- Resume action: the orchestrating session runs `review-swarm` on
+  `recipes-m8` and resumes the implementing session with the findings.
+  After the fixes and the recheck: the evidence file's Review and
+  Limitations sections, this plan's M8 section and Status row, and the
+  checkpoint commit `recipes: M8 — recipes that run from a source tree`.
+- What M9 inherits from M8: B64's list for the Linux host; no state on
+  disk to migrate (M8 keeps nothing between jobs); the example
+  configuration has no recipe with a `source` yet; the design's "Changes
+  during the build" (B11) gains what the M8 evidence file lists under its
+  backlog section.
+- Read first for the review fixes: the M8 evidence file; `src/runner/exec/source.rs`,
+  `src/runner/exec/give.rs`; `plan_recipe` and `run_claimed_recipe` in
+  `src/runner/run.rs`; `tests/runner_source.rs`. For M9: this plan's
+  Conventions, Rollout rules and M9; the
+  [notebook index](../../notebook/index.md); the evidence files' sections
+  on what M9 inherits (M3, M5, M6, M7, M8).

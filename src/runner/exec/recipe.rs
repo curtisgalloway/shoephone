@@ -10,7 +10,9 @@
 //! - the rendered argument list, and nothing else on the command line;
 //! - an environment of exactly the recipe's `env`, with secrets resolved by
 //!   the root process. No `PATH`, no `HOME`;
-//! - its job directory as the working directory;
+//! - its job directory as the working directory, or, for a recipe with a
+//!   source, the exported source tree, read-only, with one writable
+//!   directory beside it (see [`run_recipe_in_tree`]);
 //! - standard input on `/dev/null`, standard output and standard error going to the
 //!   root-only log, and descriptor 3 for result fields.
 //!

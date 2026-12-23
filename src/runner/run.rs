@@ -39,6 +39,18 @@
 //! what it can run, with no secret. With no `[recipes]` table none of this
 //! happens, nothing new is sent and no thread is started.
 //!
+//! A recipe with a **source** (a git remote and a branch) is fetched on the
+//! polling thread when its request is planned, after its parameters have
+//! been checked and before its scope is built: the branch head is fetched
+//! into a repository of that job's own by the unprivileged review user, the
+//! commit's tree is exported by the root process into the job directory,
+//! and the digest of what was exported is the scope's `tree`. The loop does
+//! nothing else meanwhile, as during a Terraform plan; the fetch has its
+//! own time limit (see [`exec::SourceLimits`]). A fetch or an export that
+//! fails ends the job `refused` before anyone is asked. After the claim the
+//! worker hashes the tree again and runs the command in it. Nothing is
+//! fetched at claim, and nothing a fetch wrote outlives the job.
+//!
 //! # Several recipes at once
 //!
 //! Everything up to and including the claim is done by the polling thread:

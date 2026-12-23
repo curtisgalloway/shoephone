@@ -964,3 +964,39 @@ fn the_sandbox_binds_the_tree_read_only_and_only_the_work_directory_writable() {
     assert!(at(&without, &["--chdir", "/srv/jobs/7/work"]).is_some());
     assert!(!without.iter().any(|a| a.contains("tree")));
 }
+
+#[test]
+fn an_export_git_did_not_finish_is_not_taken_for_a_tree() {
+    // git exits with an error and writes no archive, or part of one. What
+    // the unpacker made of the stream is not enough: an empty stream
+    // unpacks as an empty tree.
+    let fx = Fx::new();
+    fx.write("page", b"one\n", false);
+    fx.commit("one");
+    let job = fx.job_dir();
+    let dir = job.join("fetch");
+    std::fs::create_dir_all(&dir).unwrap();
+    let limits = Fx::limits();
+    let git = Git {
+        cfg: &fx.cfg,
+        owner: None,
+        dir: &dir,
+        transport: "file",
+        limits: &limits,
+    };
+    let into = job.join("tree");
+    std::fs::create_dir(&into).unwrap();
+    let mut args = vec![OsString::from(format!(
+        "--git-dir={}",
+        fx.remote.join(".git").display()
+    ))];
+    args.extend(os(&["archive", "--format=tar", &"0".repeat(40)]));
+    let err = export(&git, &args, &into, &limits.tree).unwrap_err();
+    assert_eq!(err.category, "source_export_failed");
+    // The same call for a commit that exists is a tree.
+    let head = g(&fx.remote, &["rev-parse", "HEAD"]);
+    args.pop();
+    args.push(head.into());
+    let modes = export(&git, &args, &into, &limits.tree).unwrap();
+    assert_eq!(modes.keys().collect::<Vec<_>>(), ["page"]);
+}

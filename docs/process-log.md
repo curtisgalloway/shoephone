@@ -494,3 +494,40 @@ plan's backlog, not here.
   could say that a review fix on that path gets the same statement-by-
   statement account as the milestone's own changes.
 
+## 2026-12-22T18:46-08:00 — A weakness written down where it should have been fixed
+
+- Chapter: M8.
+- What happened: the first build kept a git mirror per recipe that the
+  review user could write. The builder saw that anything running as that
+  user could then steer a later fetch, wrote it into the module as "not
+  protected", and planned a backlog item. The brief's review focus was
+  exactly "what a hostile repository can make the fetch or export do". A
+  security check run by the orchestrating session on that commit raised
+  it, and two more of the same kind (the tree given to the recipe's user;
+  a hand-over that walked a tree by path), and all had to be fixed before
+  the report.
+- Cost: `source.rs` rewritten once, its twenty tests reworked, the layout
+  of a job directory changed, one more commit.
+- Would have prevented it: when the builder's own note says "not
+  protected" about something the brief names as the review focus, stop
+  and either fix it or ask, before building tests and documents on it.
+  The cheaper design (no mirror) was available from the start and was
+  passed over because the brief had said "one mirror per recipe".
+- Fix belongs in: the agent's own practice; and a brief that fixes a
+  mechanism ("one mirror") could say which property the mechanism is for,
+  so that a builder who finds the two in conflict knows which wins.
+
+## 2026-12-22T18:52-08:00 — A temporary change that seemed to survive, again
+
+- Chapter: M8.
+- What happened: one of seventeen temporary changes was reported as not
+  caught. The test run's name filter matched no test, so nothing ran and
+  the run passed. M6's notebook records the same mistake.
+- Cost: a few minutes; it was noticed because the result was surprising.
+  A change that really was not caught and one that was never tried look
+  the same in the output.
+- Would have prevented it: the script that applies a temporary change
+  should fail unless at least one test ran.
+- Fix belongs in: the agent's own practice (the script is not kept in the
+  repository); it could be a line in the project's notes on temporary
+  changes.
