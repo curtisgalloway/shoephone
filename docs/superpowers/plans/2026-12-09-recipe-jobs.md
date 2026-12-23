@@ -425,8 +425,9 @@ implementation — review fixes`):
 - A stop ends a Terraform-only runner at once, mid-apply, as it always
   did; only a runner with a recipe waits. → B74
 - The Linux run was made at `644d1a5` and repeated at `a845a9b`, after
-  code changed for the review. The review's recheck and the root tests'
-  rerun at the merged head are marked PENDING in the evidence file.
+  code changed for the review. The root tests were rerun after
+  their last change (`d83ef8e`), and the review's recheck resolved every
+  finding.
 - The cross-milestone review was two reviewers, not the full swarm this
   plan names; the orchestrating session's decision, for the operator.
 - Five daemon tests fail when the suite runs as root. → B71
@@ -501,10 +502,7 @@ Rewritten by the implementing session on 2026-12-23, at M9's close.
   milestone left.**
 - Evidence: one file per milestone under `docs/evidence/`;
   [M9](../../evidence/M9.md) has the requirement and rollout-rule tables,
-  the Linux run, and the closing review. Two lines there are marked
-  PENDING for the orchestrating session to fill in: the review's recheck,
-  and the root tests' rerun at the merged head (test files were still
-  being changed on another branch when this was written).
+  the Linux run, and the closing review.
 - Uncommitted milestone work: none on `recipes-m9` from this session.
 - Checks at this session's last commit, on the macOS build machine:
   `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`

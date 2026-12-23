@@ -1081,7 +1081,9 @@ the `work` directory beside it (read-write). See
   rule for a reported value, so a finish is never refused over one), the
   value matches the field's whole pattern (the
   pattern is anchored at both ends, as parameter patterns are), the value
-  does not contain one line (of 8 or more characters) of a resolved secret,
+  does not contain a resolved secret or any one line of one (8 or more
+  characters, white space at its ends aside, also when backslash-escaped or
+  percent-encoded),
   and no other line names the same field. More than 16 KiB or 64 lines on
   the descriptor drops every field, and so does a resolved secret of 8 or
   more characters anywhere in what was written. Fields are reported only when the command exits 0.
