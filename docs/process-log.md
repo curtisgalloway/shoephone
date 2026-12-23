@@ -566,3 +566,51 @@ plan's backlog, not here.
   note that the behavior is not understood yet; find out which before
   committing. And name a test for what its assertions can fail on.
 - Fix belongs in: the agent's own practice.
+
+## 2026-12-23T15:06-08:00 — Three commits on the strength of one test file
+
+- Chapter: M9.
+- What happened: the example configuration and its fixture were changed
+  and only `cargo test --test runner_check_config` was run before
+  committing. A unit test in the library that reads the same fixture
+  asserts the text holds no "recipes", and the fixture's new header
+  comment said the word. The whole suite was first run three commits
+  later and failed.
+- Cost: one fix commit, and three commits on the branch at which the
+  library suite fails.
+- Would have prevented it: before committing a change to a file that
+  tests include, search for every `include_str!` of it and run every test
+  target that has one; or run the whole suite before each commit, which
+  takes under a minute here.
+- Fix belongs in: the agent's own practice. The project's checks are
+  already listed in `AGENTS.md`; they were not run at the checkpoint.
+
+## 2026-12-23T15:06-08:00 — A placeholder copied from a test fixture
+
+- Chapter: M9.
+- What happened: the example configuration needed an approver table with
+  "obviously fake values". The builder copied the key an existing test
+  uses, trusting that test's comment that the P-256 base point is
+  "nobody's". Its private key is 1. An automated security check caught it
+  before the branch left the session.
+- Cost: one finding, one fix commit, a reworked test.
+- Would have prevented it: a placeholder for a credential in a file people
+  copy should be text that cannot load, not a value that can; and a
+  "well-known constant" used as a public key should prompt the question of
+  who knows its private half.
+- Fix belongs in: the agent's own practice; the project's backlog has B70
+  for the runner accepting such a key.
+
+## 2026-12-23T15:06-08:00 — Notebook entries written at the end
+
+- Chapter: M9.
+- What happened: the M9 chapter's entries were written at the checkpoint,
+  not as the work happened, and the clock was first read after the suite
+  ran. The times on the earlier entries are estimates, and the chapter
+  says so.
+- Cost: none measured; a crash before the checkpoint would have lost the
+  dead end and the two decisions.
+- Would have prevented it: opening the chapter, with a clock reading,
+  before the first edit, as the lab-notebook skill says.
+- Fix belongs in: the agent's adherence to the `lab-notebook` skill.
+
