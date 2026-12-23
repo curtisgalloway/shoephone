@@ -4200,6 +4200,84 @@ mod tests {
     }
 
     #[test]
+    fn a_source_commit_goes_with_a_pinned_tree_and_is_held_to_its_rules() {
+        use crate::api::SourceDisplay;
+        let shown = recipe_shown(&["--name", "old-host"]);
+        let commit = || SourceDisplay {
+            commit: "a1b2c3d4".repeat(5),
+            subject: "Publish the December page".into(),
+        };
+        let pair = |tree: Option<String>, source: Option<SourceDisplay>| {
+            let JobScopeWire::Recipe(mut scope) = recipe_wire(&shown.args) else {
+                unreachable!()
+            };
+            scope.tree = tree;
+            let display = DisplayWire {
+                recipe: Some(RecipeDisplay {
+                    source,
+                    ..shown.clone()
+                }),
+                ..DisplayWire::default()
+            };
+            check_consistency(&JobScopeWire::Recipe(scope), &display)
+        };
+        let tree = || Some("c".repeat(64));
+        // Both or neither. A recipe with no source is what it was.
+        pair(None, None).unwrap();
+        pair(tree(), Some(commit())).unwrap();
+        // A pinned tree with nothing to show for it, and a commit shown for
+        // a scope that pins nothing, are both refused.
+        assert!(pair(tree(), None).is_err());
+        assert!(pair(None, Some(commit())).is_err());
+        // The commit id: lowercase hex, 40 or 64 characters, nothing else.
+        let with_commit = |text: &str| {
+            pair(
+                tree(),
+                Some(SourceDisplay {
+                    commit: text.into(),
+                    ..commit()
+                }),
+            )
+        };
+        with_commit(&"0f".repeat(32)).unwrap();
+        for bad in [
+            String::new(),
+            "a".repeat(39),
+            "a".repeat(41),
+            "A".repeat(40),
+            "g".repeat(40),
+            format!("{}\n", "a".repeat(39)),
+            format!("{}\u{202e}", "a".repeat(39)),
+        ] {
+            assert!(with_commit(&bad).is_err(), "{bad:?}");
+        }
+        // The subject: one readable line of at most 200 characters; empty
+        // is a commit with no message.
+        let with_subject = |text: &str| {
+            pair(
+                tree(),
+                Some(SourceDisplay {
+                    subject: text.into(),
+                    ..commit()
+                }),
+            )
+        };
+        with_subject("").unwrap();
+        with_subject(&"x".repeat(200)).unwrap();
+        with_subject("Supprime un enregistrement, \u{e9}t\u{e9}").unwrap();
+        for bad in [
+            "x".repeat(201),
+            "a\nb".into(),
+            "a\u{202e}b".into(),
+            "a\u{200b}b".into(),
+            "a\u{a0}b".into(),
+            "a\u{1b}[2Jb".into(),
+        ] {
+            assert!(with_subject(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn an_argument_or_secret_name_is_printable_ascii_only() {
         let ok = recipe_shown(&["--name", "old-host", "a b~!", ""]);
         check_recipe_display(&ok).unwrap();

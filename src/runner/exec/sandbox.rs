@@ -365,14 +365,34 @@ fn bwrap_base(cfg: &RunnerConfig) -> Vec<OsString> {
 /// were hashed; bwrap copies them into a read-only, executable file mounted
 /// at the program's own path, so what runs is what was hashed whatever the
 /// file on disk holds by then. Nothing of Terraform's is bound.
+#[cfg(test)]
 pub(super) fn recipe_bwrap_args(
     cfg: &RunnerConfig,
     job_dir: &Path,
     program: &Path,
     program_fd: RawFd,
 ) -> Vec<OsString> {
+    recipe_bwrap_args_in(cfg, job_dir, None, program, program_fd)
+}
+
+/// [`recipe_bwrap_args`] for a recipe that may run from a source tree.
+/// With `tree`, that directory is bound read-only at its own path and is
+/// the command's working directory; `job_dir` is still the one writable
+/// directory. The tree is root's on disk and read-only in the sandbox, so
+/// the command can change it neither for itself nor for anything else.
+/// Without `tree` the arguments are what they were before source trees.
+pub(super) fn recipe_bwrap_args_in(
+    cfg: &RunnerConfig,
+    job_dir: &Path,
+    tree: Option<&Path>,
+    program: &Path,
+    program_fd: RawFd,
+) -> Vec<OsString> {
     let mut a = bwrap_base(cfg);
     a.extend(["--bind".into(), job_dir.into(), job_dir.into()]);
+    if let Some(tree) = tree {
+        a.extend(["--ro-bind".into(), tree.into(), tree.into()]);
+    }
     a.extend([
         "--perms".into(),
         "0555".into(),
@@ -380,7 +400,7 @@ pub(super) fn recipe_bwrap_args(
         program_fd.to_string().into(),
         program.into(),
     ]);
-    a.extend(["--chdir".into(), job_dir.into()]);
+    a.extend(["--chdir".into(), tree.unwrap_or(job_dir).into()]);
     a
 }
 
@@ -609,15 +629,19 @@ pub(super) struct RecipeFds {
 /// The command that runs a recipe: `program args` under bwrap as the
 /// recipe's user in a deployed build. The environment is exactly `env`.
 /// Standard input is `/dev/null`, standard output and standard error are pipes
-/// for the log, and `fds.result` becomes descriptor 3. Under bwrap,
+/// for the log, and `fds.result` becomes descriptor 3. The working directory
+/// is `tree` when there is one (a source tree, read-only under bwrap), else
+/// `job_dir`. Under bwrap,
 /// `fds.program` is inherited too, for [`recipe_bwrap_args`]. Nothing else
 /// is inherited: the child marks every other descriptor above 3
 /// close-on-exec before it execs, including ones this process was started
 /// with or that some library opened without the flag.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn recipe_command(
     cfg: &RunnerConfig,
     launch: Launch,
     job_dir: &Path,
+    tree: Option<&Path>,
     program: &Path,
     args: &[OsString],
     env: &[(String, String)],
@@ -632,14 +656,18 @@ pub(super) fn recipe_command(
     let bwrap_fd = launch.uses_bwrap().then_some(program_fd);
     let mut cmd = if launch.uses_bwrap() {
         let mut c = Command::new(&cfg.bwrap);
-        c.args(recipe_bwrap_args(cfg, job_dir, program, program_fd))
-            .arg("--")
-            .arg(program)
-            .args(args);
+        c.args(recipe_bwrap_args_in(
+            cfg, job_dir, tree, program, program_fd,
+        ))
+        .arg("--")
+        .arg(program)
+        .args(args);
         c
     } else {
+        // Only the tests run without bwrap. Nothing makes the tree
+        // read-only here.
         let mut c = Command::new(program);
-        c.args(args).current_dir(job_dir);
+        c.args(args).current_dir(tree.unwrap_or(job_dir));
         c
     };
     cmd.env_clear()

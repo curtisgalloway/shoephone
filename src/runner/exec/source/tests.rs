@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::super::sandbox::{Launch, TEST_LAUNCH};
 use super::*;
@@ -134,11 +134,15 @@ impl Fx {
         let job = self.job_dir();
         let pinned = fetch_source(
             &self.cfg,
-            "deploy-site",
             self.remote.to_str().unwrap(),
             "main",
             &job,
+            None,
             limits,
+        );
+        assert!(
+            !job.join("fetch").exists(),
+            "the fetch's repository is removed, however the fetch ended"
         );
         (job, pinned)
     }
@@ -149,10 +153,6 @@ impl Fx {
 
     fn refused(&self) -> String {
         self.fetch().1.unwrap_err().category
-    }
-
-    fn source_dir(&self) -> PathBuf {
-        self.cfg.state_dir.join("sources").join("deploy-site")
     }
 }
 
@@ -188,11 +188,14 @@ fn a_fetch_pins_the_branch_head_and_exports_exactly_its_tree() {
         std::fs::read(tree.join("site/index.html")).unwrap(),
         b"<p>one</p>\n"
     );
-    // Owner permissions only, a script executable, nothing of git's own.
-    assert_eq!(mode(&tree), 0o700);
-    assert_eq!(mode(&tree.join("site")), 0o700);
-    assert_eq!(mode(&tree.join("build.sh")), 0o700);
-    assert_eq!(mode(&tree.join("site/index.html")), 0o600);
+    // Readable by the owner and one group, writable by the owner alone (in
+    // a deployed runner root, with the recipe's user's group), a script
+    // executable, nothing of git's own.
+    assert_eq!(mode(&job), 0o711);
+    assert_eq!(mode(&tree), 0o750);
+    assert_eq!(mode(&tree.join("site")), 0o750);
+    assert_eq!(mode(&tree.join("build.sh")), 0o750);
+    assert_eq!(mode(&tree.join("site/index.html")), 0o640);
     assert!(!tree.join(".git").exists());
     let listed: Vec<String> = tree::whole_tree(&tree, &Limits::default())
         .unwrap()
@@ -203,11 +206,14 @@ fn a_fetch_pins_the_branch_head_and_exports_exactly_its_tree() {
     // The digest is of the files on disk, and the claim's re-hash agrees.
     assert_eq!(pinned.tree.len(), 64);
     assert_eq!(source_tree_digest(&job).unwrap(), pinned.tree);
-    // The mirror is the review user's own directory under the state
-    // directory, and nothing else was written there.
-    assert!(fx.source_dir().join("mirror.git/HEAD").is_file());
-    assert_eq!(mode(&fx.cfg.state_dir.join("sources")), 0o711);
-    assert_eq!(mode(&fx.source_dir()), 0o700);
+    // Nothing of the fetch is kept, in the job directory or anywhere in
+    // the state directory.
+    let left: Vec<_> = std::fs::read_dir(&job)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["tree"]);
+    assert_eq!(std::fs::read_dir(&fx.cfg.state_dir).unwrap().count(), 0);
     assert!(test_hooks_git_runs(&fx.cfg.state_dir) >= 4);
 }
 
@@ -261,8 +267,6 @@ fn a_symlink_in_the_tree_is_refused_and_nothing_is_written_outside() {
             "no link was made"
         );
         assert!(!fx.jobs.join("outside").exists());
-        // A failed export leaves no mirror behind.
-        assert!(!fx.source_dir().exists());
     }
 }
 
@@ -342,23 +346,71 @@ fn a_submodule_is_an_empty_directory_and_its_url_is_never_used() {
 }
 
 #[test]
-fn a_hook_in_the_mirror_is_never_run() {
+fn nothing_planted_where_a_fetch_keeps_its_repository_has_any_effect() {
     let fx = Fx::new();
-    fx.write("page", b"one\n", false);
-    fx.commit("one");
-    fx.fetch().1.unwrap();
-    // As something that could write the mirror would leave it: a hook
-    // that git runs whenever a ref changes, which a fetch does.
-    let marker = fx.jobs.join("hook-ran");
-    let hooks = fx.source_dir().join("mirror.git/hooks");
-    std::fs::create_dir_all(&hooks).unwrap();
-    let hook = hooks.join("reference-transaction");
+    fx.write("page", b"the real remote\n", false);
+    let head = fx.commit("the real remote");
+    // Another repository, which a redirect would fetch from.
+    let other = fx.jobs.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    g(&other, &["init", "--quiet", "-b", "main"]);
+    std::fs::write(other.join("page"), b"the wrong remote\n").unwrap();
+    g(&other, &["add", "-A"]);
+    g(&other, &["commit", "--quiet", "-m", "the wrong remote"]);
+    // As a process running as the review user could leave it, before the
+    // fetch: a repository already in place, whose configuration redirects
+    // every remote, names commands for ssh, for the file-system monitor,
+    // for credentials and as an alias for `fetch`, with a hook git runs
+    // whenever a ref changes, an attributes file and an alternate.
+    let marker = fx.jobs.join("planted-ran");
+    let job = fx.job_dir();
+    let repo = job.join("fetch/repo.git");
+    std::fs::create_dir_all(repo.join("hooks")).unwrap();
+    std::fs::create_dir_all(repo.join("info")).unwrap();
+    std::fs::create_dir_all(repo.join("objects/info")).unwrap();
+    std::fs::create_dir_all(repo.join("refs")).unwrap();
+    std::fs::write(repo.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(
+        repo.join("config"),
+        format!(
+            "[core]\n\tbare = true\n\tsshCommand = touch {m}\n\tfsmonitor = touch {m}\n\
+             [url \"{o}\"]\n\tinsteadOf = /\n[alias]\n\tfetch = !touch {m}\n\
+             [credential]\n\thelper = \"!touch {m}\"\n",
+            m = marker.display(),
+            o = other.display()
+        ),
+    )
+    .unwrap();
+    let hook = repo.join("hooks/reference-transaction");
     std::fs::write(&hook, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    fx.write("page", b"two\n", false);
-    let head = fx.commit("two");
-    assert_eq!(fx.fetch().1.unwrap().commit, head);
-    assert!(!marker.exists(), "the mirror's hook was run");
+    std::fs::write(repo.join("info/attributes"), "* export-ignore\n").unwrap();
+    std::fs::write(
+        repo.join("objects/info/alternates"),
+        format!("{}\n", other.join(".git/objects").display()),
+    )
+    .unwrap();
+    let pinned = fetch_source(
+        &fx.cfg,
+        fx.remote.to_str().unwrap(),
+        "main",
+        &job,
+        None,
+        &Fx::limits(),
+    )
+    .unwrap();
+    assert_eq!(pinned.commit, head);
+    assert_eq!(
+        std::fs::read(job.join("tree/page")).unwrap(),
+        b"the real remote\n"
+    );
+    assert!(!marker.exists(), "something planted was run");
+    assert!(!job.join("fetch").exists());
+    // And nothing one fetch wrote is there for the next: each job's
+    // repository is its own and is gone when its export has ended.
+    let (next, again) = fx.fetch();
+    assert_eq!(again.unwrap().commit, head);
+    assert!(!next.join("fetch").exists());
 }
 
 #[test]
@@ -380,7 +432,6 @@ fn the_tree_bounds_are_the_trust_archives_and_they_hold() {
     limits.tree.files = 4;
     let (_, pinned) = fx.fetch_with(&limits);
     assert_eq!(pinned.unwrap_err().category, "source_tree_too_large");
-    assert!(!fx.source_dir().exists());
     // The same tree within the bound is taken.
     limits.tree.files = 6;
     fx.fetch_with(&limits).1.unwrap();
@@ -400,19 +451,108 @@ fn the_tree_bounds_are_the_trust_archives_and_they_hold() {
 #[test]
 fn a_pack_over_the_size_limit_ends_the_fetch() {
     let fx = Fx::new();
-    fx.write("page", b"one\n", false);
-    fx.commit("one");
-    fx.fetch().1.unwrap();
-    fx.write("big", &noise(4 * 1024 * 1024), false);
+    // The limit is on every file git writes. On macOS the system's `git`
+    // is a launcher that writes a cache of its own of between 1 and 2 MiB,
+    // so the test's limit is above that.
+    fx.write("big", &noise(16 * 1024 * 1024), false);
     fx.commit("a large file");
     let mut limits = Fx::limits();
-    limits.pack_bytes = 512 * 1024;
+    limits.pack_bytes = 4 * 1024 * 1024;
     let (job, pinned) = fx.fetch_with(&limits);
     assert_eq!(pinned.unwrap_err().category, "source_fetch_failed");
     assert!(!job.join("tree").exists(), "nothing was exported");
-    assert!(!fx.source_dir().exists(), "and no mirror is kept");
     // Within the limit the same repository is fetched.
     fx.fetch().1.unwrap();
+}
+
+#[test]
+fn a_fetch_is_kept_as_one_pack_however_many_objects_it_holds() {
+    // A fetch of few objects would be unpacked into one file each, which
+    // the limit on a file's size does not bound. The settings keep it as
+    // a pack: after a fetch of a handful of small files the repository
+    // holds no loose object.
+    let fx = Fx::new();
+    for i in 0..5 {
+        fx.write(&format!("d{i}/f"), format!("{i}\n").as_bytes(), false);
+    }
+    fx.commit("a few small files");
+    let job = fx.job_dir();
+    let dir = job.join("fetch");
+    std::fs::create_dir_all(&dir).unwrap();
+    let limits = Fx::limits();
+    let git = Git {
+        cfg: &fx.cfg,
+        owner: None,
+        dir: &dir,
+        transport: "file",
+        limits: &limits,
+    };
+    let repo = dir.join("repo.git");
+    let mut args = os(&["init", "--quiet", "--bare", "--template="]);
+    args.push(repo.clone().into());
+    assert!(git.run(&args, limits.step_timeout).unwrap().0.success());
+    let mut args = vec![OsString::from(format!("--git-dir={}", repo.display()))];
+    args.extend(os(&[
+        "fetch",
+        "--quiet",
+        "--depth=1",
+        "--",
+        fx.remote.to_str().unwrap(),
+        "+refs/heads/main:refs/shoephone/head",
+    ]));
+    assert!(git.run(&args, limits.fetch_timeout).unwrap().0.success());
+    let packs: Vec<String> = std::fs::read_dir(repo.join("objects/pack"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".pack"))
+        .collect();
+    assert_eq!(packs.len(), 1, "{packs:?}");
+    let loose = std::fs::read_dir(repo.join("objects"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.len() == 2)
+        .count();
+    assert_eq!(loose, 0, "no object was unpacked into a file of its own");
+}
+
+#[test]
+fn a_repository_over_its_bounds_is_killed_while_it_is_fetched() {
+    // Too many bytes in all, with no single file over the file limit.
+    let fx = Fx::new();
+    fx.write("big", &noise(8 * 1024 * 1024), false);
+    fx.commit("a large file");
+    let mut limits = Fx::limits();
+    limits.repo_bytes = 256 * 1024;
+    let (job, pinned) = fx.fetch_with(&limits);
+    assert_eq!(pinned.unwrap_err().category, "source_too_large");
+    assert!(!job.join("tree").exists());
+    // Too many files: a bound below what even an empty repository holds
+    // stops the fetch as soon as it is looked at.
+    let fx = Fx::new();
+    for i in 0..200 {
+        fx.write(
+            &format!("d{}/f{i}", i % 20),
+            format!("{i}\n").as_bytes(),
+            false,
+        );
+    }
+    fx.commit("many small files");
+    let mut limits = Fx::limits();
+    limits.repo_files = 3;
+    let (_, pinned) = fx.fetch_with(&limits);
+    let category = pinned.unwrap_err().category;
+    assert!(
+        category == "source_too_large" || category == "source_unavailable",
+        "{category}"
+    );
+    // The same repository within the bounds is fetched and exported, and
+    // within the tree's own bound on entries.
+    assert_eq!(usage(&fx.remote.join("d0")).1, 10);
+    fx.fetch().1.unwrap();
+    let mut limits = Fx::limits();
+    limits.tree.files = 100;
+    let (_, pinned) = fx.fetch_with(&limits);
+    assert_eq!(pinned.unwrap_err().category, "source_tree_too_large");
 }
 
 #[test]
@@ -424,26 +564,12 @@ fn a_fetch_or_an_export_past_its_time_limit_is_killed_and_refused() {
     limits.fetch_timeout = Duration::ZERO;
     let (_, pinned) = fx.fetch_with(&limits);
     assert_eq!(pinned.unwrap_err().category, "source_fetch_timeout");
-    assert!(!fx.source_dir().exists());
     let mut limits = Fx::limits();
     limits.tree.timeout = Duration::ZERO;
     let (_, pinned) = fx.fetch_with(&limits);
     assert_eq!(pinned.unwrap_err().category, "source_export_timeout");
     // And then, with time, it works: nothing was left in the way.
     fx.fetch().1.unwrap();
-}
-
-#[test]
-fn a_command_past_its_deadline_is_killed_with_its_group() {
-    let mut child = Command::new("/bin/sleep")
-        .arg("60")
-        .process_group(0)
-        .spawn()
-        .unwrap();
-    let started = Instant::now();
-    let status = wait_until(&mut child, Instant::now() + Duration::from_millis(100));
-    assert!(status.is_none());
-    assert!(started.elapsed() < Duration::from_secs(10));
 }
 
 #[test]
@@ -456,11 +582,11 @@ fn a_missing_branch_or_remote_is_a_failed_fetch() {
     let limits = Fx::limits();
     let gone = fx.jobs.join("no-such-repository");
     for (remote, branch) in [(remote, "release"), (gone.to_str().unwrap(), "main")] {
-        let err = fetch_source(&fx.cfg, "deploy-site", remote, branch, &job, &limits).unwrap_err();
+        let err = fetch_source(&fx.cfg, remote, branch, &job, None, &limits).unwrap_err();
         assert_eq!(err.category, "source_fetch_failed", "{remote} {branch}");
         assert!(err.detail.is_none() && err.addresses.is_empty());
         assert!(!job.join("tree").exists());
-        assert!(!fx.source_dir().exists());
+        assert!(!job.join("fetch").exists());
     }
     // A remote or a branch this runner would never fetch is refused before
     // git is started.
@@ -470,8 +596,16 @@ fn a_missing_branch_or_remote_is_a_failed_fetch() {
         ("http://git.example.internal/site.git", "main"),
         (remote, "main:refs/heads/other"),
         (remote, "--upload-pack=x"),
+        (
+            "https://user:example-token@git.example.internal/site.git",
+            "main",
+        ),
+        (
+            "https://example-token@git.example.internal/site.git",
+            "main",
+        ),
     ] {
-        let err = fetch_source(&fx.cfg, "deploy-site", remote, branch, &job, &limits).unwrap_err();
+        let err = fetch_source(&fx.cfg, remote, branch, &job, None, &limits).unwrap_err();
         assert_eq!(err.category, "source_unavailable", "{remote} {branch}");
     }
     assert_eq!(test_hooks_git_runs(&fx.cfg.state_dir), before);
@@ -499,6 +633,33 @@ fn only_the_transport_a_remote_needs_is_named() {
         (":path", None),
         ("host:", None),
         ("", None),
+        // A credential in the remote: refused, whatever the transport. A
+        // bare user name for ssh is not one.
+        (
+            "https://user:example-token@git.example.internal/site.git",
+            None,
+        ),
+        ("https://example-token@git.example.internal/site.git", None),
+        (
+            "https://x-access-token:example@git.example.internal/a/b.git",
+            None,
+        ),
+        (
+            "ssh://git:example-password@git.example.internal/site.git",
+            None,
+        ),
+        ("ssh://@git.example.internal/site.git", None),
+        ("git:example@git.example.internal:team/site.git", None),
+        ("a@b@git.example.internal:team/site.git", None),
+        ("@git.example.internal:team/site.git", None),
+        (
+            "https://git.example.internal/team/site@v2.git",
+            Some("https"),
+        ),
+        (
+            "ssh://deploy-bot@git.example.internal:2222/site.git",
+            Some("ssh"),
+        ),
     ] {
         assert_eq!(source_transport(remote), want, "{remote:?}");
     }
@@ -534,31 +695,7 @@ fn a_branch_name_can_only_name_one_branch() {
 }
 
 #[test]
-fn a_mirror_over_its_size_limit_is_made_again() {
-    let fx = Fx::new();
-    fx.write("page", b"one\n", false);
-    fx.commit("one");
-    fx.fetch().1.unwrap();
-    let left = fx.source_dir().join("left-behind");
-    std::fs::write(&left, b"x").unwrap();
-    // Within the limit the directory is kept as it is.
-    fx.fetch().1.unwrap();
-    assert!(left.exists());
-    let mut limits = Fx::limits();
-    limits.mirror_bytes = 1;
-    let head = g(&fx.remote, &["rev-parse", "HEAD"]);
-    assert_eq!(fx.fetch_with(&limits).1.unwrap().commit, head);
-    assert!(!left.exists(), "the directory was made again");
-    // Something that is not a directory where the recipe's should be.
-    std::fs::remove_dir_all(fx.source_dir()).unwrap();
-    std::os::unix::fs::symlink(&fx.jobs, fx.source_dir()).unwrap();
-    assert_eq!(fx.fetch().1.unwrap().commit, head);
-    assert!(std::fs::symlink_metadata(fx.source_dir()).unwrap().is_dir());
-    assert!(!fx.jobs.join("mirror.git").exists());
-}
-
-#[test]
-fn two_fetches_for_one_recipe_at_once_both_succeed() {
+fn fetches_at_once_share_nothing_and_all_succeed() {
     let fx = Fx::new();
     fx.write("page", b"one\n", false);
     let head = fx.commit("one");
@@ -570,7 +707,7 @@ fn two_fetches_for_one_recipe_at_once_both_succeed() {
             .map(|job| {
                 s.spawn(move || {
                     no_sandbox();
-                    fetch_source(cfg, "deploy-site", remote, "main", job, &Fx::limits()).unwrap()
+                    fetch_source(cfg, remote, "main", job, None, &Fx::limits()).unwrap()
                 })
             })
             .collect();
@@ -729,12 +866,13 @@ fn nothing_in_the_runners_environment_reaches_git() {
 #[test]
 fn the_git_command_has_only_the_environment_it_is_given() {
     let fx = Fx::new();
+    let limits = Fx::limits();
     let git = Git {
         cfg: &fx.cfg,
         owner: None,
         dir: &fx.jobs,
         transport: "file",
-        pack_bytes: 1024,
+        limits: &limits,
     };
     let cmd = git.command(&os(&["version"]));
     let names: Vec<String> = cmd
@@ -775,6 +913,8 @@ fn the_git_command_has_only_the_environment_it_is_given() {
         "protocol.file.allow=always",
         "http.followRedirects=false",
         "fetch.fsckObjects=true",
+        "fetch.unpackLimit=1",
+        "transfer.unpackLimit=1",
         "fetch.recurseSubmodules=false",
         "gc.auto=0",
     ] {
@@ -785,4 +925,42 @@ fn the_git_command_has_only_the_environment_it_is_given() {
         1
     );
     assert_eq!(cmd.get_current_dir(), Some(fx.jobs.as_path()));
+}
+
+#[test]
+fn the_sandbox_binds_the_tree_read_only_and_only_the_work_directory_writable() {
+    use super::super::sandbox::recipe_bwrap_args_in;
+    let fx = Fx::new();
+    let (work, tree) = (Path::new("/srv/jobs/7/work"), Path::new("/srv/jobs/7/tree"));
+    let program = Path::new("/opt/example/tool");
+    let text = |args: Vec<OsString>| -> Vec<String> {
+        args.iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    };
+    let with = text(recipe_bwrap_args_in(&fx.cfg, work, Some(tree), program, 11));
+    let at =
+        |args: &[String], window: &[&str]| args.windows(window.len()).position(|w| w == window);
+    // The tree: read-only, at its own path, and the working directory.
+    let ro = at(
+        &with,
+        &["--ro-bind", "/srv/jobs/7/tree", "/srv/jobs/7/tree"],
+    )
+    .unwrap();
+    let rw = at(&with, &["--bind", "/srv/jobs/7/work", "/srv/jobs/7/work"]).unwrap();
+    assert!(rw < ro);
+    assert!(at(&with, &["--chdir", "/srv/jobs/7/tree"]).is_some());
+    // One writable bind, and the job directory itself is not bound at all.
+    assert_eq!(with.iter().filter(|a| *a == "--bind").count(), 1);
+    assert!(!with.iter().any(|a| a == "/srv/jobs/7"));
+    // Without a tree the arguments are what they were.
+    let without = text(recipe_bwrap_args_in(&fx.cfg, work, None, program, 11));
+    assert_eq!(
+        without,
+        text(super::super::sandbox::recipe_bwrap_args(
+            &fx.cfg, work, program, 11
+        ))
+    );
+    assert!(at(&without, &["--chdir", "/srv/jobs/7/work"]).is_some());
+    assert!(!without.iter().any(|a| a.contains("tree")));
 }

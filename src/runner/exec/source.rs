@@ -30,29 +30,37 @@
 //!   the subject line are what git reported; they are shown to the
 //!   approver and are not in the signed bytes.
 //!
-//! One mirror per recipe, `state_dir/sources/<recipe>/mirror.git`, owned by
-//! `review_user`, keeps the objects between jobs. It is a cache: it is
-//! removed and made again when it is over its size limit and after any
-//! fetch or export that fails, and removing it by hand is safe. Only the
-//! polling thread fetches or exports, at a job's submit, and a
-//! process-wide lock is held across both, so two jobs never use a mirror at
-//! once. A worker never touches it: at claim it re-hashes the tree in its
-//! own job directory and nothing is fetched again.
+//! **Nothing git wrote is kept.** Each fetch gets a new, empty repository
+//! in a directory made for that job (`<job dir>/fetch`, the review user's),
+//! and the directory is removed when the export has ended, however it
+//! ended. There is no mirror between jobs, so nothing a fetch (or anything
+//! else running as the review user) leaves behind can steer a later one,
+//! and nothing is shared between jobs or threads.
+//!
+//! **Who owns what.** The job directory stays root's (0711). The exported
+//! tree, `<job dir>/tree`, is written by the root process and stays root's:
+//! directories 0750, files 0640 or 0750, group the recipe's user's, so that
+//! user can read it and nobody but root can change it, from the end of the
+//! export to the end of the job. The recipe's user gets one directory of
+//! its own, `<job dir>/work`, empty. At claim the worker hashes the tree
+//! again, where only root could have written it, and the sandbox mounts it
+//! read-only as the command's working directory.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder};
 use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Mutex;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+use super::give::give;
+use super::refuse;
 use super::sandbox::{settle_before_fork, verify_dropped, worker_ids};
 use super::secret::kill_group;
-use super::{hand_over, refuse};
 use crate::job::Failure;
 use crate::runner::config::RunnerConfig;
 use crate::runner::tree::{self, Limits};
@@ -61,10 +69,14 @@ use crate::text::{clean_subject, commit_id, printable};
 /// The directory of a job directory that holds a recipe's exported source
 /// tree. The command runs in it.
 pub const TREE_DIR: &str = "tree";
-/// Under `state_dir`: one directory per recipe that has a source.
-const SOURCES_DIR: &str = "sources";
-const MIRROR: &str = "mirror.git";
-/// The one ref a fetch writes in a mirror.
+/// The directory of a job directory that is the recipe's user's own: empty
+/// at the start, writable, and gone with the job.
+pub const WORK_DIR: &str = "work";
+/// The directory of a job directory that holds the repository of one fetch.
+/// The review user's; removed when the export has ended.
+const FETCH_DIR: &str = "fetch";
+const REPOSITORY: &str = "repo.git";
+/// The one ref a fetch writes.
 const HEAD_REF: &str = "refs/shoephone/head";
 /// Most bytes kept of what a git command wrote to standard error, for the
 /// runner's own log.
@@ -90,9 +102,12 @@ pub struct SourceLimits {
     pub step_timeout: Duration,
     /// Largest file a git command may write: the size of one pack.
     pub pack_bytes: u64,
-    /// Largest a recipe's mirror may be when a fetch starts; one over this
-    /// is removed and made again.
-    pub mirror_bytes: u64,
+    /// Most bytes the fetch's repository may hold, and most files. It is
+    /// measured while git runs, and git's process group is killed when
+    /// either is passed: the file-size limit bounds one file, and these
+    /// bound how many.
+    pub repo_bytes: u64,
+    pub repo_files: usize,
     /// The exported tree's bounds on bytes, entries and time. The same
     /// values as a trust archive's, except the time.
     pub tree: Limits,
@@ -101,9 +116,11 @@ pub struct SourceLimits {
 impl SourceLimits {
     /// The limits for a recipe whose `fetch_timeout_seconds` is `fetch`:
     /// a pack of at most 128 MiB (twice the tree's unpacked bound, so that
-    /// no tree within the bound fails for its pack), a mirror of at most
-    /// 512 MiB, 10 s for each small command, and the trust archive's bounds
-    /// on the tree (64 MiB, 10,000 entries) with 30 s to export it.
+    /// no tree within the bound fails for its pack), a repository of at
+    /// most 160 MiB in at most 500 files (a fetch is kept as one pack, so
+    /// a real one has a few dozen), 10 s for each small command, and the
+    /// trust archive's bounds on the tree (64 MiB, 10,000 entries) with
+    /// 30 s to export it.
     pub fn with_fetch_timeout(fetch: Duration) -> SourceLimits {
         let tree = Limits {
             timeout: Duration::from_secs(30),
@@ -113,7 +130,8 @@ impl SourceLimits {
             fetch_timeout: fetch,
             step_timeout: Duration::from_secs(10),
             pack_bytes: 2 * tree.unpacked_bytes,
-            mirror_bytes: 512 * 1024 * 1024,
+            repo_bytes: 2 * tree.unpacked_bytes + 32 * 1024 * 1024,
+            repo_files: 500,
             tree,
         }
     }
@@ -144,16 +162,35 @@ pub struct Pinned {
 /// and for `user@host:path`, `file` for `file://` and an absolute path.
 /// Plain `http://` and `git://` are refused (neither authenticates the
 /// server), and so is anything with `::` in it, which is how git spells a
-/// remote helper (`ext::` runs a command).
+/// remote helper (`ext::` runs a command), and any remote that carries a
+/// credential: `https://token@host/...`, `https://user:password@host/...`,
+/// `ssh://user:password@host/...`.
 pub fn source_transport(remote: &str) -> Option<&'static str> {
     if remote.contains("::") || remote.starts_with('-') {
         return None;
     }
-    if remote.starts_with("https://") {
-        return Some("https");
+    // What stands before the host. Anything there for `https` is a
+    // credential, and a `user:password` is one for any transport; a remote
+    // is an argument of a command, which every local user can read, and is
+    // written to logs. Only a bare user name for `ssh` is allowed.
+    let userinfo_ok = |rest: &str, user_allowed: bool| {
+        let authority = rest.split('/').next().unwrap_or("");
+        match authority.rsplit_once('@') {
+            None => true,
+            Some((user, _)) => {
+                user_allowed
+                    && !user.is_empty()
+                    && user
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            }
+        }
+    };
+    if let Some(rest) = remote.strip_prefix("https://") {
+        return userinfo_ok(rest, false).then_some("https");
     }
-    if remote.starts_with("ssh://") {
-        return Some("ssh");
+    if let Some(rest) = remote.strip_prefix("ssh://") {
+        return userinfo_ok(rest, true).then_some("ssh");
     }
     if remote.starts_with("file:///") || (remote.starts_with('/') && !remote.contains("://")) {
         return Some("file");
@@ -162,10 +199,15 @@ pub fn source_transport(remote: &str) -> Option<&'static str> {
         return None;
     }
     // `user@host:path`: a host part of plain characters before the first
-    // colon, and no slash before it.
+    // colon, at most one `@`, no slash before the colon, and no `@` after
+    // it (which would read as `user:password@host`).
     let (host, path) = remote.split_once(':')?;
     let plain = !host.is_empty()
         && !path.is_empty()
+        && host.matches('@').count() <= 1
+        && !host.starts_with('@')
+        && !host.ends_with('@')
+        && !path.contains('@')
         && host
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._@-".contains(&b));
@@ -188,14 +230,10 @@ pub fn source_branch_ok(branch: &str) -> bool {
             .all(|s| !s.is_empty() && !s.starts_with('.') && !s.ends_with(".lock"))
 }
 
-/// Held across a fetch and its export, so two jobs never use one mirror at
-/// once, whichever thread asks.
-static MIRRORS: Mutex<()> = Mutex::new(());
-
 /// For tests only: the state directory of every runner that has started a
 /// git command, once per command.
 #[cfg(any(test, feature = "test-hooks"))]
-static GIT_RUNS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+static GIT_RUNS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 /// For integration tests only: how many git commands have been started for
 /// the runner whose state directory is `state_dir`. Exists only with
@@ -212,22 +250,22 @@ pub fn test_hooks_git_runs(state_dir: &Path) -> usize {
 
 /// Who runs git and how.
 struct Git<'a> {
+    #[cfg_attr(not(any(test, feature = "test-hooks")), allow(dead_code))]
     cfg: &'a RunnerConfig,
     /// `review_user`'s ids, or `None` when the tests run without the
     /// sandbox.
     owner: Option<(u32, u32)>,
-    /// The recipe's directory under `state_dir/sources`: git's working
-    /// directory and its `HOME`.
+    /// This fetch's own directory: git's working directory and its `HOME`.
     dir: &'a Path,
     transport: &'static str,
-    pack_bytes: u64,
+    limits: &'a SourceLimits,
 }
 
 impl Git<'_> {
     /// `git <settings> <args>` as the review user. The environment is
     /// cleared and then holds only what is set here; the settings are given
-    /// on the command line, where they outrank the mirror's own `config`
-    /// file.
+    /// on the command line, where they outrank the repository's own
+    /// `config` file.
     fn command(&self, args: &[OsString]) -> Command {
         #[cfg(any(test, feature = "test-hooks"))]
         GIT_RUNS
@@ -250,6 +288,10 @@ impl Git<'_> {
             "http.followRedirects=false".to_string(),
             // What arrives is checked before it is kept.
             "fetch.fsckObjects=true".to_string(),
+            // What arrives is kept as one pack, however few objects it
+            // holds, so the limit on one file's size bounds it.
+            "fetch.unpackLimit=1".to_string(),
+            "transfer.unpackLimit=1".to_string(),
             "fetch.recurseSubmodules=false".to_string(),
             "submodule.recurse=false".to_string(),
             // Nothing is started in the background.
@@ -290,8 +332,8 @@ impl Git<'_> {
         }
         let owner = self.owner;
         let limit = libc::rlimit {
-            rlim_cur: self.pack_bytes as libc::rlim_t,
-            rlim_max: self.pack_bytes as libc::rlim_t,
+            rlim_cur: self.limits.pack_bytes as libc::rlim_t,
+            rlim_max: self.limits.pack_bytes as libc::rlim_t,
         };
         // SAFETY: the closure calls only async-signal-safe functions
         // (getuid and friends, setrlimit) and does not allocate.
@@ -318,21 +360,55 @@ impl Git<'_> {
             .map_err(|_| refuse("source_unavailable"))
     }
 
-    /// Runs one git command to its end or its time limit and returns its
-    /// exit status (`None` when it was killed at the limit) with at most
-    /// [`MAX_ANSWER_BYTES`] of its standard output.
-    fn run(
-        &self,
-        args: &[OsString],
-        timeout: Duration,
-    ) -> Result<(Option<ExitStatus>, Vec<u8>), Failure> {
+    /// Runs one git command to its end, its time limit, or the moment this
+    /// fetch's directory goes over its bounds, and returns how it ended
+    /// with at most [`MAX_ANSWER_BYTES`] of its standard output.
+    fn run(&self, args: &[OsString], timeout: Duration) -> Result<(End, Vec<u8>), Failure> {
         let mut child = self.spawn(args)?;
         let out = drain(child.stdout.take(), MAX_ANSWER_BYTES);
         let err = drain(child.stderr.take(), MAX_STDERR_BYTES);
-        let status = wait_until(&mut child, Instant::now() + timeout);
+        let deadline = Instant::now() + timeout;
+        let end = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break End::Exited(status),
+                Ok(None) if self.over_its_bounds() => break End::TooLarge,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => break End::TimedOut,
+            }
+        };
+        if !matches!(end, End::Exited(_)) {
+            kill_group(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         let stdout = out.recv_timeout(READER_GRACE).unwrap_or_default();
-        log_stderr(args, status, &err);
-        Ok((status, stdout))
+        log_stderr(args, end, &err);
+        Ok((end, stdout))
+    }
+
+    /// True when this fetch's directory holds more bytes or more files than
+    /// it may.
+    fn over_its_bounds(&self) -> bool {
+        let (bytes, files) = usage(self.dir);
+        bytes > self.limits.repo_bytes || files > self.limits.repo_files
+    }
+}
+
+/// How a git command ended.
+#[derive(Debug, Clone, Copy)]
+enum End {
+    Exited(ExitStatus),
+    /// Killed at its time limit.
+    TimedOut,
+    /// Killed because the fetch's directory went over its bounds.
+    TooLarge,
+}
+
+impl End {
+    fn success(self) -> bool {
+        matches!(self, End::Exited(s) if s.success())
     }
 }
 
@@ -352,32 +428,13 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>, cap: u64) -> mpsc::Receiver<
     rx
 }
 
-/// Waits for `child` until `deadline`. Past it the child's whole process
-/// group is killed and `None` is returned.
-fn wait_until(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Some(status),
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            _ => {
-                kill_group(child.id());
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-}
-
 /// One line in the runner's own log for a git command that did not end
 /// well: its first argument, how it ended, and what it wrote to standard
 /// error, made printable and cut. The text is the remote's as much as
 /// git's, so it goes nowhere else.
-fn log_stderr(args: &[OsString], status: Option<ExitStatus>, err: &mpsc::Receiver<Vec<u8>>) {
+fn log_stderr(args: &[OsString], end: End, err: &mpsc::Receiver<Vec<u8>>) {
     let text = err.recv_timeout(READER_GRACE).unwrap_or_default();
-    if status.is_some_and(|s| s.success()) {
+    if end.success() {
         return;
     }
     let verb = args
@@ -389,27 +446,33 @@ fn log_stderr(args: &[OsString], status: Option<ExitStatus>, err: &mpsc::Receive
         .chars()
         .take(500)
         .collect();
-    let ended = match status {
-        None => "killed at its time limit".to_string(),
-        Some(s) => s.to_string(),
+    let ended = match end {
+        End::TimedOut => "killed at its time limit".to_string(),
+        End::TooLarge => "killed: its repository went over its size limit".to_string(),
+        End::Exited(s) => s.to_string(),
     };
     eprintln!("shoephone-runner: git {verb}: {ended}: {text}");
 }
 
-/// The bytes of every file under `dir`, without following a symlink; what
-/// cannot be read counts as nothing.
-fn size_of(dir: &Path) -> u64 {
+/// The bytes and the number of entries under `dir`, without following a
+/// symlink; what cannot be read counts as nothing.
+fn usage(dir: &Path) -> (u64, usize) {
     let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
+        return (0, 0);
     };
     entries
         .filter_map(|e| e.ok())
         .map(|e| match fs::symlink_metadata(e.path()) {
-            Ok(m) if m.is_dir() => size_of(&e.path()),
-            Ok(m) if m.is_file() => m.len(),
-            _ => 0,
+            Ok(m) if m.is_dir() => {
+                let (bytes, files) = usage(&e.path());
+                (bytes, files + 1)
+            }
+            Ok(m) => (m.len(), 1),
+            Err(_) => (0, 1),
         })
-        .fold(0, u64::saturating_add)
+        .fold((0, 0), |(b, f), (bytes, files)| {
+            (b.saturating_add(bytes), f + files)
+        })
 }
 
 fn remove(path: &Path) {
@@ -424,87 +487,103 @@ fn remove(path: &Path) {
     }
 }
 
-/// The recipe's directory under `state_dir/sources`, made if it is not
-/// there (0700, owned by the review user) and made again if it is not a
-/// directory or holds more than `mirror_bytes`. `state_dir/sources` itself
-/// is 0711 and root's, like `state_dir/jobs`.
-fn source_dir(
-    cfg: &RunnerConfig,
-    recipe: &str,
-    owner: Option<(u32, u32)>,
-    mirror_bytes: u64,
-) -> Result<PathBuf, Failure> {
-    let unavailable = |_| refuse("source_unavailable");
-    let sources = cfg.state_dir.join(SOURCES_DIR);
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o711)
-        .create(&sources)
-        .and_then(|()| fs::set_permissions(&sources, fs::Permissions::from_mode(0o711)))
-        .map_err(unavailable)?;
-    let dir = sources.join(recipe);
-    let usable = fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir());
-    if usable && size_of(&dir) > mirror_bytes {
-        eprintln!(
-            "shoephone-runner: the source mirror of recipe {recipe} is over its size limit; making it again"
-        );
-    } else if usable {
-        return Ok(dir);
+/// A new directory `path`, with `mode`, replacing whatever was there.
+fn fresh(path: &Path, mode: u32) -> io::Result<()> {
+    remove(path);
+    DirBuilder::new().mode(mode).create(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+/// Makes the exported tree what the recipe's user may read and nobody but
+/// root may change: every directory 0750, every file 0640, or 0750 where
+/// `modes` (what the unpack returned) says executable, and the group
+/// `gid`. The owner stays root. Run by the root process on a tree only it
+/// has been able to write, children before their directory, so nothing is
+/// opened to the group before it is in its final state.
+fn seal(dir: &Path, rel: &str, modes: &BTreeMap<String, u32>, gid: Option<u32>) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| io::Error::other("a name is not UTF-8"))?;
+        let path = entry.path();
+        let rel = if rel.is_empty() {
+            name
+        } else {
+            format!("{rel}/{name}")
+        };
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            seal(&path, &rel, modes, gid)?;
+            continue;
+        }
+        if !meta.is_file() {
+            return Err(io::Error::other("not a regular file"));
+        }
+        let executable = modes.get(&rel).is_some_and(|m| m & 0o100 != 0);
+        std::os::unix::fs::lchown(&path, None, gid)?;
+        let mode = if executable { 0o750 } else { 0o640 };
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
     }
-    remove(&dir);
-    DirBuilder::new()
-        .mode(0o700)
-        .create(&dir)
-        .map_err(unavailable)?;
-    hand_over(&dir, owner).map_err(|_| refuse("source_unavailable"))?;
-    Ok(dir)
+    std::os::unix::fs::lchown(dir, None, gid)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o750))
 }
 
 fn os(args: &[&str]) -> Vec<OsString> {
     args.iter().map(OsString::from).collect()
 }
 
-/// Fetches the head of `branch` from `remote` into `recipe`'s mirror and
-/// exports that commit's tree into the new directory `job_dir/tree`.
-/// Returns the tree's digest with the commit id and subject line.
+/// Fetches the head of `branch` from `remote` into a new repository of this
+/// job's own and exports that commit's tree into the new directory
+/// `job_dir/tree`. Returns the tree's digest with the commit id and subject
+/// line. `recipe_gid` is the group of the recipe's user, which may read the
+/// tree (`None` when the tests run without the sandbox).
 ///
-/// Call it before the job directory is handed to the recipe's user. On any
-/// error nothing is pinned, the mirror is removed (a command killed part
-/// way can leave it unusable), and the caller discards the job directory.
+/// `job_dir` is root's and stays root's; it is made 0711 here so the review
+/// user can reach its fetch directory and, later, the recipe's user its
+/// tree and its work directory. The fetch directory is removed before this
+/// returns, whatever happened. On an error the caller discards the job
+/// directory.
 ///
 /// Refusals, each a category with no detail: `source_unavailable` (git
 /// could not be started, or a directory could not be made),
 /// `source_fetch_timeout`, `source_fetch_failed` (the remote, the branch,
 /// the transport, a pack over the size limit, or objects that failed
-/// git's checks), `source_commit_unreadable`, `source_export_timeout`,
-/// `source_export_failed`, `source_tree_refused` (an entry that is not a
-/// regular file or a directory, a hostile name) and `source_tree_too_large`.
+/// git's checks), `source_too_large` (the repository went over its bounds
+/// while it was fetched), `source_commit_unreadable`,
+/// `source_export_timeout`, `source_export_failed`, `source_tree_refused`
+/// (an entry that is not a regular file or a directory, a hostile name) and
+/// `source_tree_too_large`.
 pub fn fetch_source(
     cfg: &RunnerConfig,
-    recipe: &str,
     remote: &str,
     branch: &str,
     job_dir: &Path,
+    recipe_gid: Option<u32>,
     limits: &SourceLimits,
 ) -> Result<Pinned, Failure> {
+    let unavailable = |_| refuse("source_unavailable");
     let transport = source_transport(remote).ok_or_else(|| refuse("source_unavailable"))?;
     if !source_branch_ok(branch) {
         return Err(refuse("source_unavailable"));
     }
     let owner = worker_ids(&cfg.review_user).map_err(|_| refuse("source_unavailable"))?;
-    let _one_at_a_time = MIRRORS.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = source_dir(cfg, recipe, owner, limits.mirror_bytes)?;
+    fs::set_permissions(job_dir, fs::Permissions::from_mode(0o711)).map_err(unavailable)?;
+    // A new, empty directory, made by root in a directory only root can
+    // write, and then given to the review user.
+    let dir = job_dir.join(FETCH_DIR);
+    fresh(&dir, 0o700).map_err(unavailable)?;
+    give(&dir, owner).map_err(|_| refuse("source_unavailable"))?;
     let git = Git {
         cfg,
         owner,
         dir: &dir,
         transport,
-        pack_bytes: limits.pack_bytes,
+        limits,
     };
-    let pinned = pin(&git, remote, branch, job_dir, limits);
-    if pinned.is_err() {
-        remove(&dir);
-    }
+    let pinned = pin(&git, remote, branch, job_dir, recipe_gid);
+    remove(&dir);
     pinned
 }
 
@@ -513,22 +592,20 @@ fn pin(
     remote: &str,
     branch: &str,
     job_dir: &Path,
-    limits: &SourceLimits,
+    recipe_gid: Option<u32>,
 ) -> Result<Pinned, Failure> {
-    let mirror = git.dir.join(MIRROR);
+    let limits = git.limits;
+    let repository = git.dir.join(REPOSITORY);
     let git_dir = {
         let mut arg = OsString::from("--git-dir=");
-        arg.push(&mirror);
+        arg.push(&repository);
         arg
     };
-    let ok = |status: Option<ExitStatus>| status.is_some_and(|s| s.success());
-    if fs::symlink_metadata(mirror.join("HEAD")).is_err() {
-        let mut args = os(&["init", "--quiet", "--bare", "--template="]);
-        args.push(mirror.clone().into());
-        let (status, _) = git.run(&args, limits.step_timeout)?;
-        if !ok(status) {
-            return Err(refuse("source_unavailable"));
-        }
+    let mut args = os(&["init", "--quiet", "--bare", "--template="]);
+    args.push(repository.clone().into());
+    let (end, _) = git.run(&args, limits.step_timeout)?;
+    if !end.success() {
+        return Err(refuse("source_unavailable"));
     }
 
     // One commit, no tags, no submodules, into one ref of the runner's own.
@@ -545,8 +622,9 @@ fn pin(
     ]));
     args.push(format!("+refs/heads/{branch}:{HEAD_REF}").into());
     match git.run(&args, limits.fetch_timeout)? {
-        (None, _) => return Err(refuse("source_fetch_timeout")),
-        (status, _) if !ok(status) => return Err(refuse("source_fetch_failed")),
+        (End::TimedOut, _) => return Err(refuse("source_fetch_timeout")),
+        (End::TooLarge, _) => return Err(refuse("source_too_large")),
+        (end, _) if !end.success() => return Err(refuse("source_fetch_failed")),
         _ => {}
     }
 
@@ -554,36 +632,35 @@ fn pin(
     let mut args = vec![git_dir.clone()];
     args.extend(os(&["rev-parse", "--verify", "--quiet"]));
     args.push(format!("{HEAD_REF}^{{commit}}").into());
-    let (status, out) = git.run(&args, limits.step_timeout)?;
+    let (end, out) = git.run(&args, limits.step_timeout)?;
     let commit = String::from_utf8(out)
         .map_err(|_| unreadable())?
         .trim_end()
         .to_string();
-    if !ok(status) || !commit_id(&commit) {
+    if !end.success() || !commit_id(&commit) {
         return Err(unreadable());
     }
     let mut args = vec![git_dir.clone()];
     args.extend(os(&["log", "-1", "--format=%s", &commit, "--"]));
-    let (status, out) = git.run(&args, limits.step_timeout)?;
-    if !ok(status) {
+    let (end, out) = git.run(&args, limits.step_timeout)?;
+    if !end.success() {
         return Err(unreadable());
     }
     let subject = clean_subject(&String::from_utf8_lossy(&out));
 
+    // Root's, and only root's, while it is written.
     let tree_dir = job_dir.join(TREE_DIR);
-    DirBuilder::new()
-        .mode(0o700)
-        .create(&tree_dir)
-        .map_err(|_| refuse("source_unavailable"))?;
+    fresh(&tree_dir, 0o700).map_err(|_| refuse("source_unavailable"))?;
     let mut args = vec![git_dir];
     args.extend(os(&["archive", "--format=tar", &commit]));
     let modes = export(git, &args, &tree_dir, &limits.tree)?;
-    let named = |f: Failure| match f.category.as_str() {
-        "tree_too_large" => refuse("source_tree_too_large"),
-        _ => refuse("source_tree_refused"),
-    };
-    tree::apply_modes(&tree_dir, &modes).map_err(named)?;
-    let exported = tree::whole_tree(&tree_dir, &limits.tree).map_err(named)?;
+    seal(&tree_dir, "", &modes, recipe_gid).map_err(|_| refuse("source_tree_refused"))?;
+    let exported = tree::whole_tree(&tree_dir, &limits.tree).map_err(|f| {
+        refuse(match f.category.as_str() {
+            "tree_too_large" => "source_tree_too_large",
+            _ => "source_tree_refused",
+        })
+    })?;
     Ok(Pinned {
         tree: tree::digest(&exported),
         commit,
@@ -600,7 +677,7 @@ fn export(
     args: &[OsString],
     into: &Path,
     limits: &Limits,
-) -> Result<std::collections::BTreeMap<String, u32>, Failure> {
+) -> Result<BTreeMap<String, u32>, Failure> {
     let mut child = git.spawn(args)?;
     let mut stdout = child
         .stdout
@@ -608,15 +685,36 @@ fn export(
         .ok_or_else(|| refuse("source_unavailable"))?;
     let err = drain(child.stderr.take(), MAX_STDERR_BYTES);
     // The unpacker checks its deadline between reads; this ends a read
-    // that never returns, by killing whoever holds the other end.
+    // that never returns, by killing whoever holds the other end, and ends
+    // a git that fills its own directory while it is supposed to be
+    // writing to the pipe.
     let (done, watch) = mpsc::channel::<()>();
     let (pid, timeout) = (child.id(), limits.timeout);
+    let (dir, max_bytes, max_files) = (
+        git.dir.to_path_buf(),
+        git.limits.repo_bytes,
+        git.limits.repo_files,
+    );
     let watchdog = std::thread::spawn(move || {
-        if watch.recv_timeout(timeout) == Err(RecvTimeoutError::Timeout) {
-            kill_group(pid);
-            return true;
+        let started = Instant::now();
+        loop {
+            match watch.recv_timeout(Duration::from_millis(50)) {
+                Err(RecvTimeoutError::Timeout) => {}
+                _ => return None,
+            }
+            let (bytes, files) = usage(&dir);
+            let stop = if started.elapsed() >= timeout {
+                Some(End::TimedOut)
+            } else if bytes > max_bytes || files > max_files {
+                Some(End::TooLarge)
+            } else {
+                None
+            };
+            if stop.is_some() {
+                kill_group(pid);
+                return stop;
+            }
         }
-        false
     });
     let unpacked = tree::unpack_stream(&mut stdout, into, limits).and_then(|modes| {
         // The unpacker stops at the archive's end marker. git pads what it
@@ -641,27 +739,43 @@ fn export(
     drop(done);
     // Joined before the child is reaped, so the watchdog can never signal
     // a process id that has been given to something else.
-    let timed_out = watchdog.join().unwrap_or(false);
-    let status = wait_until(&mut child, Instant::now() + READER_GRACE);
-    log_stderr(args, status, &err);
-    match unpacked {
-        Err(_) if timed_out => Err(refuse("source_export_timeout")),
-        Err(f) => Err(refuse(match f.category.as_str() {
+    let stopped = watchdog.join().unwrap_or(None);
+    let deadline = Instant::now() + READER_GRACE;
+    let end = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break End::Exited(status),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                kill_group(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                break End::TimedOut;
+            }
+        }
+    };
+    log_stderr(args, stopped.unwrap_or(end), &err);
+    match (stopped, unpacked) {
+        (Some(End::TooLarge), _) => Err(refuse("source_too_large")),
+        (Some(_), _) => Err(refuse("source_export_timeout")),
+        (None, Err(f)) => Err(refuse(match f.category.as_str() {
             "archive_entry_refused" => "source_tree_refused",
             "archive_too_large" => "source_tree_too_large",
             "archive_timeout" => "source_export_timeout",
             _ => "source_export_failed",
         })),
-        Ok(_) if timed_out => Err(refuse("source_export_timeout")),
-        Ok(_) if !status.is_some_and(|s| s.success()) => Err(refuse("source_export_failed")),
-        Ok(modes) => Ok(modes),
+        (None, Ok(_)) if !end.success() => Err(refuse("source_export_failed")),
+        (None, Ok(modes)) => Ok(modes),
     }
 }
 
 /// The digest of the source tree in `job_dir/tree` as it is now, by the
 /// same walk and the same bounds as at the submit. The worker calls it at
 /// claim, before a secret is resolved, and compares it with the digest the
-/// approver signed. `Err` means the tree can no longer be hashed at all (it
+/// approver signed. The tree is root's, so only root could have changed it
+/// since; the check is made all the same, and it is what the signature is
+/// held to. `Err` means the tree can no longer be hashed at all (it
 /// is gone, or holds something a source tree may not), which is a changed
 /// tree too.
 pub fn source_tree_digest(job_dir: &Path) -> Result<String, Failure> {

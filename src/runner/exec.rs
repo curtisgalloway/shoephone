@@ -25,6 +25,7 @@
 //! `state_dir/projects/<p>/plans/<job>.tfplan` (root, 0600), and that copy
 //! is what is hashed, shown and applied.
 
+mod give;
 mod log;
 mod recipe;
 mod sandbox;
@@ -51,10 +52,11 @@ use crate::runner::plan::{Phase, Summary, categorize_masked, summarize};
 use crate::runner::schema::Canonical;
 use crate::runner::state::{ProjectPaths, write_atomic};
 
+pub use give::give;
 pub use log::prune_logs;
 pub use recipe::{
     RecipeJob, RecipeRun, check_recipe_context, recipe_context_digest, recipe_finish_result,
-    recipe_owner, reserve_result_descriptor, resolve_recipe, run_recipe,
+    recipe_owner, reserve_result_descriptor, resolve_recipe, run_recipe, run_recipe_in_tree,
 };
 pub use sandbox::preflight;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -64,8 +66,8 @@ pub use secret::{Resolved, Secret, resolve};
 #[cfg(any(test, feature = "test-hooks"))]
 pub use source::test_hooks_git_runs;
 pub use source::{
-    FETCH_TIMEOUT_SECONDS, Pinned, SourceLimits, TREE_DIR, fetch_source, source_branch_ok,
-    source_transport, source_tree_digest,
+    FETCH_TIMEOUT_SECONDS, Pinned, SourceLimits, TREE_DIR, WORK_DIR, fetch_source,
+    source_branch_ok, source_transport, source_tree_digest,
 };
 
 use log::open_log;

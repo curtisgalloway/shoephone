@@ -1742,12 +1742,6 @@ impl Runner {
                 );
                 break;
             }
-            if recipe.source().is_some() {
-                eprintln!(
-                    "shoephone-runner: recipe {name} names a source tree, which this runner cannot run yet; not listed"
-                );
-                continue;
-            }
             match recipe.catalog_entry() {
                 Ok(entry) => recipes.push(entry),
                 Err(f) => eprintln!(
@@ -2795,10 +2789,10 @@ impl Runner {
                 let limits = exec::SourceLimits::with_fetch_timeout(recipe.fetch_timeout());
                 let pinned = exec::fetch_source(
                     &self.cfg,
-                    recipe.name(),
                     &source.remote,
                     &source.branch,
                     job_dir,
+                    owner.map(|(_, gid)| gid),
                     &limits,
                 )
                 .map_err(|f| {
@@ -2820,7 +2814,23 @@ impl Runner {
                 pinned.as_ref().map(|p| p.tree.clone()),
             )
             .map_err(recipe_stop)?;
-        exec::hand_over(job_dir, owner).map_err(|f| plan_failed(category_only(&f)))?;
+        // What the recipe's user is given. With no source: the job
+        // directory, empty, as before. With one: only an empty `work`
+        // directory inside it. The job directory and the tree in it stay
+        // root's, so the user can read the tree and can neither change it
+        // nor put something else where it is.
+        let own = match &pinned {
+            None => job_dir.to_path_buf(),
+            Some(_) => {
+                let work = job_dir.join(exec::WORK_DIR);
+                DirBuilder::new()
+                    .mode(0o700)
+                    .create(&work)
+                    .map_err(|_| plan_failed(failure("job_dir_unavailable")))?;
+                work
+            }
+        };
+        exec::give(&own, owner).map_err(|f| plan_failed(category_only(&f)))?;
         let context = exec::recipe_context_digest(&self.cfg, recipe)
             .map_err(|f| plan_failed(category_only(&f)))?;
         // The runner nonce is recorded for this job before the scope leaves
@@ -3205,13 +3215,14 @@ impl RecipeCtx {
             return Err(failure("scope_mismatch"));
         }
         // A recipe with a source runs in the tree that was exported into
-        // its job directory at the submit. That directory has belonged to
-        // the recipe's user since then, so the tree is hashed again here,
-        // before any secret is resolved, and must still have the digest the
-        // approver signed. The branch is not fetched again: what runs is
-        // the tree that was signed, whatever has been pushed since.
-        let work_dir = match &approved.tree {
-            None => p.job_dir.clone(),
+        // its job directory at the submit. The tree has been root's since
+        // then, readable by the recipe's user and writable by nobody else,
+        // and it is hashed again here all the same, before any secret is
+        // resolved: it must still have the digest the approver signed. The
+        // branch is not fetched again: what runs is the tree that was
+        // signed, whatever has been pushed since.
+        let tree_dir = match &approved.tree {
+            None => None,
             Some(signed) => {
                 let now = exec::source_tree_digest(&p.job_dir);
                 if now.as_ref().ok() != Some(signed) {
@@ -3222,7 +3233,7 @@ impl RecipeCtx {
                     );
                     return Err(failure("source_tree_changed"));
                 }
-                p.job_dir.join(exec::TREE_DIR)
+                Some(p.job_dir.join(exec::TREE_DIR))
             }
         };
         // The definition is hashed again here, before any secret is
@@ -3245,20 +3256,36 @@ impl RecipeCtx {
         if self.test_panic == Some(TestPanic::AfterStart) {
             panic!("injected by a test, after the start was journaled");
         }
-        // The command's directory: the job directory, or the source tree
-        // in it. Only that directory is bound into the sandbox.
+        // With a source tree the command runs in the tree, read-only, and
+        // the directory it can write is `work`; without one both are the
+        // job directory, as before.
+        let own = match &tree_dir {
+            None => p.job_dir.clone(),
+            Some(_) => p.job_dir.join(exec::WORK_DIR),
+        };
         let job = exec::RecipeJob {
             id: p.id,
-            dir: &work_dir,
+            dir: &own,
         };
-        let outcome = exec::run_recipe(
-            &self.cfg,
-            recipe,
-            &job,
-            args,
-            &approved.definition,
-            &resolved,
-        );
+        let outcome = match &tree_dir {
+            None => exec::run_recipe(
+                &self.cfg,
+                recipe,
+                &job,
+                args,
+                &approved.definition,
+                &resolved,
+            ),
+            Some(tree) => exec::run_recipe_in_tree(
+                &self.cfg,
+                recipe,
+                &job,
+                tree,
+                args,
+                &approved.definition,
+                &resolved,
+            ),
+        };
         drop(resolved);
         outcome
     }

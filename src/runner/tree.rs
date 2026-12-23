@@ -742,29 +742,6 @@ pub fn whole_tree(root: &Path, limits: &Limits) -> Result<Tree, Failure> {
     })
 }
 
-/// Gives every file under `root` the owner permissions its recorded mode
-/// asks for: 0700 when `modes` says executable, else 0600. [`unpack`] and
-/// [`unpack_stream`] write every file 0600; a source tree a command runs in
-/// needs its scripts executable, and [`whole_tree`] reads the mode back
-/// from the owner-execute bit. `modes` is what the unpack returned, so
-/// every path in it is a regular file this process just created.
-pub fn apply_modes(root: &Path, modes: &BTreeMap<String, u32>) -> Result<(), Failure> {
-    for (rel, mode) in modes {
-        if mode & 0o100 == 0 {
-            continue;
-        }
-        let abs = rel.split('/').fold(root.to_path_buf(), |p, c| p.join(c));
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&abs)
-            .map_err(|_| fail("tree_entry_refused", "a file is unreadable"))?;
-        file.set_permissions(fs::Permissions::from_mode(0o700))
-            .map_err(|_| fail("tree_entry_refused", "a mode cannot be set"))?;
-    }
-    Ok(())
-}
-
 /// SHA-256 over the sorted `"{path}\0{mode:o}\0{sha256}\n"` lines.
 pub fn digest(tree: &Tree) -> String {
     let mut hasher = Sha256::new();
@@ -1123,6 +1100,161 @@ mod tests {
         assert_eq!(tree.files["d/run.sh"].mode, 0o755);
         assert_eq!(tree.files["d/plain"].mode, 0o644);
         assert_eq!(tree.files["d/main.tf"].mode, 0o644);
+    }
+
+    /// A plain tar, as `git archive` writes one: no gzip.
+    fn plain(mut tar: Vec<u8>) -> Vec<u8> {
+        tar.extend_from_slice(&[0u8; 1024]);
+        tar
+    }
+
+    #[test]
+    fn a_tar_stream_is_unpacked_under_the_same_rules_and_bounds() {
+        let mut t = Vec::new();
+        raw_entry(&mut t, "d/", b'5', 0o755, b"");
+        raw_entry(&mut t, "d/run.sh", b'0', 0o775, b"x");
+        raw_entry(&mut t, "d/plain", b'0', 0o664, b"yy");
+        let dir = tempfile::tempdir().unwrap();
+        let modes = unpack_stream(&plain(t)[..], dir.path(), &Limits::default()).unwrap();
+        assert_eq!(modes["d/run.sh"], 0o755);
+        assert_eq!(modes["d/plain"], 0o644);
+        assert_eq!(fs::read(dir.path().join("d/plain")).unwrap(), b"yy");
+        // Every refusal of the gzipped form holds for the stream.
+        let stream_refused = |t: Vec<u8>, limits: &Limits| {
+            let dir = tempfile::tempdir().unwrap();
+            let err = unpack_stream(&plain(t)[..], dir.path(), limits).unwrap_err();
+            (err.category, dir)
+        };
+        for kind in *b"12346" {
+            let mut t = Vec::new();
+            raw_entry(&mut t, "odd", kind, 0o644, b"");
+            let (category, dir) = stream_refused(t, &Limits::default());
+            assert_eq!(category, "archive_entry_refused", "{kind}");
+            assert!(fs::symlink_metadata(dir.path().join("odd")).is_err());
+        }
+        for name in ["a/../../evil", "/abs/evil", "a\u{202e}b", ".git/config"] {
+            let mut t = Vec::new();
+            raw_entry(&mut t, name, b'0', 0o644, b"x");
+            assert_eq!(
+                stream_refused(t, &Limits::default()).0,
+                "archive_entry_refused"
+            );
+        }
+        let mut t = Vec::new();
+        for i in 0..5 {
+            raw_entry(&mut t, &format!("f{i}"), b'0', 0o644, b"x");
+        }
+        let few = Limits {
+            files: 3,
+            ..Limits::default()
+        };
+        assert_eq!(stream_refused(t, &few).0, "archive_too_large");
+        let mut t = Vec::new();
+        raw_entry(&mut t, "big", b'0', 0o644, &vec![b'a'; 300 * 1024]);
+        let small = Limits {
+            unpacked_bytes: 100 * 1024,
+            ..Limits::default()
+        };
+        let (category, dir) = stream_refused(t, &small);
+        assert_eq!(category, "archive_too_large");
+        assert!(fs::metadata(dir.path().join("big")).map_or(0, |m| m.len()) <= 100 * 1024);
+        let mut t = Vec::new();
+        raw_entry(&mut t, "a", b'0', 0o644, b"x");
+        let late = Limits {
+            timeout: Duration::ZERO,
+            ..Limits::default()
+        };
+        assert_eq!(stream_refused(t, &late).0, "archive_timeout");
+        assert_eq!(
+            stream_refused(vec![0xff; 512], &Limits::default()).0,
+            "archive_malformed"
+        );
+    }
+
+    #[test]
+    fn a_whole_tree_lists_everything_and_refuses_what_a_source_tree_may_not_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("a/empty")).unwrap();
+        fs::write(root.join("a/f"), b"one").unwrap();
+        fs::write(root.join("run"), b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(root.join("run"), fs::Permissions::from_mode(0o750)).unwrap();
+        fs::write(root.join("main.tfstate"), b"kept: nothing is skipped").unwrap();
+        let limits = Limits::default();
+        let tree = whole_tree(root, &limits).unwrap();
+        let listed: Vec<(&str, u32)> = tree
+            .files
+            .iter()
+            .map(|(k, f)| (k.as_str(), f.mode))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("a", DIR_MODE),
+                ("a/empty", DIR_MODE),
+                ("a/f", 0o644),
+                ("main.tfstate", 0o644),
+                ("run", 0o755),
+            ]
+        );
+        let base = digest(&tree);
+        assert_eq!(digest(&whole_tree(root, &limits).unwrap()), base);
+        // An empty directory more or less is a different tree.
+        fs::remove_dir(root.join("a/empty")).unwrap();
+        assert_ne!(digest(&whole_tree(root, &limits).unwrap()), base);
+        fs::create_dir(root.join("a/empty")).unwrap();
+        assert_eq!(digest(&whole_tree(root, &limits).unwrap()), base);
+        // The bounds.
+        let few = Limits {
+            files: 4,
+            ..Limits::default()
+        };
+        assert_eq!(
+            whole_tree(root, &few).unwrap_err().category,
+            "tree_too_large"
+        );
+        let small = Limits {
+            unpacked_bytes: 10,
+            ..Limits::default()
+        };
+        assert_eq!(
+            whole_tree(root, &small).unwrap_err().category,
+            "tree_too_large"
+        );
+        // What a source tree may not hold, each in turn.
+        let refused = |plant: &dyn Fn(&Path)| {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join("f"), b"x").unwrap();
+            plant(dir.path());
+            whole_tree(dir.path(), &Limits::default())
+                .unwrap_err()
+                .category
+        };
+        let link = |r: &Path| std::os::unix::fs::symlink("f", r.join("l")).unwrap();
+        assert_eq!(refused(&link), "tree_entry_refused");
+        let fifo = |r: &Path| {
+            use std::os::unix::ffi::OsStrExt;
+            let p = std::ffi::CString::new(r.join("p").as_os_str().as_bytes()).unwrap();
+            // SAFETY: the path is NUL-terminated.
+            assert_eq!(unsafe { libc::mkfifo(p.as_ptr(), 0o600) }, 0);
+        };
+        assert_eq!(refused(&fifo), "tree_entry_refused");
+        let setid = |r: &Path| {
+            fs::set_permissions(r.join("f"), fs::Permissions::from_mode(0o4755)).unwrap()
+        };
+        assert_eq!(refused(&setid), "tree_entry_refused");
+        let hidden = |r: &Path| fs::write(r.join("a\u{202e}b"), b"x").unwrap();
+        assert_eq!(refused(&hidden), "tree_entry_refused");
+        // The root itself must be a directory, not a link to one.
+        let outer = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(root, outer.path().join("t")).unwrap();
+        assert_eq!(
+            whole_tree(&outer.path().join("t"), &limits)
+                .unwrap_err()
+                .category,
+            "tree_entry_refused"
+        );
+        assert!(whole_tree(&outer.path().join("absent"), &limits).is_err());
     }
 
     const UMASK_CHILD: &str = "SHOEPHONE_TREE_UMASK_CHILD";

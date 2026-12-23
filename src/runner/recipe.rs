@@ -1752,6 +1752,110 @@ id = { max_len = 20, pattern = "[a-z]+", type = "string" }
     // --- the scope ----------------------------------------------------
 
     #[test]
+    fn a_scope_pins_a_tree_exactly_when_the_recipe_has_a_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let sourced = format!(
+            "{FULL}[source]\nremote = \"https://git.example.internal/a.git\"\nbranch = \"main\"\n"
+        );
+        let with = on_disk(dir.path(), &sourced);
+        let without = on_disk(dir.path(), FULL);
+        let given = pairs(&[("id", "abc"), ("n", "2")]);
+        let tree = "c".repeat(64);
+        let nonce = fresh_runner_nonce;
+        // A source and its tree: the digest is in the scope and so in the
+        // signed bytes.
+        let p = with
+            .prepare_at(&given, nonce(), Some(tree.clone()))
+            .unwrap();
+        assert_eq!(p.scope.tree.as_deref(), Some(tree.as_str()));
+        let bytes = p.scope.bytes_to_sign("n1").unwrap();
+        assert!(
+            String::from_utf8_lossy(&bytes).contains(&format!("\ntree={tree}\n")),
+            "the tree is signed"
+        );
+        // Neither mismatch gets a scope, whichever way it is asked.
+        let category = |r: &Recipe, tree: Option<String>| {
+            r.prepare_at(&given, nonce(), tree).unwrap_err().category
+        };
+        assert_eq!(category(&with, None), "recipe_tree_missing");
+        assert_eq!(
+            with.prepare(&given, nonce()).unwrap_err().category,
+            "recipe_tree_missing"
+        );
+        assert_eq!(category(&without, Some(tree)), "recipe_tree_unexpected");
+        assert_eq!(
+            without
+                .prepare_at(&given, nonce(), None)
+                .unwrap()
+                .scope
+                .tree,
+            None
+        );
+        // A tree that is not a digest is not a well-formed scope.
+        assert_eq!(
+            category(&with, Some("none".into())),
+            "recipe_scope_malformed"
+        );
+        // The fetch's time limit is not part of what is signed.
+        let slower = sourced.replace(
+            "branch = \"main\"",
+            "branch = \"main\"\nfetch_timeout_seconds = 300",
+        );
+        let slower = on_disk(dir.path(), &slower);
+        assert_eq!(slower.fetch_timeout(), std::time::Duration::from_secs(300));
+        assert_eq!(
+            slower.definition_digest().unwrap(),
+            with.definition_digest().unwrap()
+        );
+    }
+
+    #[test]
+    fn a_source_remote_branch_and_time_limit_are_checked_at_load() {
+        let text = |remote: &str, more: &str| {
+            format!("{BASE}\n[source]\nremote = {remote:?}\nbranch = \"main\"\n{more}")
+        };
+        for ok in [
+            "https://git.example.internal/site.git",
+            "ssh://git@git.example.internal/site.git",
+            "git@git.example.internal:team/site.git",
+            "/srv/git/site.git",
+        ] {
+            assert!(recipe(&text(ok, "")).source().is_some(), "{ok}");
+        }
+        // A remote that carries a credential is refused, and the message
+        // does not repeat it: this text goes to a console and into logs.
+        for bad in [
+            "https://deploy:example-token-value@git.example.internal/site.git",
+            "https://example-token-value@git.example.internal/site.git",
+            "ssh://git:example-token-value@git.example.internal/site.git",
+        ] {
+            let message = refused(&text(bad, ""));
+            assert!(message.contains("source remote"), "{message}");
+            assert!(!message.contains("example-token-value"), "{message}");
+        }
+        for bad in [
+            "http://git.example.internal/site.git",
+            "git://git.example.internal/site.git",
+            "ext::sh -c 'touch x'",
+            "relative/site.git",
+        ] {
+            assert!(refused(&text(bad, "")).contains("source remote"), "{bad}");
+        }
+        let ok = "https://git.example.internal/site.git";
+        for branch in ["main:refs/heads/x", "a b", "refs/*", "a..b"] {
+            let message = refused(&text(ok, "").replace("\"main\"", &format!("{branch:?}")));
+            assert!(message.contains("source branch"), "{message}");
+        }
+        for seconds in ["0", "601"] {
+            let message = refused(&text(ok, &format!("fetch_timeout_seconds = {seconds}\n")));
+            assert!(message.contains("fetch_timeout_seconds"), "{message}");
+        }
+        for seconds in ["1", "600"] {
+            recipe(&text(ok, &format!("fetch_timeout_seconds = {seconds}\n")));
+        }
+    }
+
+    #[test]
     fn prepare_builds_a_well_formed_scope_bound_to_the_values() {
         let dir = tempfile::tempdir().unwrap();
         let r = on_disk(dir.path(), FULL);
