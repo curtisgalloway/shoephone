@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `shoephone-runner run`: the poll loop that ties the runner together.
 //!
-//! One job at a time. A **trust** job is unpacked into a fresh job
+//! A trust and an apply are done on the loop's own thread, one at a time. A
+//! claimed recipe runs on a worker thread of its own while the loop goes on
+//! polling (see "Several recipes at once" below). A **trust** job is unpacked into a fresh job
 //! directory owned by `review_user` and reviewed there by the
 //! credential-free review worker. Root then repeats the review on its own
 //! unpack of the archive and refuses `review_inconsistent` unless every
@@ -33,9 +35,39 @@
 //! recipe's definition as it is then are checked against what was submitted,
 //! and only then are its secrets resolved and its command run. Only the
 //! exit status, the run time and the declared result fields are reported.
-//! One job at a time, like the others. At start, and whenever the daemon
-//! asks, the runner uploads its catalog: what it can run, with no secret.
-//! With no `[recipes]` table none of this happens and nothing new is sent.
+//! At start, and whenever the daemon asks, the runner uploads its catalog:
+//! what it can run, with no secret. With no `[recipes]` table none of this
+//! happens, nothing new is sent and no thread is started.
+//!
+//! # Several recipes at once
+//!
+//! Everything up to and including the claim is done by the polling thread:
+//! the poll, the parameter check, the nonce record's `submit`, the submit,
+//! the journal's `claim` and the claim itself. Then the job is handed, whole,
+//! to a worker thread ([`Runner::start_recipe`]), which verifies the
+//! approval, spends the nonce, checks the definition, resolves the secrets,
+//! journals the start and runs the command. The worker talks to nobody: it
+//! returns its outcome through its thread handle, and the polling thread
+//! picks that up at the start of its next pass ([`Runner::collect`]),
+//! journals the result and sends it. Only the polling thread talks to the
+//! daemon. A worker that panics is that job's failure and nothing else's.
+//!
+//! The runner keeps its own limits whatever the daemon hands it: at most
+//! `max_running_recipes` workers (default 4), and never two for
+//! one recipe unless that recipe is `parallel`. An approval over a limit is
+//! left unclaimed and claimed on a later pass, when a worker has ended.
+//!
+//! The loop makes no assumption about what a poll answers. Every job this
+//! runner has submitted is kept until the daemon says it is over, whatever
+//! else is handed out meanwhile, and a recipe approval that had to wait is
+//! claimed when there is room whether or not the daemon hands it out again.
+//!
+//! What is shared between threads: the configuration, the recipes and the
+//! approver keys, none of which changes after start; one job's own state
+//! directory and job directory, which have one writer at a time; the log
+//! directory, whose creation takes turns; and descriptor 3, held open by
+//! the process from the start. The evidence file for the milestone that
+//! added the workers lists each with what protects it.
 //!
 //! Every claim and every result is journaled before it is sent, and a
 //! result the daemon has not acknowledged is re-sent, before any new work,
@@ -51,6 +83,8 @@ use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -70,10 +104,13 @@ use crate::runner::approval::{Approvers, Unverified};
 use crate::runner::client::RunnerClient;
 use crate::runner::config::{ProjectConfig, RunnerConfig};
 use crate::runner::exec;
-use crate::runner::journal::{Journal, NonceRecord, SpendError, Unfinished};
+use crate::runner::journal::{
+    Journal, NonceRecord, SpendError, Unfinished, forget_recipe_job, recipe_job_ids,
+};
 use crate::runner::recipe::{Recipe, args_digest, fresh_runner_nonce, parse_params};
 use crate::runner::review::{self, Modes, Review, Warning};
 use crate::runner::schema;
+use crate::runner::signal;
 use crate::runner::state::{Applied, AppliedStatus, ProjectPaths, Trusted, write_atomic};
 use crate::runner::tree::{self, Limits, Tree};
 use crate::scope::{Action, RecipeScope, TrustScope};
@@ -89,6 +126,15 @@ const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const RETRY_WINDOW: Duration = Duration::from_secs(60);
 /// Largest `review.json` the runner reads back from the worker.
 const MAX_REVIEW_BYTES: u64 = 64 * 1024 * 1024;
+/// How many submitted jobs the runner keeps waiting for a verdict or a
+/// claim. A daemon that keeps its own rules has one job awaiting a verdict and at most its
+/// own running limit approved, so this is far above anything real; it
+/// bounds what a daemon that keeps handing out work can make the runner
+/// hold (a trust job's archive is held in memory).
+const MAX_PENDING: usize = 16;
+/// How often the loop looks up from a wait for a signal or a finished
+/// worker, on a runner that has recipes.
+const WATCH_INTERVAL: Duration = Duration::from_millis(100);
 
 fn failure(category: &str) -> Failure {
     Failure {
@@ -196,6 +242,47 @@ struct Pending {
     /// while the machine is suspended, and the wall clock can be stepped.
     submitted: Instant,
     submitted_wall: SystemTime,
+    /// The daemon has said this job is approved and the runner has not
+    /// claimed it yet, because a limit on running recipes was in the way.
+    /// Set only for a recipe job; it is claimed on a later pass, when there
+    /// is room, without waiting to be handed it again.
+    approved: bool,
+}
+
+/// Which journal holds a job's record until the daemon has its result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Record {
+    /// A trust's or an apply's: the project's one `journal.json`.
+    Project,
+    /// A recipe job's own, in `recipes/<name>/jobs/<job>/`, removed with
+    /// that directory when the job is over.
+    RecipeJob,
+    /// The one journal per recipe, in `recipes/<name>/`, that a runner from
+    /// before several recipes ran at once kept. Read at startup only, so a
+    /// claim such a runner left open is still reported; never written for a
+    /// new job.
+    RecipeLegacy,
+}
+
+impl Record {
+    /// Where the record of job `id` of `name` (a project or a recipe) is.
+    fn paths(self, state_dir: &Path, name: &str, id: u64) -> Result<ProjectPaths, String> {
+        match self {
+            Record::Project => ProjectPaths::new(state_dir, name),
+            Record::RecipeJob => ProjectPaths::for_recipe_job(state_dir, name, id),
+            Record::RecipeLegacy => ProjectPaths::for_recipe(state_dir, name),
+        }
+    }
+}
+
+/// A claimed recipe on its worker thread.
+struct Running {
+    id: u64,
+    /// The recipe's name.
+    recipe: String,
+    /// The worker. It returns how the run ended; `Err` from its join means
+    /// it panicked.
+    handle: JoinHandle<Result<exec::RecipeRun, Failure>>,
 }
 
 /// A result journaled and not yet acknowledged by the daemon.
@@ -208,9 +295,9 @@ struct Unreported {
     /// Whether the journal already holds this result. Nothing is sent
     /// until it does.
     journaled: bool,
-    /// A recipe job's result: `project` is the recipe's name and the
-    /// journal is the recipe's own.
-    recipe: bool,
+    /// Which journal holds this result. For a recipe job's, `project` is
+    /// the recipe's name.
+    record: Record,
 }
 
 /// How a `finish` went.
@@ -261,16 +348,24 @@ fn display_warnings(warnings: &[Warning]) -> (Vec<WarningView>, u32) {
 /// The poll loop's state. [`run`] drives it; the tests drive
 /// [`Runner::step`] directly.
 pub struct Runner {
-    cfg: RunnerConfig,
+    /// Shared with the workers, like `recipes` and `approvers`; none of the
+    /// three changes after [`Runner::new`].
+    cfg: Arc<RunnerConfig>,
     client: RunnerClient,
-    pending: Option<Pending>,
+    /// The jobs this runner has submitted and not yet claimed or seen end,
+    /// by job id. With a daemon that keeps its own rules that is one job awaiting its
+    /// verdict, plus any recipe approvals waiting for room to run.
+    pending: BTreeMap<u64, Pending>,
     unreported: Vec<Unreported>,
     /// The checked recipes of `cfg.recipes`. Empty for a runner with no
     /// `[recipes]` table, which then does nothing it did not do before.
-    recipes: BTreeMap<String, Recipe>,
+    recipes: Arc<BTreeMap<String, Recipe>>,
     /// The devices whose approval of a recipe this runner accepts, from the
     /// `[approval]` and `[approvers]` tables. Read only for a recipe job.
-    approvers: Approvers,
+    approvers: Arc<Approvers>,
+    /// The recipes running now, each on its own worker thread. Touched only
+    /// by the polling thread. Always empty on a runner with no recipes.
+    running: Vec<Running>,
     /// The catalog should be uploaded at the next chance: at start, when
     /// the daemon asks, or after an upload that could not be sent.
     catalog_due: bool,
@@ -287,6 +382,35 @@ pub struct Runner {
     /// It can only make an approval older.
     #[cfg(any(test, feature = "test-hooks"))]
     test_clocks: TestClocks,
+    /// For integration tests only: where the next worker panics.
+    #[cfg(any(test, feature = "test-hooks"))]
+    test_panic: Option<TestPanic>,
+}
+
+/// For integration tests only: where a worker thread is made to panic.
+/// Exists only with `test-hooks`.
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestPanic {
+    /// Before anything of the job's is checked or started.
+    BeforeStart,
+    /// After the start is journaled, where the command would run.
+    AfterStart,
+}
+
+/// What a worker thread needs to run one claimed recipe: the runner's
+/// configuration, its recipes and its approver keys. Nothing in it changes
+/// after the runner starts, so the polling thread and every worker read it
+/// without a lock. A worker has no client: it cannot talk to the daemon.
+#[derive(Clone)]
+struct RecipeCtx {
+    cfg: Arc<RunnerConfig>,
+    recipes: Arc<BTreeMap<String, Recipe>>,
+    approvers: Arc<Approvers>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    test_clocks: TestClocks,
+    #[cfg(any(test, feature = "test-hooks"))]
+    test_panic: Option<TestPanic>,
 }
 
 /// For integration tests only: how the two clocks a pending job's age is
@@ -307,7 +431,8 @@ impl fmt::Debug for Runner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Runner")
             .field("name", &self.cfg.name)
-            .field("pending", &self.pending.as_ref().map(|p| p.id))
+            .field("pending", &self.pending.keys().collect::<Vec<_>>())
+            .field("running", &self.running.len())
             .field("unreported", &self.unreported.len())
             .finish_non_exhaustive()
     }
@@ -427,6 +552,87 @@ fn state_paths(state_dir: &Path, recipe: bool, name: &str) -> Result<ProjectPath
         ProjectPaths::for_recipe(state_dir, name)
     } else {
         ProjectPaths::new(state_dir, name)
+    }
+}
+
+/// The record of the runner nonce submitted for job `id` of `recipe`.
+fn nonce_record(state_dir: &Path, recipe: &str, id: u64) -> Result<NonceRecord, String> {
+    ProjectPaths::for_recipe_job(state_dir, recipe, id).map(|p| NonceRecord::new(&p))
+}
+
+/// What to report for a recipe job that a restart, or a worker that
+/// panicked, left open in its journal: claimed with nothing started is a
+/// failed run that ran nothing (`category` says why); a command that may
+/// have started is an unknown outcome.
+fn open_recipe_result(open: &Unfinished, category: &str) -> (&'static str, Option<Failure>) {
+    match open {
+        Unfinished::Applying { .. } => ("outcome_unknown", None),
+        _ => ("recipe_failed", Some(failure(category))),
+    }
+}
+
+/// True when `dir` holds `journal.json` (and at most the temporary file a
+/// write of it leaves behind) and nothing else. That is everything the
+/// runner writes under `state_dir/projects/<name>/` when it claims an
+/// approval for a name it does not serve as a project. A project that was
+/// ever trusted has at least `trusted/` and `trusted.json` beside its
+/// journal, and one that was applied has `applied.json`. A directory that
+/// cannot be listed is not taken for a journal-only one.
+fn holds_only_a_journal(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut journal = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        match entry.file_name().to_str() {
+            Some("journal.json") => journal = true,
+            Some("journal.json.tmp") => {}
+            _ => return false,
+        }
+    }
+    journal
+}
+
+/// What a look at the recipe job records on disk found (see
+/// [`Runner::open_recipe_jobs`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenRecipeJobs {
+    /// Records found open.
+    pub open: usize,
+    /// Something could not be read, so there may be more.
+    pub unchecked: bool,
+}
+
+/// The line a stop logs about recipe job records left on disk, if it has
+/// anything to say. Nothing only when every record could be read and none
+/// is open.
+fn open_records_warning(found: OpenRecipeJobs) -> Option<String> {
+    let advice = "This version reports open records at its next start. Do not start an older \
+                  runner on this state without looking at state_dir/recipes/ yourself: it would \
+                  never report them.";
+    match found {
+        OpenRecipeJobs {
+            open: 0,
+            unchecked: false,
+        } => None,
+        OpenRecipeJobs {
+            open,
+            unchecked: false,
+        } => Some(format!(
+            "shoephone-runner: WARNING: {open} recipe job record(s) are still open under \
+             state_dir/recipes/. {advice}"
+        )),
+        OpenRecipeJobs {
+            open,
+            unchecked: true,
+        } => Some(format!(
+            "shoephone-runner: WARNING: the recipe job records under state_dir/recipes/ could \
+             not all be read, so whether any is still open could not be checked ({open} found \
+             open in what could be read). {advice}"
+        )),
     }
 }
 
@@ -647,19 +853,69 @@ impl Runner {
                  request will be refused until a device key is listed"
             );
         }
+        if !recipes.is_empty() {
+            // Descriptor 3 is taken for the life of the process now, before
+            // this runner opens a connection or starts a thread, so no
+            // worker ever finds it free when it starts a command.
+            exec::reserve_result_descriptor();
+        }
         Ok(Runner {
-            cfg,
+            cfg: Arc::new(cfg),
             client,
-            pending: None,
+            pending: BTreeMap::new(),
             unreported: Vec::new(),
-            recipes,
-            approvers,
+            recipes: Arc::new(recipes),
+            approvers: Arc::new(approvers),
+            running: Vec::new(),
             catalog_due: false,
             catalog_refused: false,
             unsettled: Vec::new(),
             #[cfg(any(test, feature = "test-hooks"))]
             test_clocks: TestClocks::default(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            test_panic: None,
         })
+    }
+
+    /// For integration tests only: make the next recipe's worker thread
+    /// panic at `at`.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn test_hooks_panic(&mut self, at: Option<TestPanic>) {
+        self.test_panic = at;
+    }
+
+    /// For integration tests only: wait for every recipe running now to
+    /// end, then do what the next pass would do first with what they
+    /// returned (journal each result and send it). Returns what that
+    /// delivery returned. A test that wants a job's end without polling
+    /// again calls this after [`Runner::step`].
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn test_hooks_settle(&mut self) -> Result<(), String> {
+        while !self.running.is_empty() {
+            if !self.running.iter().any(|r| r.handle.is_finished()) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.collect();
+        }
+        self.deliver()
+    }
+
+    /// How many recipes are running now, each on its own worker thread.
+    pub fn running_recipes(&self) -> usize {
+        self.running.len()
+    }
+
+    /// What a worker gets: shared, unchanging configuration.
+    fn recipe_ctx(&self) -> RecipeCtx {
+        RecipeCtx {
+            cfg: self.cfg.clone(),
+            recipes: self.recipes.clone(),
+            approvers: self.approvers.clone(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            test_clocks: self.test_clocks,
+            #[cfg(any(test, feature = "test-hooks"))]
+            test_panic: self.test_panic,
+        }
     }
 
     /// For integration tests only: make every pending job look older on
@@ -669,30 +925,6 @@ impl Runner {
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn test_hooks_clocks(&mut self, clocks: TestClocks) {
         self.test_clocks = clocks;
-    }
-
-    /// How long ago `p`'s scope was submitted: by the monotonic clock, and
-    /// by the wall clock, which is `None` when it now reads earlier than
-    /// it did at the submit.
-    fn age(&self, p: &Pending) -> (Duration, Option<Duration>) {
-        let monotonic = p.submitted.elapsed();
-        let now = SystemTime::now();
-        let wall = now.duration_since(p.submitted_wall).ok();
-        #[cfg(any(test, feature = "test-hooks"))]
-        let (monotonic, wall) = {
-            // The shifted reading can add age or show a step backward. A
-            // step back smaller than the real age would read as a younger
-            // job, so the real age is the floor.
-            let shifted = (now + self.test_clocks.wall - self.test_clocks.wall_back)
-                .duration_since(p.submitted_wall)
-                .ok();
-            let wall = match (wall, shifted) {
-                (Some(real), Some(shifted)) => Some(real.max(shifted)),
-                _ => None,
-            };
-            (monotonic + self.test_clocks.monotonic, wall)
-        };
-        (monotonic, wall)
     }
 
     /// For integration tests only: make the next request to `path` fail.
@@ -796,8 +1028,11 @@ impl Runner {
         // Nothing survives a restart in memory, so no job directory or plan
         // copy from before it can still be used by this process.
         remove_path(&self.jobs_dir());
-        self.pending = None;
+        self.pending.clear();
         self.unreported.clear();
+        // Read before anything is written: a recipe record that would stop
+        // this start stops it here, with every journal as it was found.
+        self.check_recipe_records()?;
         let projects: Vec<String> = self.cfg.projects.keys().cloned().collect();
         for name in &projects {
             let paths = self
@@ -810,15 +1045,162 @@ impl Runner {
                 self.unreported.push(u);
             }
         }
+        self.recover_stray_projects();
         for name in self.recipe_journals()? {
-            if let Some(u) = self.recover_recipe(&name)? {
-                self.unreported.push(u);
-            }
+            self.recover_recipe_jobs(&name)?;
         }
+        self.merge_duplicates()?;
         self.deliver().map_err(StartupError::Retry)?;
         self.catalog_due = true;
         self.offer_catalog();
         Ok(())
+    }
+
+    /// Reports what is open in the journal of each directory under
+    /// `state_dir/projects/` that is not one of this runner's projects.
+    /// The runner writes one there when it claims an approved trust or
+    /// apply it has no plan for under a name it does not serve as a
+    /// project (see [`Runner::orphan`]): a name it knows nothing about, or
+    /// one of its recipes. A stop between that claim and its result would
+    /// otherwise leave the claim unreported and the entry open for good.
+    ///
+    /// It acts only on a directory that holds a journal and nothing else
+    /// ([`holds_only_a_journal`]), which is all that claim ever writes. A
+    /// directory with anything more in it was a real project's: a trusted
+    /// tree, an applied record, an install marker, saved plans. Recovering
+    /// one of those is [`Runner::recover`]'s work, with the project's
+    /// configuration (it marks the baseline uncertain, and commits or
+    /// undoes a pending trust), so such a directory is named in the log
+    /// when its journal is open and is otherwise left exactly as it is,
+    /// open journal included. If the project comes back into the
+    /// configuration, `recover` finds it as it would have.
+    ///
+    /// In a journal-only directory nothing was ever planned or applied, so
+    /// the results are: a claimed trust failed as `runner_restarted`, any
+    /// other open claim an unknown outcome, a known result sent again.
+    fn recover_stray_projects(&mut self) {
+        let dir = self.cfg.state_dir.join("projects");
+        let Ok(entries) = fs::read_dir(&dir) else {
+            // No directory, or one that cannot be listed: a configured
+            // project's own recovery has already said so if it matters.
+            return;
+        };
+        let mut names: Vec<String> = entries
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| !self.cfg.projects.contains_key(name))
+            .collect();
+        names.sort();
+        for name in names {
+            let Ok(paths) = ProjectPaths::new(&self.cfg.state_dir, &name) else {
+                continue;
+            };
+            // A fault here is said and passed over: what is left of a name
+            // this runner does not serve must not stop it from serving the
+            // projects it has.
+            let passed_over = |what: &str, e: &dyn fmt::Display| {
+                eprintln!(
+                    "shoephone-runner: {}, which is not one of this runner's projects: {what} \
+                     ({e}); passed over, check it by hand",
+                    paths.journal_json().display().to_string().escape_debug()
+                );
+            };
+            let journal = Journal::new(&paths);
+            let open = match journal.unfinished() {
+                Ok(open) => open,
+                Err(e) => {
+                    passed_over("the journal is unreadable", &e);
+                    continue;
+                }
+            };
+            if open.is_some() && !holds_only_a_journal(paths.dir()) {
+                eprintln!(
+                    "shoephone-runner: {} has a job open in its journal and is not one of this \
+                     runner's projects. It holds a project's state, so it is left as it is: put \
+                     the project back in the configuration to have the job reported, or check \
+                     it by hand",
+                    paths.dir().display().to_string().escape_debug()
+                );
+                continue;
+            }
+            let (job, result, f) = match open {
+                None => continue,
+                Some(Unfinished::Reporting {
+                    job,
+                    result,
+                    failure,
+                }) => (job, result, failure),
+                Some(open) => {
+                    let (job, result, f) = match open {
+                        Unfinished::Claimed { job, kind } if kind == "trust" => {
+                            (job, "apply_failed", Some(failure("runner_restarted")))
+                        }
+                        Unfinished::Claimed { job, .. } | Unfinished::Applying { job } => {
+                            (job, "outcome_unknown", None)
+                        }
+                        Unfinished::Reporting { .. } => unreachable!("handled above"),
+                    };
+                    eprintln!(
+                        "shoephone-runner: job {job} of {}, which is not one of this runner's \
+                         projects, was open at a restart",
+                        name.escape_debug()
+                    );
+                    if let Err(e) = journal.report(job, result, f.as_ref()) {
+                        passed_over("the journal is unwritable", &e);
+                        continue;
+                    }
+                    (job, result.to_string(), f)
+                }
+            };
+            self.unreported.push(Unreported {
+                project: name.clone(),
+                body: FinishBody {
+                    id: job,
+                    result,
+                    failure: f.as_ref().map(view),
+                    project: Some(name.clone()),
+                    run: None,
+                },
+                install: false,
+                journaled: true,
+                record: Record::Project,
+            });
+        }
+    }
+
+    /// Looks at the recipe job records on disk, across every recipe: a
+    /// job's own directory under `jobs/` (a job submitted or claimed and
+    /// not yet over), and the one journal per recipe that a runner from
+    /// before several recipes ran at once kept, when it is not `done`.
+    /// After a clean stop there should be none. Anything that cannot be
+    /// read (the `recipes/` directory, a recipe's `jobs/`, an older
+    /// journal) is said, not passed over: it may hide an open record.
+    pub fn open_recipe_jobs(&self) -> OpenRecipeJobs {
+        let mut found = OpenRecipeJobs {
+            open: 0,
+            unchecked: false,
+        };
+        let Ok(names) = self.recipe_journals() else {
+            found.unchecked = true;
+            return found;
+        };
+        for name in names {
+            let Ok(recipe) = ProjectPaths::for_recipe(&self.cfg.state_dir, &name) else {
+                found.unchecked = true;
+                continue;
+            };
+            match recipe_job_ids(&recipe) {
+                Ok((ids, _)) => found.open += ids.len(),
+                Err(_) => found.unchecked = true,
+            }
+            match Journal::new(&recipe).unfinished() {
+                Ok(Some(_)) => found.open += 1,
+                Ok(None) => {}
+                Err(_) => found.unchecked = true,
+            }
+        }
+        found
     }
 
     /// The names under `state_dir/recipes/`: every recipe that has ever
@@ -864,22 +1246,205 @@ impl Runner {
         Ok(names)
     }
 
-    /// What a recipe's journal left open, as a result to deliver. A claim
-    /// with nothing started is a failed run that ran nothing; a command
-    /// that started and never returned is an unknown outcome; a result that
-    /// was known is sent again with its run report.
-    fn recover_recipe(&self, name: &str) -> Result<Option<Unreported>, StartupError> {
+    /// Makes each job id appear once among the recovered results. Two open
+    /// records for one id (a job's own journal and an older one, or two
+    /// names under one id) do not come from a daemon that keeps its own rules and a sound
+    /// disk. The job is then reported once: with the result both records
+    /// hold when they agree, and as an unknown outcome when they do not,
+    /// since nobody can say which is true. That result is written to the
+    /// record that is kept before the other record is closed, so a restart
+    /// in between loses nothing.
+    fn merge_duplicates(&mut self) -> Result<(), StartupError> {
+        let mut k = 1;
+        while k < self.unreported.len() {
+            let id = self.unreported[k].body.id;
+            let Some(first) = (0..k).find(|&i| self.unreported[i].body.id == id) else {
+                k += 1;
+                continue;
+            };
+            let dup = self.unreported.remove(k);
+            let fatal = |what: &str, e: &dyn fmt::Display| {
+                StartupError::Fatal(format!(
+                    "job {id} has two open records and {what} ({e}); check its state by hand"
+                ))
+            };
+            eprintln!(
+                "shoephone-runner: job {id} is open in two records ({} and {}); reported once",
+                self.unreported[first].project.escape_debug(),
+                dup.project.escape_debug()
+            );
+            let kept = &mut self.unreported[first];
+            let agree = serde_json::to_value(&kept.body).ok()
+                == serde_json::to_value(FinishBody {
+                    project: kept.body.project.clone(),
+                    ..dup.body.clone()
+                })
+                .ok();
+            if !agree {
+                kept.body.result = "outcome_unknown".to_string();
+                kept.body.failure = None;
+                kept.body.run = None;
+                if kept.install {
+                    // The trust is not reported, so it does not stand.
+                    kept.install = false;
+                    if let Ok(paths) = kept.record.paths(&self.cfg.state_dir, &kept.project, id) {
+                        install_undo(&paths);
+                    }
+                }
+                kept.record
+                    .paths(&self.cfg.state_dir, &kept.project, id)
+                    .map_err(|e| fatal("one cannot be found", &e))
+                    .and_then(|paths| {
+                        Journal::new(&paths)
+                            .report(id, "outcome_unknown", None)
+                            .map_err(|e| fatal("one cannot be written", &e))
+                    })?;
+            }
+            let paths = dup
+                .record
+                .paths(&self.cfg.state_dir, &dup.project, id)
+                .map_err(|e| fatal("one cannot be found", &e))?;
+            if dup.install {
+                install_undo(&paths);
+            }
+            if dup.record == Record::RecipeJob {
+                forget_recipe_job(&paths).map_err(|e| fatal("one cannot be closed", &e))?;
+            } else {
+                Journal::new(&paths)
+                    .close(id)
+                    .map_err(|e| fatal("one cannot be closed", &e))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads every recipe record that startup is about to act on and
+    /// refuses the start if one cannot be acted on: a journal that cannot
+    /// be read, or a job directory whose journal names another job. It
+    /// writes nothing, so a start that is refused for one record leaves
+    /// all the others in the phase they were found in. The same checks are
+    /// made again as each record is recovered.
+    fn check_recipe_records(&self) -> Result<(), StartupError> {
+        for name in self.recipe_journals()? {
+            let fatal = |what: &str, e: &dyn fmt::Display| {
+                StartupError::Fatal(format!(
+                    "recipe {}: {what} ({e}); check what the recipe's last run did by hand",
+                    name.escape_debug()
+                ))
+            };
+            let recipe = ProjectPaths::for_recipe(&self.cfg.state_dir, &name)
+                .map_err(|e| fatal("its state directory has an unusable name", &e))?;
+            Journal::new(&recipe)
+                .unfinished()
+                .map_err(|e| fatal("the journal is unreadable", &e))?;
+            let (ids, _) =
+                recipe_job_ids(&recipe).map_err(|e| fatal("its jobs cannot be listed", &e))?;
+            for id in ids {
+                let job = ProjectPaths::for_recipe_job(&self.cfg.state_dir, &name, id)
+                    .map_err(|e| fatal("its state directory has an unusable name", &e))?;
+                let open = Journal::new(&job)
+                    .unfinished()
+                    .map_err(|e| fatal("the journal is unreadable", &e))?;
+                if let Some(
+                    Unfinished::Claimed { job: named, .. }
+                    | Unfinished::Applying { job: named }
+                    | Unfinished::Reporting { job: named, .. },
+                ) = open
+                    && named != id
+                {
+                    return Err(fatal(
+                        "a job's journal names another job",
+                        &format_args!("{}", job.journal_json().display()),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Everything recipe `name` left open, queued as results to deliver:
+    /// the journal of each job under its `jobs/`, and the one journal a
+    /// runner from before several recipes ran at once kept in the recipe's
+    /// own directory. Each open job is reported once and none is run. A job
+    /// directory with nothing open in it (a scope submitted and never
+    /// claimed, whose approval this process could not act on anyway) is
+    /// removed.
+    fn recover_recipe_jobs(&mut self, name: &str) -> Result<(), StartupError> {
         let fatal = |what: &str, e: &dyn fmt::Display| {
             StartupError::Fatal(format!(
-                "recipe {name}: {what} ({e}); check what the recipe's last run did by hand"
+                "recipe {}: {what} ({e}); check what the recipe's last run did by hand",
+                name.escape_debug()
             ))
         };
-        let paths = ProjectPaths::for_recipe(&self.cfg.state_dir, name)
+        let recipe = ProjectPaths::for_recipe(&self.cfg.state_dir, name)
             .map_err(|e| fatal("its state directory has an unusable name", &e))?;
-        let journal = Journal::new(&paths);
+        if let Some(u) = self.recover_recipe(name, &recipe, Record::RecipeLegacy, None)? {
+            self.unreported.push(u);
+        }
+        let (ids, stray) =
+            recipe_job_ids(&recipe).map_err(|e| fatal("its jobs cannot be listed", &e))?;
+        for entry in stray {
+            eprintln!(
+                "shoephone-runner: {} among the jobs of recipe {} is not a job's state \
+                 directory; passed over",
+                entry.escape_debug(),
+                name.escape_debug()
+            );
+        }
+        for id in ids {
+            let job = ProjectPaths::for_recipe_job(&self.cfg.state_dir, name, id)
+                .map_err(|e| fatal("its state directory has an unusable name", &e))?;
+            match self.recover_recipe(name, &job, Record::RecipeJob, Some(id))? {
+                Some(u) => self.unreported.push(u),
+                None => {
+                    if let Err(e) = forget_recipe_job(&job) {
+                        eprintln!(
+                            "shoephone-runner: removing the state of job {id} of recipe {}: {e}",
+                            name.escape_debug()
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// What one recipe journal left open, as a result to deliver. A claim
+    /// with nothing started is a failed run that ran nothing; a command
+    /// that started and never returned is an unknown outcome; a result that
+    /// was known is sent again with its run report. `expect` is the job a
+    /// job directory is named for: a journal there that names another job
+    /// is not acted on.
+    fn recover_recipe(
+        &self,
+        name: &str,
+        paths: &ProjectPaths,
+        record: Record,
+        expect: Option<u64>,
+    ) -> Result<Option<Unreported>, StartupError> {
+        let fatal = |what: &str, e: &dyn fmt::Display| {
+            StartupError::Fatal(format!(
+                "recipe {}: {what} ({e}); check what the recipe's last run did by hand",
+                name.escape_debug()
+            ))
+        };
+        let journal = Journal::new(paths);
         let open = journal
             .unfinished()
             .map_err(|e| fatal("the journal is unreadable", &e))?;
+        // Checked before anything is written: a journal that names another
+        // job than its directory does is left exactly as it was found.
+        if let (Some(expect), Some(open)) = (expect, &open) {
+            let (Unfinished::Claimed { job, .. }
+            | Unfinished::Applying { job }
+            | Unfinished::Reporting { job, .. }) = open;
+            if job != &expect {
+                return Err(fatal(
+                    "a job's journal names another job",
+                    &format_args!("{}", paths.journal_json().display()),
+                ));
+            }
+        }
         let (job, result, f, run) = match open {
             None => return Ok(None),
             Some(Unfinished::Reporting {
@@ -893,14 +1458,14 @@ impl Runner {
                 (job, result, failure, run)
             }
             Some(open) => {
-                let (job, result, f) = match open {
-                    Unfinished::Claimed { job, .. } => {
-                        (job, "recipe_failed", Some(failure("runner_restarted")))
-                    }
-                    Unfinished::Applying { job } => (job, "outcome_unknown", None),
-                    Unfinished::Reporting { .. } => unreachable!("handled above"),
-                };
-                eprintln!("shoephone-runner: job {job} of recipe {name} was open at a restart");
+                let (result, f) = open_recipe_result(&open, "runner_restarted");
+                let (Unfinished::Claimed { job, .. }
+                | Unfinished::Applying { job }
+                | Unfinished::Reporting { job, .. }) = open;
+                eprintln!(
+                    "shoephone-runner: job {job} of recipe {} was open at a restart",
+                    name.escape_debug()
+                );
                 journal
                     .report(job, result, f.as_ref())
                     .map_err(|e| fatal("the journal is unwritable", &e))?;
@@ -918,7 +1483,7 @@ impl Runner {
             },
             install: false,
             journaled: true,
-            recipe: true,
+            record,
         }))
     }
 
@@ -992,7 +1557,7 @@ impl Runner {
             },
             install,
             journaled: true,
-            recipe: false,
+            record: Record::Project,
         }))
     }
 
@@ -1067,7 +1632,9 @@ impl Runner {
                     detail: f.detail.clone(),
                     errors: f.errors.clone(),
                 });
-                let journal = state_paths(&self.cfg.state_dir, u.recipe, &u.project)
+                let journal = u
+                    .record
+                    .paths(&self.cfg.state_dir, &u.project, u.body.id)
                     .map(|p| Journal::new(&p))
                     .map_err(|e| format!("journal for job {}: {e}", u.body.id))?;
                 journal
@@ -1082,7 +1649,15 @@ impl Runner {
                 Sent::Transient(e) => return Err(e),
             };
             let u = self.unreported.remove(0);
-            if let Ok(paths) = state_paths(&self.cfg.state_dir, u.recipe, &u.project) {
+            if let Ok(paths) = u.record.paths(&self.cfg.state_dir, &u.project, u.body.id) {
+                if u.record == Record::RecipeJob {
+                    // Over: the job's own directory goes, journal and nonce
+                    // record together.
+                    if let Err(e) = forget_recipe_job(&paths) {
+                        eprintln!("shoephone-runner: journal for job {}: {e}", u.body.id);
+                    }
+                    continue;
+                }
                 if u.install {
                     if delivered {
                         install_commit(&paths);
@@ -1122,13 +1697,13 @@ impl Runner {
             },
             install,
             journaled: false,
-            recipe: false,
+            record: Record::Project,
         });
         self.deliver()
     }
 
     /// [`Runner::report`] for a claimed recipe job: the result, its failure
-    /// and its run report, journaled in the recipe's own journal.
+    /// and its run report, journaled in the job's own journal.
     fn report_recipe(
         &mut self,
         recipe: &str,
@@ -1148,7 +1723,7 @@ impl Runner {
             },
             install: false,
             journaled: false,
-            recipe: true,
+            record: Record::RecipeJob,
         });
         self.deliver()
     }
@@ -1163,7 +1738,7 @@ impl Runner {
     /// request for it is refused before it is queued.
     fn catalog(&self) -> CatalogBody {
         let mut recipes = Vec::new();
-        for (name, recipe) in &self.recipes {
+        for (name, recipe) in self.recipes.iter() {
             if recipes.len() == MAX_CATALOG_RECIPES {
                 eprintln!(
                     "shoephone-runner: only the first {MAX_CATALOG_RECIPES} recipes are listed"
@@ -1205,12 +1780,14 @@ impl Runner {
                 for u in &reply.unlisted {
                     eprintln!(
                         "shoephone-runner: the daemon did not list recipe {}: {}",
-                        u.name, u.why
+                        u.name.escape_debug(),
+                        u.why.escape_debug()
                     );
                 }
                 for name in &reply.missing {
                     eprintln!(
-                        "shoephone-runner: the daemon expects recipe {name} from this runner, and the catalog does not have it"
+                        "shoephone-runner: the daemon expects recipe {} from this runner, and the catalog does not have it",
+                        name.escape_debug()
                     );
                 }
             }
@@ -1236,72 +1813,251 @@ impl Runner {
     // -----------------------------------------------------------------
     // The loop
 
-    /// One pass: deliver any unreported result, then poll once and act on
-    /// the answer. An error means the daemon could not be reached or
-    /// refused the conversation, and [`run`] backs off. A job's own
-    /// failure is reported to the daemon, not returned.
+    /// One pass: take in what the workers that ended have returned, deliver
+    /// any unreported result, claim a recipe approval that was waiting for
+    /// room, then poll once and act on the answer. An error means the
+    /// daemon could not be reached or refused the conversation, and [`run`]
+    /// backs off. A job's own failure is reported to the daemon, not
+    /// returned. A recipe that is claimed here is started on a worker
+    /// thread and the pass returns while it runs.
     pub fn step(&mut self) -> Result<(), String> {
+        self.collect();
         self.deliver()?;
         self.settle_orphans()?;
+        self.claim_deferred()?;
         let job = self.client.poll().map_err(|e| format!("poll: {e}"))?;
         if self.client.take_catalog_wanted() {
             self.catalog_due = true;
         }
         self.offer_catalog();
-        match job {
+        // The daemon is not trusted to name a job once. An answer about a
+        // job that a worker is running, or whose result is not delivered
+        // yet, is not acted on in any way: that job's directories, journal
+        // and nonce record belong to its run until it is over.
+        let job = job.filter(|j| !self.ignored_as_busy(j));
+        // The answer says something about one job at most. What became of
+        // every other job this runner submitted is asked, not assumed.
+        let others = self.check_pending(job.as_ref().map(|j| j.id));
+        let acted = match job {
             Some(j) if j.state == "approved" => self.on_approved(j),
             Some(j) => {
-                // A new job means the one we were waiting on is over.
-                if let Some(p) = self.pending.take() {
+                // Handed out as new work again: what was planned for it
+                // before is void.
+                if let Some(p) = self.pending.remove(&j.id) {
+                    self.close_record(&p);
                     self.cleanup(&p.project, p.id);
                 }
                 self.on_work(j)
             }
-            None => self.check_pending(),
+            None => Ok(()),
+        };
+        acted.and(others)
+    }
+
+    /// True while job `id` is busy: a worker is running it, or its result
+    /// is known and not yet delivered. Together these are the busy ids. An
+    /// id is busy from the moment its worker is started until its result
+    /// has been delivered or refused for good; at a stop, a result still
+    /// undelivered is in its journal for the next start. Both lists are
+    /// touched by the polling thread only.
+    fn busy(&self, id: u64) -> bool {
+        self.running.iter().any(|r| r.id == id) || self.unreported.iter().any(|u| u.body.id == id)
+    }
+
+    /// Whether a poll's answer names a busy job, in which case it is logged
+    /// and nothing at all is done with it: no job directory is made, no
+    /// nonce is recorded, nothing is journaled, claimed or removed, and no
+    /// second worker is started.
+    fn ignored_as_busy(&self, j: &RunnerJob) -> bool {
+        let busy = self.busy(j.id);
+        if busy {
+            eprintln!(
+                "shoephone-runner: the daemon handed out job {} again ({}, {}) while this \
+                 runner is still running or reporting it; ignored",
+                j.id,
+                j.kind.escape_debug(),
+                j.state.escape_debug()
+            );
+        }
+        busy
+    }
+
+    /// Looks at every job this runner submitted, other than `except` (the
+    /// job the poll just answered about): has it ended without coming back
+    /// for a claim (declined, timed out, killed, refused), or was a claim's
+    /// answer lost? A job the daemon still has waiting or approved is kept.
+    /// An approved recipe is marked, so it is claimed on a later pass when
+    /// there is room (see [`Runner::claim_deferred`]); a trust or an apply
+    /// is claimed when the poll hands it out, as it always was.
+    fn check_pending(&mut self, except: Option<u64>) -> Result<(), String> {
+        let ids: Vec<u64> = self
+            .pending
+            .keys()
+            .copied()
+            .filter(|id| Some(*id) != except)
+            .collect();
+        let mut first_error = None;
+        for id in ids {
+            // Never true while the lists are kept as they are (a job leaves
+            // `pending` when it is claimed); checked all the same, because
+            // what follows may remove the job's state.
+            if self.busy(id) {
+                continue;
+            }
+            let Some(mut p) = self.pending.remove(&id) else {
+                continue;
+            };
+            let status = match self.client.job(p.id) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.pending.insert(id, p);
+                    first_error.get_or_insert(format!("job status: {e}"));
+                    continue;
+                }
+            };
+            let done = match status.as_ref().map(|s| s.state.as_str()) {
+                // Our claim reached the daemon but its answer did not reach us.
+                // A recipe's approval went with that answer, so nothing can
+                // be verified and nothing can run: the job is failed here,
+                // on this thread. No worker is started for it, so however
+                // many jobs the daemon says are claimed, none of them counts
+                // against the limit on running recipes or goes past it.
+                Some("claimed") if matches!(p.work, Work::Recipe { .. }) => {
+                    eprintln!(
+                        "shoephone-runner: job {}: not run: its claim's answer was lost, and the \
+                         approval with it",
+                        p.id
+                    );
+                    self.cleanup(&p.project, p.id);
+                    self.report_recipe(
+                        &p.project,
+                        p.id,
+                        "recipe_failed",
+                        Some(failure("approval_unverified")),
+                        None,
+                    )
+                }
+                Some("claimed") => self.execute(p, None),
+                Some(state @ ("queued" | "working" | "waiting" | "approved")) => {
+                    p.approved = state == "approved" && matches!(p.work, Work::Recipe { .. });
+                    self.pending.insert(id, p);
+                    Ok(())
+                }
+                _ => {
+                    self.close_record(&p);
+                    self.cleanup(&p.project, p.id);
+                    Ok(())
+                }
+            };
+            if let Err(e) = done {
+                first_error.get_or_insert(e);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// The journal that records `p`: a recipe job's own, or its project's.
+    fn journal_of(&self, p: &Pending) -> Option<Journal> {
+        if matches!(p.work, Work::Recipe { .. }) {
+            ProjectPaths::for_recipe_job(&self.cfg.state_dir, &p.project, p.id)
+                .ok()
+                .map(|paths| Journal::new(&paths))
+        } else {
+            self.journal(&p.project)
         }
     }
 
-    /// Nothing to do: see whether the job we submitted has ended without
-    /// coming back for a claim (declined, timed out, killed, refused).
-    fn check_pending(&mut self) -> Result<(), String> {
-        let Some(p) = self.pending.take() else {
-            return Ok(());
-        };
-        let status = match self.client.job(p.id) {
-            Ok(s) => s,
-            Err(e) => {
-                self.pending = Some(p);
-                return Err(format!("job status: {e}"));
-            }
-        };
-        match status.as_ref().map(|s| s.state.as_str()) {
-            // Our claim reached the daemon but its answer did not reach us.
-            Some("claimed") => self.execute(p, None),
-            Some("queued" | "working" | "waiting" | "approved") => {
-                self.pending = Some(p);
-                Ok(())
-            }
-            _ => {
-                if let Some(journal) = self.journal(&p.project) {
-                    let _ = journal.close(p.id);
-                }
-                self.cleanup(&p.project, p.id);
-                Ok(())
+    /// Ends `p`'s record with no result to send: its claim never happened,
+    /// or the job ended without one. A recipe job's directory goes, nonce
+    /// record included, so nothing can spend that nonce afterward.
+    fn close_record(&self, p: &Pending) {
+        if matches!(p.work, Work::Recipe { .. }) {
+            self.forget_recipe_job(&p.project, p.id);
+        } else if let Some(journal) = self.journal(&p.project) {
+            let _ = journal.close(p.id);
+        }
+    }
+
+    /// Removes the state directory of job `id` of `recipe`.
+    fn forget_recipe_job(&self, recipe: &str, id: u64) {
+        if let Ok(paths) = ProjectPaths::for_recipe_job(&self.cfg.state_dir, recipe, id)
+            && let Err(e) = forget_recipe_job(&paths)
+        {
+            // The name may be the daemon's own text (a job it handed out):
+            // escaped, like every such text in this log, so it cannot start
+            // a line of its own.
+            eprintln!(
+                "shoephone-runner: removing the state of job {id} of recipe {}: {e}",
+                recipe.escape_debug()
+            );
+        }
+    }
+
+    /// Whether this runner will start another run of `recipe` now: fewer
+    /// than its own limit are running, and none of this recipe unless the
+    /// recipe is `parallel`. The runner's own rule, kept whatever the
+    /// daemon hands out.
+    fn may_start(&self, recipe: &str) -> bool {
+        let limit = usize::try_from(self.cfg.max_running_recipes).unwrap_or(usize::MAX);
+        if self.running.len() >= limit {
+            return false;
+        }
+        self.recipes.get(recipe).is_some_and(Recipe::parallel)
+            || !self.running.iter().any(|r| r.recipe == recipe)
+    }
+
+    /// Claims each recipe approval that was left waiting for room (see
+    /// [`Runner::on_approved`]) and now has it. The runner does not wait to
+    /// be handed the job again: a daemon that hands out something else
+    /// meanwhile, or nothing, does not strand it.
+    fn claim_deferred(&mut self) -> Result<(), String> {
+        let waiting: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|(_, p)| p.approved)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in waiting {
+            let room = self
+                .pending
+                .get(&id)
+                .is_some_and(|p| self.may_start(&p.project));
+            if room && let Some(p) = self.pending.remove(&id) {
+                self.claim(p)?;
             }
         }
+        Ok(())
     }
 
     fn on_approved(&mut self, j: RunnerJob) -> Result<(), String> {
-        let p = match self.pending.take() {
-            Some(p) if p.id == j.id => p,
-            other => {
-                if let Some(p) = other {
-                    self.cleanup(&p.project, p.id);
-                }
-                return self.orphan(&j);
-            }
+        if self.busy(j.id) {
+            return Ok(());
+        }
+        let Some(mut p) = self.pending.remove(&j.id) else {
+            return self.orphan(&j);
         };
-        let journal = self.journal(&p.project);
+        if matches!(p.work, Work::Recipe { .. }) && !self.may_start(&p.project) {
+            // Over the runner's own limit: not claimed and not failed. It is
+            // claimed on a later pass, when a running recipe has ended.
+            if !p.approved {
+                eprintln!(
+                    "shoephone-runner: job {} of recipe {} is approved and waits for a running \
+                     recipe to end ({} running)",
+                    p.id,
+                    p.project.escape_debug(),
+                    self.running.len()
+                );
+            }
+            p.approved = true;
+            self.pending.insert(p.id, p);
+            return Ok(());
+        }
+        self.claim(p)
+    }
+
+    /// Journals the claim of `p`, sends it, and acts on the answer.
+    fn claim(&mut self, mut p: Pending) -> Result<(), String> {
+        let journal = self.journal_of(&p);
         if let Some(journal) = &journal
             && let Err(e) = journal.claim(p.id, p.work.kind())
         {
@@ -1315,15 +2071,15 @@ impl Runner {
             Ok(reply) => self.execute(p, Some(reply)),
             Err(e) if is_permanent(&e) => {
                 eprintln!("shoephone-runner: claim of job {} refused: {e}", p.id);
-                if let Some(journal) = &journal {
-                    let _ = journal.close(p.id);
-                }
+                self.close_record(&p);
                 self.cleanup(&p.project, p.id);
                 Ok(())
             }
             Err(e) => {
-                // It may have arrived; `check_pending` finds out.
-                self.pending = Some(p);
+                // It may have arrived; `check_pending` finds out, and only
+                // what it finds decides whether the claim is sent again.
+                p.approved = false;
+                self.pending.insert(p.id, p);
                 Err(format!("claim: {e}"))
             }
         }
@@ -1332,23 +2088,27 @@ impl Runner {
     /// An approval this process has no plan for (it restarted after the
     /// submit): claim it and fail it, so it ends now with nothing applied.
     fn orphan(&mut self, j: &RunnerJob) -> Result<(), String> {
+        if self.busy(j.id) {
+            return Ok(());
+        }
         if j.kind == "recipe" {
             return self.orphan_recipe(j);
         }
         // The daemon is not trusted to pair a kind with a name. A trust or
-        // an apply whose project is one of this runner's recipes is not
-        // claimed: its record would be split between the recipe's journal
-        // and a project's. The approval lapses at the daemon.
+        // an apply whose project is one of this runner's recipes is claimed
+        // and failed like any other approval there is no plan for, so it
+        // does not sit at the head of every poll until it lapses. Its
+        // record is a project's journal, by the job's kind, whatever the
+        // name is, from the claim to the result.
         if self.recipes.contains_key(&j.project) {
             eprintln!(
-                "shoephone-runner: job {} is a {} for {:?}, which is a recipe here; not claimed",
+                "shoephone-runner: job {} is a {} for {:?}, which is a recipe here; claimed and \
+                 failed, nothing run",
                 j.id,
                 j.kind.escape_debug(),
                 j.project
             );
-            return Ok(());
         }
-        // A project's journal, by the job's kind, whatever the name is.
         let journal = state_paths(&self.cfg.state_dir, false, &j.project)
             .ok()
             .map(|p| Journal::new(&p));
@@ -1377,19 +2137,24 @@ impl Runner {
 
     /// [`Runner::orphan`] for a recipe: claim the approval this process has
     /// no arguments for, and report it failed with nothing run. The journal
-    /// is the recipe's own, whether or not the configuration still has the
-    /// recipe.
+    /// is the job's own under the recipe's name, whether or not the
+    /// configuration still has the recipe. No limit on running recipes
+    /// applies: nothing is run.
     fn orphan_recipe(&mut self, j: &RunnerJob) -> Result<(), String> {
-        // The other half of the check in `orphan`: a recipe job named after
-        // one of this runner's projects is not claimed.
-        if self.cfg.projects.contains_key(&j.project) {
-            eprintln!(
-                "shoephone-runner: job {} is a recipe named {:?}, which is a project here; not claimed",
-                j.id, j.project
-            );
+        if self.busy(j.id) {
             return Ok(());
         }
-        let journal = ProjectPaths::for_recipe(&self.cfg.state_dir, &j.project)
+        // The other half of the note in `orphan`: a recipe job named after
+        // one of this runner's projects is claimed and failed too, recorded
+        // as a recipe job, by its kind.
+        if self.cfg.projects.contains_key(&j.project) {
+            eprintln!(
+                "shoephone-runner: job {} is a recipe named {:?}, which is a project here; claimed \
+                 and failed, nothing run",
+                j.id, j.project
+            );
+        }
+        let journal = ProjectPaths::for_recipe_job(&self.cfg.state_dir, &j.project, j.id)
             .ok()
             .map(|p| Journal::new(&p));
         if let Some(journal) = &journal
@@ -1411,22 +2176,33 @@ impl Runner {
             }
             Err(e) if is_permanent(&e) => {
                 self.unsettled.retain(|u| *u != known);
-                if let Some(journal) = &journal {
-                    let _ = journal.close(j.id);
-                }
+                self.forget_recipe_job(&j.project, j.id);
                 Ok(())
             }
             Err(e) => {
                 // It may have arrived. Nothing is pending for this job, so
                 // `check_pending` will never look; remember it, or the
-                // journal entry would stay open and refuse every later
-                // claim of this recipe until a restart.
+                // job's journal entry would stay open until a restart.
                 if !self.unsettled.contains(&known) {
                     self.unsettled.push(known);
                 }
                 Err(format!("claim: {e}"))
             }
         }
+    }
+
+    /// True when a job this runner holds now is job `id` of recipe `name`
+    /// itself: submitted, running, or with a result to send. Its record is
+    /// the directory an orphan of that name and id was using.
+    fn has_taken_over(&self, name: &str, id: u64) -> bool {
+        self.pending
+            .get(&id)
+            .is_some_and(|p| matches!(p.work, Work::Recipe { .. }) && p.project == name)
+            || self.running.iter().any(|r| r.id == id && r.recipe == name)
+            || self
+                .unreported
+                .iter()
+                .any(|u| u.body.id == id && u.record == Record::RecipeJob && u.project == name)
     }
 
     /// Settles each recipe claim whose answer was lost (see
@@ -1441,6 +2217,22 @@ impl Runner {
     fn settle_orphans(&mut self) -> Result<(), String> {
         let mut open = std::mem::take(&mut self.unsettled).into_iter();
         while let Some((name, id)) = open.next() {
+            // While this runner has a job of its own under the id
+            // (submitted, running, or with a result to send), nothing is
+            // asked and no state is touched. If that job is this very
+            // recipe's (the id was handed out again as new work under the
+            // same name, and planned), it has taken over the record, whose
+            // directory now holds the nonce its approval will need: the
+            // orphan is dropped from the list. If it is some other job that
+            // shares the id (another kind, another recipe), the orphan's
+            // own record is still open and still nobody's: it stays on the
+            // list and is settled once that job is out of the way.
+            if self.busy(id) || self.pending.contains_key(&id) {
+                if !self.has_taken_over(&name, id) {
+                    self.unsettled.push((name, id));
+                }
+                continue;
+            }
             let state = match self.client.job(id) {
                 Ok(status) => status.map(|s| s.state),
                 Err(_) => {
@@ -1465,17 +2257,25 @@ impl Runner {
                     }
                 }
                 Some("approved") => self.unsettled.push((name, id)),
-                _ => {
-                    if let Ok(paths) = ProjectPaths::for_recipe(&self.cfg.state_dir, &name) {
-                        let _ = Journal::new(&paths).close(id);
-                    }
-                }
+                _ => self.forget_recipe_job(&name, id),
             }
         }
         Ok(())
     }
 
     fn on_work(&mut self, j: RunnerJob) -> Result<(), String> {
+        if self.busy(j.id) {
+            return Ok(());
+        }
+        if self.pending.len() >= MAX_PENDING {
+            // More submitted jobs than a daemon that keeps its own rules can have open.
+            eprintln!(
+                "shoephone-runner: job {} refused: {} submitted jobs are already waiting",
+                j.id,
+                self.pending.len()
+            );
+            return self.refuse(&j, "plan_failed", failure("runner_busy"));
+        }
         let job_dir = match self.make_job_dir(j.id) {
             Ok(d) => d,
             Err(f) => return self.refuse(&j, "plan_failed", f),
@@ -1490,6 +2290,9 @@ impl Runner {
             Ok(x) => x,
             Err(Stop::Refuse(result, f)) => {
                 self.cleanup(&j.project, j.id);
+                if j.kind == "recipe" {
+                    self.forget_recipe_job(&j.project, j.id);
+                }
                 return self.refuse(&j, result, f);
             }
             Err(Stop::Cancelled) => {
@@ -1514,20 +2317,24 @@ impl Runner {
             work,
             submitted: Instant::now(),
             submitted_wall: SystemTime::now(),
+            approved: false,
         };
         match self.client.submit(&body) {
             Ok(()) => {
-                self.pending = Some(pending);
+                self.pending.insert(pending.id, pending);
                 Ok(())
             }
             Err(e) if is_permanent(&e) => {
                 eprintln!("shoephone-runner: submit of job {} refused: {e}", j.id);
                 self.cleanup(&j.project, j.id);
+                if j.kind == "recipe" {
+                    self.forget_recipe_job(&j.project, j.id);
+                }
                 self.refuse(&j, "plan_failed", failure("submit_refused"))
             }
             Err(e) => {
                 // It may have arrived; `check_pending` finds out.
-                self.pending = Some(pending);
+                self.pending.insert(pending.id, pending);
                 Err(format!("submit: {e}"))
             }
         }
@@ -1917,7 +2724,7 @@ impl Runner {
     /// be the whole scope this runner submitted.
     fn execute(&mut self, p: Pending, claimed: Option<ClaimReply>) -> Result<(), String> {
         if matches!(p.work, Work::Recipe { .. }) {
-            return self.execute_recipe(p, claimed);
+            return self.start_recipe(p, claimed);
         }
         let same = claimed
             .as_ref()
@@ -1984,7 +2791,7 @@ impl Runner {
             .map_err(|f| plan_failed(category_only(&f)))?;
         // The runner nonce is recorded for this job before the scope leaves
         // the runner; only this job can spend it, once (`verify_approval`).
-        self.nonce_record(&j.project)
+        nonce_record(&self.cfg.state_dir, &j.project, j.id)
             .and_then(|record| {
                 record
                     .submit(j.id, &prepared.scope.runner_nonce)
@@ -2016,155 +2823,131 @@ impl Runner {
         Ok((work, JobScopeWire::Recipe(scope), display))
     }
 
-    /// Acts on a claimed recipe job and reports how it ended, with the run
-    /// report. `claimed` is what the claim returned (absent when its reply
-    /// was lost); its scope must be the whole scope this runner submitted,
-    /// and its approval must verify. A claim whose reply was lost has no
-    /// approval to check, so nothing runs for it.
-    fn execute_recipe(&mut self, p: Pending, claimed: Option<ClaimReply>) -> Result<(), String> {
-        let same = claimed
-            .as_ref()
-            .is_none_or(|c| same_scope(&c.scope, &p.scope));
-        let approval = claimed.and_then(|c| c.approval);
-        let outcome = if same {
-            self.run_claimed_recipe(&p, approval.as_ref())
-        } else {
-            Err(failure("scope_mismatch"))
-        };
-        let (result, f, run) = recipe_report(&outcome);
-        self.cleanup(&p.project, p.id);
-        self.report_recipe(&p.project, p.id, result, f, run)
-    }
-
-    /// The recipe's record of the runner nonce it last submitted.
-    fn nonce_record(&self, recipe: &str) -> Result<NonceRecord, String> {
-        ProjectPaths::for_recipe(&self.cfg.state_dir, recipe).map(|p| NonceRecord::new(&p))
-    }
-
-    /// The runner's own check that a listed device approved exactly the
-    /// scope this runner submitted for job `id`, that the approval arrived
-    /// within the runner's own time limit (`age` is how long ago the scope
-    /// was submitted, by the monotonic clock and by the wall clock; see
-    /// [`Runner::age`]), and that it has not been acted on before. The
-    /// daemon's word that the job is approved counts for nothing here.
-    /// Every refusal is `approval_unverified`, with the reason in the
-    /// runner's own log and not sent to the daemon; a nonce record that
-    /// cannot be read or written is `journal_unavailable`. Nothing runs
-    /// after either.
-    fn verify_approval(
-        &self,
-        id: u64,
-        age: (Duration, Option<Duration>),
-        submitted: &RecipeScopeWire,
-        approval: Option<&ApprovalWire>,
-    ) -> Result<(), Failure> {
-        let refuse = |why: Unverified| {
-            eprintln!("shoephone-runner: job {id}: not run: {why}");
-            failure("approval_unverified")
-        };
-        // The daemon decides when a claim's answer arrives; the runner
-        // decides how late is too late, on its own clock.
-        let (monotonic, wall) = age;
-        if self.approvers.too_old(monotonic, wall) {
-            eprintln!(
-                "shoephone-runner: job {id}: the scope was submitted {} s ago by the monotonic \
-                 clock and {} by the wall clock",
-                monotonic.as_secs(),
-                wall.map_or_else(
-                    || "before now could be measured (it went backwards)".to_string(),
-                    |w| format!("{} s ago", w.as_secs())
-                )
-            );
-            return Err(refuse(Unverified::TooOld));
-        }
-        let scope = RecipeScope {
-            recipe: submitted.recipe.clone(),
-            definition: submitted.definition.clone(),
-            args: submitted.args.clone(),
-            tree: submitted.tree.clone(),
-            runner_nonce: submitted.runner_nonce.clone(),
-        };
-        let device = self.approvers.verify(&scope, approval).map_err(refuse)?;
-        // Spent on disk before anything starts: the same approval handed
-        // over again, for this job or another, finds the nonce used.
-        let unavailable = |e: &dyn fmt::Display| {
-            eprintln!("shoephone-runner: job {id}: not run: nonce record: {e}");
-            failure("journal_unavailable")
-        };
-        let record = self
-            .nonce_record(&submitted.recipe)
-            .map_err(|e| unavailable(&e))?;
-        match record.spend(id, &submitted.runner_nonce) {
-            Ok(()) => {}
-            Err(SpendError::Refused(why)) => {
-                eprintln!("shoephone-runner: nonce record for job {id}: {why}");
-                return Err(refuse(Unverified::NonceSpent));
-            }
-            // A fault of this runner's own storage, not of the approval.
-            Err(e @ SpendError::Io(_)) => return Err(unavailable(&e)),
-        }
-        eprintln!("shoephone-runner: job {id}: approval by device {device:?} verified");
-        Ok(())
-    }
-
-    /// Everything between the claim and the command's end. In order: a
-    /// device this runner lists signed the submitted scope, runner nonce
-    /// included, and that nonce is spent; the claimed scope still names
-    /// this recipe and these arguments; the recipe's definition, with its
-    /// program file as it is now, still has the digest the approver signed;
-    /// the pinned context is unchanged. Only then are the secrets resolved,
-    /// the start journaled, and the command run. `Err` means nothing was
-    /// started.
-    fn run_claimed_recipe(
-        &self,
-        p: &Pending,
-        approval: Option<&ApprovalWire>,
-    ) -> Result<exec::RecipeRun, Failure> {
-        let (Work::Recipe { args, context }, JobScopeWire::Recipe(approved)) = (&p.work, &p.scope)
-        else {
-            return Err(failure("scope_mismatch"));
-        };
-        self.verify_approval(p.id, self.age(p), approved, approval)?;
-        let recipe = self
-            .recipes
-            .get(&p.project)
-            .ok_or_else(|| failure("unknown_recipe"))?;
-        if approved.recipe != recipe.name()
-            || approved.tree.is_some()
-            || args_digest(args) != approved.args
+    /// Starts a claimed recipe job on a worker thread of its own and
+    /// returns at once; the loop goes on polling while it runs. `claimed`
+    /// is what the claim returned (absent when its reply was lost); the
+    /// worker checks that its scope is the whole scope this runner
+    /// submitted and that its approval verifies, and runs nothing
+    /// otherwise. How the run ended is picked up by [`Runner::collect`].
+    fn start_recipe(&mut self, p: Pending, claimed: Option<ClaimReply>) -> Result<(), String> {
+        let ctx = self.recipe_ctx();
+        #[cfg(any(test, feature = "test-hooks"))]
         {
-            return Err(failure("scope_mismatch"));
+            self.test_panic = None;
         }
-        // The definition is hashed again here, before any secret is
-        // resolved, and once more by the executor over the very bytes it
-        // runs. A recipe or a program changed since the approver signed
-        // runs nothing.
-        if recipe.definition_digest()? != approved.definition {
-            return Err(failure("recipe_changed"));
+        let (id, recipe) = (p.id, p.project.clone());
+        let worker = std::thread::Builder::new()
+            .name(format!("recipe-{id}"))
+            .spawn(move || ctx.run_claimed(&p, claimed));
+        match worker {
+            Ok(handle) => {
+                self.running.push(Running { id, recipe, handle });
+                Ok(())
+            }
+            Err(e) => {
+                // No thread, so nothing was checked or run. The job is
+                // claimed, and ends here as a failed run.
+                eprintln!("shoephone-runner: job {id}: no worker thread could be started: {e}");
+                self.cleanup(&recipe, id);
+                self.report_recipe(
+                    &recipe,
+                    id,
+                    "recipe_failed",
+                    Some(failure("worker_unavailable")),
+                    None,
+                )
+            }
         }
-        exec::check_recipe_context(&self.cfg, recipe, context)?;
-        let resolved = exec::resolve_recipe(&self.cfg, recipe)?;
-        // From here a restart cannot know whether the command ran.
-        let journal = self
-            .journal(&p.project)
-            .ok_or_else(|| failure("journal_unavailable"))?;
-        journal
-            .begin_recipe(p.id)
-            .map_err(|_| failure("journal_unavailable"))?;
-        let job = exec::RecipeJob {
-            id: p.id,
-            dir: &p.job_dir,
-        };
-        let outcome = exec::run_recipe(
-            &self.cfg,
-            recipe,
-            &job,
-            args,
-            &approved.definition,
-            &resolved,
-        );
-        drop(resolved);
-        outcome
+    }
+
+    /// Takes in every worker that has ended: its job directory is removed
+    /// and its result queued and journaled, to be sent by
+    /// [`Runner::deliver`]. A worker that panicked is reported as that
+    /// job's failure, by what its journal says it had reached: a failed run
+    /// that ran nothing, or, once the start was journaled, an unknown
+    /// outcome. Never waits: a worker still running is left alone.
+    fn collect(&mut self) {
+        let mut i = 0;
+        while i < self.running.len() {
+            if !self.running[i].handle.is_finished() {
+                i += 1;
+                continue;
+            }
+            let Running { id, recipe, handle } = self.running.remove(i);
+            let (result, f, run) = match handle.join() {
+                Ok(outcome) => recipe_report(&outcome),
+                Err(_) => {
+                    eprintln!(
+                        "shoephone-runner: job {id} of recipe {}: its worker thread panicked",
+                        recipe.escape_debug()
+                    );
+                    let open = ProjectPaths::for_recipe_job(&self.cfg.state_dir, &recipe, id)
+                        .ok()
+                        .and_then(|paths| Journal::new(&paths).unfinished().ok().flatten());
+                    // An unreadable journal may hide a started command.
+                    let open = open.unwrap_or(Unfinished::Applying { job: id });
+                    let (result, f) = open_recipe_result(&open, "worker_panicked");
+                    (result, f, None)
+                }
+            };
+            self.cleanup(&recipe, id);
+            let mut unreported = Unreported {
+                project: recipe.clone(),
+                body: FinishBody {
+                    id,
+                    result: result.to_string(),
+                    failure: f.as_ref().map(view),
+                    project: Some(recipe.clone()),
+                    run,
+                },
+                install: false,
+                journaled: false,
+                record: Record::RecipeJob,
+            };
+            // Journaled now, not when its turn to be sent comes: several
+            // results may be waiting behind one the daemon cannot take yet,
+            // and each must survive a restart. If this fails, `deliver`
+            // tries again before it sends.
+            let journaled = ProjectPaths::for_recipe_job(&self.cfg.state_dir, &recipe, id)
+                .map_err(io::Error::other)
+                .and_then(|paths| {
+                    Journal::new(&paths).report_run(
+                        id,
+                        result,
+                        f.as_ref(),
+                        unreported.body.run.as_ref(),
+                    )
+                });
+            match journaled {
+                Ok(()) => unreported.journaled = true,
+                Err(e) => eprintln!("shoephone-runner: journal for job {id}: {e}"),
+            }
+            self.unreported.push(unreported);
+        }
+    }
+
+    /// Stops taking work and waits for the recipes that are running to
+    /// end, each within its own timeout, sending each result as it comes.
+    /// Nothing is polled, planned or claimed here. A result the daemon
+    /// cannot take now stays in its journal and is sent at the next start.
+    /// A job this runner had submitted and not claimed is dropped, as at
+    /// any restart: if it is approved later, the next start claims it and
+    /// reports it failed with nothing run.
+    pub fn drain(&mut self) {
+        let mut said = false;
+        loop {
+            self.collect();
+            if let Err(e) = self.deliver()
+                && !said
+            {
+                eprintln!("shoephone-runner: {e}; results stay journaled for the next start");
+                said = true;
+            }
+            if self.running.is_empty() {
+                break;
+            }
+            std::thread::sleep(WATCH_INTERVAL);
+        }
     }
 
     // -----------------------------------------------------------------
@@ -2240,8 +3023,230 @@ impl Runner {
     }
 }
 
-/// `shoephone-runner run`. Returns only when the runner cannot start.
+impl RecipeCtx {
+    /// What a worker thread does with a claimed recipe job, start to end.
+    /// `claimed` is what the claim returned (absent when its reply was
+    /// lost); its scope must be the whole scope this runner submitted, and
+    /// its approval must verify. A claim whose reply was lost has no
+    /// approval to check, so nothing runs for it.
+    fn run_claimed(
+        &self,
+        p: &Pending,
+        claimed: Option<ClaimReply>,
+    ) -> Result<exec::RecipeRun, Failure> {
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self.test_panic == Some(TestPanic::BeforeStart) {
+            panic!("injected by a test, before anything was checked");
+        }
+        let same = claimed
+            .as_ref()
+            .is_none_or(|c| same_scope(&c.scope, &p.scope));
+        if !same {
+            return Err(failure("scope_mismatch"));
+        }
+        let approval = claimed.and_then(|c| c.approval);
+        self.run_claimed_recipe(p, approval.as_ref())
+    }
+
+    /// How long ago `p`'s scope was submitted: by the monotonic clock, and
+    /// by the wall clock, which is `None` when it now reads earlier than
+    /// it did at the submit.
+    fn age(&self, p: &Pending) -> (Duration, Option<Duration>) {
+        let monotonic = p.submitted.elapsed();
+        let now = SystemTime::now();
+        let wall = now.duration_since(p.submitted_wall).ok();
+        #[cfg(any(test, feature = "test-hooks"))]
+        let (monotonic, wall) = {
+            // The shifted reading can add age or show a step backward. A
+            // step back smaller than the real age would read as a younger
+            // job, so the real age is the floor.
+            let shifted = (now + self.test_clocks.wall - self.test_clocks.wall_back)
+                .duration_since(p.submitted_wall)
+                .ok();
+            let wall = match (wall, shifted) {
+                (Some(real), Some(shifted)) => Some(real.max(shifted)),
+                _ => None,
+            };
+            (monotonic + self.test_clocks.monotonic, wall)
+        };
+        (monotonic, wall)
+    }
+
+    /// The runner's own check that a listed device approved exactly the
+    /// scope this runner submitted for job `id`, that the approval arrived
+    /// within the runner's own time limit (`age` is how long ago the scope
+    /// was submitted, by the monotonic clock and by the wall clock; see
+    /// [`RecipeCtx::age`]), and that it has not been acted on before. The
+    /// daemon's word that the job is approved counts for nothing here.
+    /// Every refusal is `approval_unverified`, with the reason in the
+    /// runner's own log and not sent to the daemon; a nonce record that
+    /// cannot be read or written is `journal_unavailable`. Nothing runs
+    /// after either.
+    fn verify_approval(
+        &self,
+        id: u64,
+        age: (Duration, Option<Duration>),
+        submitted: &RecipeScopeWire,
+        approval: Option<&ApprovalWire>,
+    ) -> Result<(), Failure> {
+        let refuse = |why: Unverified| {
+            eprintln!("shoephone-runner: job {id}: not run: {why}");
+            failure("approval_unverified")
+        };
+        // The daemon decides when a claim's answer arrives; the runner
+        // decides how late is too late, on its own clock.
+        let (monotonic, wall) = age;
+        if self.approvers.too_old(monotonic, wall) {
+            eprintln!(
+                "shoephone-runner: job {id}: the scope was submitted {} s ago by the monotonic \
+                 clock and {} by the wall clock",
+                monotonic.as_secs(),
+                wall.map_or_else(
+                    || "before now could be measured (it went backwards)".to_string(),
+                    |w| format!("{} s ago", w.as_secs())
+                )
+            );
+            return Err(refuse(Unverified::TooOld));
+        }
+        let scope = RecipeScope {
+            recipe: submitted.recipe.clone(),
+            definition: submitted.definition.clone(),
+            args: submitted.args.clone(),
+            tree: submitted.tree.clone(),
+            runner_nonce: submitted.runner_nonce.clone(),
+        };
+        let device = self.approvers.verify(&scope, approval).map_err(refuse)?;
+        // Spent on disk before anything starts: the same approval handed
+        // over again, for this job or another, finds the nonce used.
+        let unavailable = |e: &dyn fmt::Display| {
+            eprintln!("shoephone-runner: job {id}: not run: nonce record: {e}");
+            failure("journal_unavailable")
+        };
+        let record = nonce_record(&self.cfg.state_dir, &submitted.recipe, id)
+            .map_err(|e| unavailable(&e))?;
+        match record.spend(id, &submitted.runner_nonce) {
+            Ok(()) => {}
+            Err(SpendError::Refused(why)) => {
+                eprintln!("shoephone-runner: nonce record for job {id}: {why}");
+                return Err(refuse(Unverified::NonceSpent));
+            }
+            // A fault of this runner's own storage, not of the approval.
+            Err(e @ SpendError::Io(_)) => return Err(unavailable(&e)),
+        }
+        eprintln!("shoephone-runner: job {id}: approval by device {device:?} verified");
+        Ok(())
+    }
+
+    /// Everything between the claim and the command's end. In order: a
+    /// device this runner lists signed the submitted scope, runner nonce
+    /// included, and that nonce is spent; the claimed scope still names
+    /// this recipe and these arguments; the recipe's definition, with its
+    /// program file as it is now, still has the digest the approver signed;
+    /// the pinned context is unchanged. Only then are the secrets resolved,
+    /// the start journaled, and the command run. `Err` means nothing was
+    /// started. Runs on the job's worker thread; everything it writes is in
+    /// this job's own state directory, job directory and log.
+    fn run_claimed_recipe(
+        &self,
+        p: &Pending,
+        approval: Option<&ApprovalWire>,
+    ) -> Result<exec::RecipeRun, Failure> {
+        let (Work::Recipe { args, context }, JobScopeWire::Recipe(approved)) = (&p.work, &p.scope)
+        else {
+            return Err(failure("scope_mismatch"));
+        };
+        self.verify_approval(p.id, self.age(p), approved, approval)?;
+        let recipe = self
+            .recipes
+            .get(&p.project)
+            .ok_or_else(|| failure("unknown_recipe"))?;
+        if approved.recipe != recipe.name()
+            || approved.tree.is_some()
+            || args_digest(args) != approved.args
+        {
+            return Err(failure("scope_mismatch"));
+        }
+        // The definition is hashed again here, before any secret is
+        // resolved, and once more by the executor over the very bytes it
+        // runs. A recipe or a program changed since the approver signed
+        // runs nothing.
+        if recipe.definition_digest()? != approved.definition {
+            return Err(failure("recipe_changed"));
+        }
+        exec::check_recipe_context(&self.cfg, recipe, context)?;
+        let resolved = exec::resolve_recipe(&self.cfg, recipe)?;
+        // From here a restart cannot know whether the command ran.
+        let journal = ProjectPaths::for_recipe_job(&self.cfg.state_dir, &p.project, p.id)
+            .map(|paths| Journal::new(&paths))
+            .map_err(|_| failure("journal_unavailable"))?;
+        journal
+            .begin_recipe(p.id)
+            .map_err(|_| failure("journal_unavailable"))?;
+        #[cfg(any(test, feature = "test-hooks"))]
+        if self.test_panic == Some(TestPanic::AfterStart) {
+            panic!("injected by a test, after the start was journaled");
+        }
+        let job = exec::RecipeJob {
+            id: p.id,
+            dir: &p.job_dir,
+        };
+        let outcome = exec::run_recipe(
+            &self.cfg,
+            recipe,
+            &job,
+            args,
+            &approved.definition,
+            &resolved,
+        );
+        drop(resolved);
+        outcome
+    }
+}
+
+/// Waits `delay` between passes. On a runner with recipes (`watch`) the
+/// wait ends early when a termination signal has arrived or a worker has
+/// ended, so a result is sent without waiting out the interval; a runner
+/// without recipes sleeps the whole time, as it always did.
+fn pause(runner: &Runner, watch: bool, delay: Duration) {
+    if !watch {
+        std::thread::sleep(delay);
+        return;
+    }
+    let until = Instant::now() + delay;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        let ended = runner.running.iter().any(|r| r.handle.is_finished());
+        if left.is_zero() || signal::seen() || ended {
+            return;
+        }
+        std::thread::sleep(left.min(WATCH_INTERVAL));
+    }
+}
+
+/// Says so, loudly, when a stop leaves recipe jobs open on disk: a result
+/// the daemon could not be given, a claim not yet reported, or a scope
+/// submitted and not claimed. This runner deals with each at its next
+/// start. A runner from before several recipes ran at once would not: it
+/// does not read `jobs/`. Records that could not be read are said too. The
+/// exit status is not changed by it. No such line is not proof that
+/// nothing is open; the directories are.
+fn warn_of_open_recipe_jobs(runner: &Runner) {
+    if let Some(warning) = open_records_warning(runner.open_recipe_jobs()) {
+        eprintln!("{warning}");
+    }
+}
+
+/// `shoephone-runner run`. A runner with no recipes returns only when it
+/// cannot start. A runner with recipes also returns after a termination
+/// signal (`SIGTERM` or `SIGINT`): it stops taking work, waits for the
+/// recipes that are running, each within its own timeout, sends their
+/// results and exits 0. A second signal ends the process at once (see
+/// [`signal`]); whatever was still running is reported as an unknown outcome
+/// at the next start, from its journal.
 pub fn run(cfg: RunnerConfig) -> ExitCode {
+    // Only a runner with recipes has worker threads to wait for. One
+    // without keeps the system's own action for a signal.
+    let watch = !cfg.recipes.is_empty();
     let mut runner = match Runner::new(cfg) {
         Ok(r) => r,
         Err(e) => {
@@ -2249,6 +3254,10 @@ pub fn run(cfg: RunnerConfig) -> ExitCode {
             return Status::Precondition.into();
         }
     };
+    if watch {
+        signal::install();
+    }
+    let stopping = || watch && signal::seen();
     let mut delay = POLL_INTERVAL;
     loop {
         match runner.startup() {
@@ -2259,13 +3268,20 @@ pub fn run(cfg: RunnerConfig) -> ExitCode {
             }
             Err(StartupError::Retry(e)) => {
                 eprintln!("shoephone-runner: {e}; retrying in {}s", delay.as_secs());
-                std::thread::sleep(delay);
+                pause(&runner, watch, delay);
+                if stopping() {
+                    // Nothing is running yet; what is unreported stays in
+                    // its journal for the next start.
+                    warn_of_open_recipe_jobs(&runner);
+                    eprintln!("shoephone-runner: stopped by a signal before it had started");
+                    return Status::Ok.into();
+                }
                 delay = (delay * 2).min(MAX_BACKOFF);
             }
         }
     }
     delay = POLL_INTERVAL;
-    loop {
+    while !stopping() {
         match runner.step() {
             Ok(()) => delay = POLL_INTERVAL,
             Err(e) => {
@@ -2273,8 +3289,17 @@ pub fn run(cfg: RunnerConfig) -> ExitCode {
                 eprintln!("shoephone-runner: {e}; next poll in {}s", delay.as_secs());
             }
         }
-        std::thread::sleep(delay);
+        pause(&runner, watch, delay);
     }
+    eprintln!(
+        "shoephone-runner: stopping on a signal: no new work is taken; waiting for {} running \
+         recipe(s), each within its own timeout; a second signal exits at once",
+        runner.running_recipes()
+    );
+    runner.drain();
+    warn_of_open_recipe_jobs(&runner);
+    eprintln!("shoephone-runner: stopped");
+    Status::Ok.into()
 }
 
 #[cfg(test)]
@@ -2429,6 +3454,391 @@ mod tests {
                 "{category}"
             );
         }
+    }
+
+    /// What a stand-in daemon was sent: each request's path and body.
+    type Seen = Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+    /// A runner with no projects and no recipes, pointed at a stand-in
+    /// daemon that notes every request and answers 200. A read of a job's
+    /// status (`GET /api/job/<id>`) is answered with that job in
+    /// `job_state`; anything else with `{}`.
+    fn runner_and_double(job_state: &'static str) -> (Runner, Seen, tempfile::TempDir) {
+        use std::io::{BufRead, BufReader, Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen: Seen = Arc::default();
+        let noted = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let path = line.split(' ').nth(1).unwrap_or_default().to_string();
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    let header = header.trim().to_ascii_lowercase();
+                    if header.is_empty() {
+                        break;
+                    }
+                    if let Some(n) = header.strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let answer = match path.strip_prefix("/api/job/") {
+                    Some(id) => format!(
+                        r#"{{"id":{id},"project":"rotate-logs","kind":"recipe","state":"{job_state}"}}"#
+                    ),
+                    None => "{}".to_string(),
+                };
+                noted
+                    .lock()
+                    .unwrap()
+                    .push((path, String::from_utf8(body).unwrap()));
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                    answer.len()
+                )
+                .unwrap();
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("runner.key");
+        PrivateKey::random(&mut ssh_key::rand_core::OsRng, ssh_key::Algorithm::Ed25519)
+            .unwrap()
+            .write_openssh_file(&key, ssh_key::LineEnding::LF)
+            .unwrap();
+        let cfg = RunnerConfig {
+            name: "runner-1".into(),
+            daemon: url,
+            key,
+            state_dir: dir.path().join("state"),
+            log_dir: dir.path().join("logs"),
+            log_days: 30,
+            terraform: "/usr/bin/false".into(),
+            plugin_dir: dir.path().join("plugins"),
+            bwrap: "/usr/bin/bwrap".into(),
+            review_user: "shoephone-review".into(),
+            terraform_user: "shoephone-terraform".into(),
+            secret_command: vec!["/usr/bin/false".into()],
+            secret_env: Vec::new(),
+            terraform_timeout_minutes: 1,
+            max_running_recipes: 4,
+            projects: BTreeMap::new(),
+            recipes: BTreeMap::new(),
+            approval: None,
+            approvers: BTreeMap::new(),
+        };
+        (Runner::new(cfg).unwrap(), seen, dir)
+    }
+
+    /// A job this runner has submitted and not claimed: a trust, or a
+    /// recipe job of `rotate-logs`.
+    fn waiting(id: u64, recipe: bool) -> Pending {
+        waiting_as(id, recipe, if recipe { "rotate-logs" } else { "web" })
+    }
+
+    /// [`waiting`], under the name `project`.
+    fn waiting_as(id: u64, recipe: bool, project: &str) -> Pending {
+        Pending {
+            id,
+            project: project.into(),
+            job_dir: PathBuf::from("/nonexistent/none"),
+            scope: JobScopeWire::Recipe(RecipeScopeWire {
+                recipe: "rotate-logs".into(),
+                definition: "0".repeat(64),
+                args: "0".repeat(64),
+                tree: None,
+                runner_nonce: "0".repeat(64),
+            }),
+            work: if recipe {
+                Work::Recipe {
+                    args: Vec::new(),
+                    context: String::new(),
+                }
+            } else {
+                Work::Trust {
+                    archive: Vec::new(),
+                }
+            },
+            submitted: Instant::now(),
+            submitted_wall: SystemTime::now(),
+            approved: false,
+        }
+    }
+
+    fn handed_out(id: u64, kind: &str) -> RunnerJob {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "project": "web", "kind": kind, "state": "working",
+            "allow_destroy": false,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_runner_holding_too_many_submitted_jobs_refuses_new_work_and_plans_nothing() {
+        let (mut runner, seen, _dir) = runner_and_double("waiting");
+        for id in 1..=MAX_PENDING as u64 {
+            runner.pending.insert(id, waiting(id, false));
+        }
+        runner.on_work(handed_out(99, "trust")).unwrap();
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(requests[0].0, "/api/runner/refuse");
+        let refusal: serde_json::Value = serde_json::from_str(&requests[0].1).unwrap();
+        assert_eq!(
+            (
+                &refusal["id"],
+                &refusal["result"],
+                &refusal["failure"]["category"]
+            ),
+            (
+                &serde_json::json!(99),
+                &serde_json::json!("plan_failed"),
+                &serde_json::json!("runner_busy")
+            )
+        );
+        assert_eq!(runner.pending.len(), MAX_PENDING, "nothing was added");
+        assert!(
+            !runner.job_dir(99).exists(),
+            "and no job directory was made"
+        );
+
+        // One fewer, and the same job is planned: it gets as far as its own
+        // refusal (this runner has no such project), with a job directory
+        // made and removed on the way.
+        runner.pending.remove(&1);
+        runner.on_work(handed_out(98, "trust")).unwrap();
+        let requests = seen.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(requests[1].1.contains("unknown_project"), "{requests:?}");
+    }
+
+    #[test]
+    fn jobs_the_daemon_reports_claimed_are_failed_without_a_worker_however_many() {
+        // Review finding S-F3. Sixteen submitted recipe jobs, and a daemon
+        // that says every one of them is claimed. The claim's answer, and
+        // the approval in it, never reached this runner, so nothing can
+        // run: each is reported failed from the polling thread. Before the
+        // fix each got a worker thread, sixteen at once against a limit of
+        // four, several of them for one recipe that is not `parallel`.
+        let (mut runner, seen, _dir) = runner_and_double("claimed");
+        let state_dir = runner.cfg.state_dir.clone();
+        for id in 1..=MAX_PENDING as u64 {
+            let record = nonce_record(&state_dir, "rotate-logs", id).unwrap();
+            record.submit(id, &format!("{id:064}")).unwrap();
+            runner.pending.insert(id, waiting(id, true));
+        }
+        runner.check_pending(None).unwrap();
+        assert_eq!(runner.running.len(), 0, "no worker was started");
+        assert!(runner.pending.is_empty());
+        let requests = seen.lock().unwrap().clone();
+        let finishes: Vec<serde_json::Value> = requests
+            .iter()
+            .filter(|(path, _)| path == "/api/runner/finish")
+            .map(|(_, body)| serde_json::from_str(body).unwrap())
+            .collect();
+        assert_eq!(finishes.len(), MAX_PENDING, "{requests:?}");
+        for finish in &finishes {
+            assert_eq!(finish["result"], "recipe_failed", "{finish}");
+            assert_eq!(
+                finish["failure"]["category"], "approval_unverified",
+                "{finish}"
+            );
+            assert!(finish.get("run").is_none(), "{finish}");
+        }
+        // Each job's record went with it, its nonce never spent.
+        let recipe = ProjectPaths::for_recipe(&state_dir, "rotate-logs").unwrap();
+        assert_eq!(recipe_job_ids(&recipe).unwrap().0, Vec::<u64>::new());
+        // A trust in the same position is still carried out by `execute`,
+        // as it always was: here it fails for want of the project.
+        runner.pending.insert(40, waiting(40, false));
+        runner.check_pending(None).unwrap();
+        let requests = seen.lock().unwrap().clone();
+        assert!(
+            requests.last().unwrap().1.contains("apply_failed"),
+            "{requests:?}"
+        );
+        assert_eq!(runner.running.len(), 0);
+    }
+
+    #[test]
+    fn an_orphan_waiting_to_be_settled_that_is_planned_again_keeps_its_state() {
+        // Review finding S-F2. Job 7 was first seen as an approval with no
+        // plan behind it, its claim's answer was lost, and it waits on
+        // `unsettled`. Then the daemon hands the same id out as new work
+        // and the runner plans and submits it: its state directory now
+        // holds the nonce its approval will need. Settling the old orphan
+        // must not remove that directory. Before the fix `settle_orphans`
+        // asked the daemon, was told `waiting`, and removed it.
+        let (mut runner, seen, _dir) = runner_and_double("waiting");
+        let state_dir = runner.cfg.state_dir.clone();
+        runner.unsettled.push(("rotate-logs".to_string(), 7));
+        let record = nonce_record(&state_dir, "rotate-logs", 7).unwrap();
+        record.submit(7, &"7".repeat(64)).unwrap();
+        runner.pending.insert(7, waiting(7, true));
+        runner.settle_orphans().unwrap();
+        assert!(runner.unsettled.is_empty(), "dropped from the list");
+        assert!(seen.lock().unwrap().is_empty(), "and the daemon not asked");
+        record.spend(7, &"7".repeat(64)).unwrap();
+        assert!(runner.pending.contains_key(&7));
+
+        // An orphan nothing has planned again is still settled: the daemon
+        // is asked, and a job it says is neither claimed nor approved has
+        // its state removed.
+        runner.unsettled.push(("rotate-logs".to_string(), 9));
+        let record = nonce_record(&state_dir, "rotate-logs", 9).unwrap();
+        record.submit(9, &"9".repeat(64)).unwrap();
+        runner.settle_orphans().unwrap();
+        assert!(runner.unsettled.is_empty());
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|(path, _)| path == "/api/job/9")
+        );
+        assert!(
+            record.spend(9, &"9".repeat(64)).is_err(),
+            "its state is gone"
+        );
+    }
+
+    #[test]
+    fn an_orphan_is_dropped_only_when_settled_or_taken_over_by_its_own_job() {
+        // Recheck finding N3. The first fix for S-F2 took an id off the
+        // list as soon as it was handed out as new work, by id alone. If
+        // the id came back as another kind, or under another name, or the
+        // planning came to nothing, the orphan's own claimed entry was then
+        // settled by nobody until a restart. An orphan now stays on the
+        // list until it is settled, or until the job in `pending` is the
+        // same recipe's and so has taken over its record.
+        let (mut runner, seen, _dir) = runner_and_double("waiting");
+        let state_dir = runner.cfg.state_dir.clone();
+        let orphan = |id: u64| {
+            let paths = ProjectPaths::for_recipe_job(&state_dir, "rotate-logs", id).unwrap();
+            Journal::new(&paths).claim(id, "recipe").unwrap();
+            paths
+        };
+        let asked = |seen: &Seen, id: u64| {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|(path, _)| *path == format!("/api/job/{id}"))
+        };
+        let listed =
+            |runner: &Runner, id: u64| runner.unsettled.contains(&("rotate-logs".to_string(), id));
+
+        // The same id handed out again as a trust, and submitted.
+        let as_trust = orphan(20);
+        runner.unsettled.push(("rotate-logs".to_string(), 20));
+        runner.pending.insert(20, waiting(20, false));
+        runner.settle_orphans().unwrap();
+        assert!(
+            listed(&runner, 20),
+            "kept: the trust is not this recipe's job"
+        );
+        assert!(
+            !asked(&seen, 20),
+            "and nothing asked while the trust is ours"
+        );
+        assert!(as_trust.journal_json().exists(), "its record untouched");
+        // The same id under another recipe's name.
+        let other_name = orphan(21);
+        runner.unsettled.push(("rotate-logs".to_string(), 21));
+        runner
+            .pending
+            .insert(21, waiting_as(21, true, "another-recipe"));
+        runner.settle_orphans().unwrap();
+        assert!(listed(&runner, 21), "kept: another recipe's job");
+        assert!(other_name.journal_json().exists());
+        // The same id handed out as new work whose planning comes to
+        // nothing (refused here: this runner has no such recipe).
+        let unplanned = orphan(22);
+        runner.unsettled.push(("rotate-logs".to_string(), 22));
+        runner.on_work(handed_out(22, "recipe")).unwrap();
+        assert!(
+            listed(&runner, 22),
+            "kept: being handed out settles nothing"
+        );
+        assert!(unplanned.journal_json().exists());
+        assert!(!runner.pending.contains_key(&22));
+
+        // Once those jobs are out of the way, each orphan is settled: the
+        // daemon is asked, says the job is neither claimed nor approved,
+        // and the orphan's entry is closed with its directory.
+        runner.pending.clear();
+        runner.settle_orphans().unwrap();
+        assert!(runner.unsettled.is_empty());
+        for (id, paths) in [(20, &as_trust), (21, &other_name), (22, &unplanned)] {
+            assert!(asked(&seen, id), "{id}");
+            assert!(!paths.dir().exists(), "{id}: closed");
+        }
+    }
+
+    #[test]
+    fn a_stop_warns_of_open_records_and_of_records_it_could_not_read() {
+        let found = |open, unchecked| OpenRecipeJobs { open, unchecked };
+        assert_eq!(open_records_warning(found(0, false)), None);
+        let some = open_records_warning(found(2, false)).unwrap();
+        assert!(
+            some.starts_with("shoephone-runner: WARNING: 2 recipe job record(s) are still open")
+        );
+        // Unreadable is never silence, even with nothing found open.
+        for open in [0, 3] {
+            let unread = open_records_warning(found(open, true)).unwrap();
+            assert!(
+                unread.starts_with("shoephone-runner: WARNING: "),
+                "{unread}"
+            );
+            assert!(unread.contains("could not be checked"), "{unread}");
+            assert!(unread.contains(&format!("({open} found open")), "{unread}");
+        }
+    }
+
+    #[test]
+    fn only_a_directory_with_a_journal_and_nothing_else_is_taken_for_an_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        assert!(!holds_only_a_journal(&d.join("missing")));
+        assert!(!holds_only_a_journal(d), "empty: no journal");
+        fs::write(d.join("journal.json"), b"{}").unwrap();
+        assert!(holds_only_a_journal(d));
+        fs::write(d.join("journal.json.tmp"), b"").unwrap();
+        assert!(
+            holds_only_a_journal(d),
+            "a write's leftover is the journal's"
+        );
+        // Anything a project ever had beside its journal.
+        for more in [
+            "applied.json",
+            "trusted.json",
+            "install.json",
+            "trusted.prev.json",
+            "notes.txt",
+        ] {
+            fs::write(d.join(more), b"x").unwrap();
+            assert!(!holds_only_a_journal(d), "{more}");
+            fs::remove_file(d.join(more)).unwrap();
+        }
+        for more in [
+            "trusted",
+            "trusted.prev",
+            "trusted.next",
+            "plans",
+            "incoming",
+        ] {
+            fs::create_dir(d.join(more)).unwrap();
+            assert!(!holds_only_a_journal(d), "{more}/");
+            fs::remove_dir(d.join(more)).unwrap();
+        }
+        assert!(holds_only_a_journal(d));
     }
 
     #[test]

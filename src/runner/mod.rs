@@ -14,6 +14,7 @@ pub mod recipe;
 pub mod review;
 pub mod run;
 pub mod schema;
+pub mod signal;
 pub mod state;
 pub mod tree;
 

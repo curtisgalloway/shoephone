@@ -111,6 +111,7 @@ fn fixture() -> Fx {
         secret_command: vec!["/bin/sh".into(), r.join("secret.sh").display().to_string()],
         secret_env: Vec::new(),
         terraform_timeout_minutes: 60,
+        max_running_recipes: 4,
         projects: BTreeMap::new(),
         recipes: BTreeMap::new(),
         approval: None,
@@ -382,9 +383,8 @@ fn a_recipe_with_no_result_fields_reports_none() {
 #[test]
 fn several_recipes_at_once_each_get_their_own_fields() {
     let fx = fixture();
-    // One run first, so the log directories exist: creating them from two
-    // threads at once is a separate matter (plan backlog B13).
-    run(&fx, &fx.recipe("ok", &[], ""), LONG).unwrap();
+    // Nothing is run first: the six threads make the log directories
+    // between them (plan backlog B13).
     let handles: Vec<_> = (0..6u64)
         .map(|n| {
             let cfg = fx.cfg.clone();
@@ -763,6 +763,59 @@ fn a_command_that_outlives_its_timeout_is_killed_with_its_children() {
     }
     assert!(!alive(shell), "the command survived its timeout");
     assert!(!alive(child), "the command's child survived its timeout");
+}
+
+#[test]
+fn one_runs_timeout_does_not_end_a_run_beside_it() {
+    // The timeout kills the process group of the command that outlived it,
+    // and only that one. Two commands that never end by themselves run on
+    // two threads, as the runner's workers do; the second is started once
+    // the first has recorded that it is running. The first is given 3 s
+    // and the second 800 ms. If the second's kill reached the first, the
+    // first would end well before its own 3 s.
+    let fx = fixture();
+    let other = Fx {
+        root: tempfile::tempdir().unwrap(),
+        cfg: fx.cfg.clone(),
+    };
+    let running = other.path("record");
+    let longer = std::thread::spawn(move || {
+        no_sandbox();
+        let dir = other.path("job");
+        fs::create_dir_all(&dir).unwrap();
+        let recipe = other.recipe("hang", &[], ID_AND_SNAPSHOT);
+        let resolved = resolve_recipe(&other.cfg, &recipe).unwrap();
+        let args = recipe.render(&[]).unwrap();
+        let signed = recipe.definition_digest().unwrap();
+        let job = RecipeJob { id: 201, dir: &dir };
+        let timeout = Duration::from_secs(3);
+        run_recipe_within(
+            &other.cfg, &recipe, &job, &args, &signed, &resolved, timeout,
+        )
+        .unwrap()
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !fs::read_to_string(&running).is_ok_and(|r| r.contains("pid:")) {
+        assert!(Instant::now() < deadline, "the first command never started");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let shorter = run(
+        &fx,
+        &fx.recipe("hang", &[], ID_AND_SNAPSHOT),
+        Duration::from_millis(800),
+    )
+    .unwrap();
+    assert!(shorter.timed_out);
+    assert!(
+        shorter.duration < Duration::from_millis(2500),
+        "{shorter:?}"
+    );
+    let longer = longer.join().unwrap();
+    assert!(longer.timed_out, "{longer:?}");
+    assert!(
+        longer.duration >= Duration::from_secs(3),
+        "it ran its own time out: {longer:?}"
+    );
 }
 
 // ---------------------------------------------------------------------

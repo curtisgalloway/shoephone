@@ -16,15 +16,41 @@ fn euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// Serializes [`private_dir`] within this process. Two jobs' threads may
+/// open their first log under one directory at the same moment; without
+/// this, the second saw the first one's directory half made (created, mode
+/// not yet set) or lost the race to create it, and its log was refused.
+static PRIVATE_DIR: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// A directory of ours with mode 0700 that is not a symlink. Created 0700
 /// when missing; an existing one with another owner or mode is refused.
+/// Safe to call from several threads for one path: the calls take turns,
+/// and each sees either no directory or a finished one.
 pub(super) fn private_dir(path: &Path) -> io::Result<()> {
+    // A panic elsewhere while the lock was held leaves nothing half done
+    // that the checks below would not catch, so a poisoned lock is taken.
+    let _turn = PRIVATE_DIR
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let existing = |m: fs::Metadata| {
+        if m.is_dir() && m.uid() == euid() && m.mode() & 0o777 == 0o700 {
+            Ok(())
+        } else {
+            Err(io::Error::other("not a private directory"))
+        }
+    };
     match fs::symlink_metadata(path) {
-        Ok(m) if m.is_dir() && m.uid() == euid() && m.mode() & 0o777 == 0o700 => Ok(()),
-        Ok(_) => Err(io::Error::other("not a private directory")),
+        Ok(m) => existing(m),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::DirBuilder::new().mode(0o700).create(path)?;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+            match fs::DirBuilder::new().mode(0o700).create(path) {
+                Ok(()) => fs::set_permissions(path, fs::Permissions::from_mode(0o700)),
+                // Made by something outside this process since the look
+                // above: held to the same checks as any existing one.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    existing(fs::symlink_metadata(path)?)
+                }
+                Err(e) => Err(e),
+            }
         }
         Err(e) => Err(e),
     }
@@ -113,4 +139,72 @@ pub fn prune_logs(log_dir: &Path, days: u32) -> io::Result<usize> {
         }
     }
     Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn many_threads_may_open_their_first_log_under_one_new_directory() {
+        // Backlog B13: both directories are new to every thread, and all of
+        // them start at the same moment.
+        for round in 0..20 {
+            let root = tempfile::tempdir().unwrap();
+            let log_dir = Arc::new(root.path().join(format!("logs-{round}")));
+            let start = Arc::new(Barrier::new(8));
+            let threads: Vec<_> = (0..8u64)
+                .map(|job| {
+                    let (log_dir, start) = (log_dir.clone(), start.clone());
+                    std::thread::spawn(move || {
+                        start.wait();
+                        open_log(&log_dir, "rotate-logs", job).map(drop)
+                    })
+                })
+                .collect();
+            for t in threads {
+                t.join().unwrap().unwrap();
+            }
+            for dir in [log_dir.to_path_buf(), log_dir.join("rotate-logs")] {
+                let m = fs::symlink_metadata(&dir).unwrap();
+                assert_eq!(m.mode() & 0o777, 0o700, "{}", dir.display());
+            }
+            assert_eq!(
+                fs::read_dir(log_dir.join("rotate-logs")).unwrap().count(),
+                8
+            );
+        }
+    }
+
+    #[test]
+    fn a_directory_that_is_not_private_is_still_refused_and_a_private_one_taken() {
+        let root = tempfile::tempdir().unwrap();
+        let fresh = root.path().join("fresh");
+        private_dir(&fresh).unwrap();
+        private_dir(&fresh).unwrap();
+        assert_eq!(fs::symlink_metadata(&fresh).unwrap().mode() & 0o777, 0o700);
+
+        let open = root.path().join("open");
+        fs::create_dir(&open).unwrap();
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(private_dir(&open).is_err(), "another mode");
+        assert_eq!(
+            fs::symlink_metadata(&open).unwrap().mode() & 0o777,
+            0o755,
+            "and it is left as it was"
+        );
+
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&fresh, &link).unwrap();
+        assert!(private_dir(&link).is_err(), "a symlink to a private one");
+
+        let file = root.path().join("file");
+        fs::write(&file, b"x").unwrap();
+        assert!(private_dir(&file).is_err(), "not a directory");
+        assert!(
+            private_dir(&root.path().join("missing/child")).is_err(),
+            "no parent is made"
+        );
+    }
 }

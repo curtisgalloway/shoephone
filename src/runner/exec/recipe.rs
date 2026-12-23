@@ -103,6 +103,15 @@ impl RecipeRun {
     }
 }
 
+/// Takes descriptor 3 for the life of this process, on `/dev/null` (see
+/// [`hold_result_fd`]). A runner with recipes calls it once at start, before
+/// it opens a connection or starts a worker thread, so that when several
+/// workers start commands at once none of them can find 3 free. Every
+/// launch still makes the same call itself.
+pub fn reserve_result_descriptor() {
+    hold_result_fd();
+}
+
 /// Who must own a recipe's job directory: the recipe's user, or `None` when
 /// the tests run without the sandbox. Refuses a user that resolves to
 /// uid 0.

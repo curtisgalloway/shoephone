@@ -375,3 +375,122 @@ plan's backlog, not here.
 - Would have prevented it: the grep for those words, already run over the
   diff, run over the message file too.
 - Fix belongs in: the agent's own practice.
+
+## 2026-12-14T21:11-08:00 — A commit gated on a pipeline that ends in a filter
+
+- Chapter: M7.
+- What happened: the command that made the second M7 commit ran
+  `cargo clippy ... | tail -3 && git commit`. The exit status of that
+  pipeline is `tail`'s, so the commit was made although `clippy` had
+  failed on an unused test helper. The repository's instructions name this
+  exact mistake. The next commit restored a clean `clippy` and says so in
+  its message.
+- Cost: one commit on the branch that does not pass the project checks.
+- Would have prevented it: running each check as its own command and
+  reading its exit status, which every later check in the session did.
+- Fix belongs in: the agent's own practice; a pre-commit hook that runs
+  the four checks would make it mechanical.
+
+## 2026-12-14T21:11-08:00 — A test that asserted more than the design can give
+
+- Chapter: M7.
+- What happened: the first version of the kind-mismatch test asserted the
+  job ended at the daemon. It cannot, when the daemon itself knows the
+  job's true kind and is handed a result of another kind. What B8 asks is
+  that the loop is not held. The test now shows that, and the case with
+  nobody lying, in which the result is taken.
+- Cost: one rewrite of one test.
+- Would have prevented it: writing down, before the test, which party
+  decides each outcome the test asserts.
+- Fix belongs in: the agent's own practice.
+
+## 2026-12-14T21:20-08:00 — A running job acted on again, found by a check and not by the author
+
+- Chapter: M7.
+- What happened: the loop rewrite kept submitted jobs by id and never
+  asked whether an id in a poll's answer belonged to a job already
+  running. An automated security check of the commit found it. The
+  shared-state table written afterward has a row for a job's directories;
+  writing that table before the code would have asked "who else can touch
+  this directory" at the right time.
+- Cost: one fix commit and one test, during the build and not after the
+  review.
+- Would have prevented it: the shared-state table first, with one row per
+  directory and every function that writes it.
+- Fix belongs in: the `project-plan` skill's guidance for a milestone
+  whose review focus is shared state (draft the table before the code).
+
+## 2026-12-22T17:50-08:00 — A week's interruption between a milestone's build and its review
+
+- Chapter: M7.
+- What happened: a usage limit stopped the session on 2026-12-15, after
+  the implementation was committed and while the closing review was
+  running. It resumed on 2026-12-22. In that week the base branch moved
+  (one merge of an earlier milestone and one unrelated change), so the
+  branch had to be rebased, with one conflict; the review's first run
+  lost five of fourteen reviewers and had to be run again in full; and
+  the scratch space was cleared.
+- Cost: a second full review run; a rebase and its checks; a week between
+  writing the code and fixing what the review found in it.
+- Would have prevented it: nothing in this session's control. The files
+  in the repository (evidence, notebook, plan) were enough to resume from,
+  which is what they are for.
+- Fix belongs in: the `orchestrate-milestones` skill (when a run is close
+  to a limit, do not start a review that cannot finish).
+
+## 2026-12-22T17:50-08:00 — Run logs kept only in the scratch space were lost
+
+- Chapter: M7.
+- What happened: the evidence file reported six full runs, 30 repeat runs
+  and eight temporary changes from logs that lived only in a private run
+  directory, which was cleared during the interruption. The counts were
+  already written down; the logs behind them cannot be shown. The same
+  goes for the first review run's result files. The runs made after the
+  review were made again from scratch and their logs are, once more, only
+  in a private run directory.
+- Cost: none to the result; the evidence for the first part of the
+  session is now its own record and no more.
+- Would have prevented it: nothing cheap. Run logs do not belong in a
+  public repository, and the scratch space is not durable.
+- Fix belongs in: the `project-plan` skill's note on evidence (quote the
+  line that matters into the evidence file at the time, as was done, and
+  say plainly that the log itself is not kept).
+
+## 2026-12-22T17:50-08:00 — Assertions kept passing, not kept testing
+
+- Chapter: M7.
+- What happened: when a job's nonce record began to be removed at the
+  job's end, four inherited assertions that read it afterward were changed
+  to assert that it was gone, with messages that still claimed the old
+  thing ("never spent", "no nonce was drawn"). They passed whatever the
+  code did. The review found them; the builder's own list of changed tests
+  had described the change without noticing what it gave up.
+- Cost: two findings, four assertions rewritten, three temporary changes
+  to show they bite again.
+- Would have prevented it: for every assertion changed to keep an old test
+  passing, name the temporary change that would make the new assertion
+  fail, and try it.
+- Fix belongs in: the agent's own practice; it is the same rule the
+  temporary changes already follow for new tests.
+
+## 2026-12-22T18:09-08:00 — A review fix that reached further than the finding
+
+- Chapter: M7.
+- What happened: review finding S-F4 asked that a journal the orphan path
+  writes under `projects/` be recovered at startup, "for each recipe name
+  (or for every directory there, if that is simpler and safe)". The fix
+  took every directory, and so also took a real project that is out of
+  the configuration, closing its journal without that project's own
+  recovery. The notebook entry for the decision gave "only the journal is
+  touched" as the reason it was safe. The recheck found it (N1). This was
+  on the path rollout rule 5 exists to protect.
+- Cost: one recheck finding, one more fix, three more tests, and a row of
+  the Terraform-path table rewritten.
+- Would have prevented it: for a fix that adds a statement to the
+  Terraform path, list what else can be in the place it reads, and say
+  for each why acting on it is right, before choosing the wider of two
+  offered scopes.
+- Fix belongs in: the agent's own practice; and the plan's rollout rule 5
+  could say that a review fix on that path gets the same statement-by-
+  statement account as the milestone's own changes.
+

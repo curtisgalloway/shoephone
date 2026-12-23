@@ -119,6 +119,30 @@ impl ProjectPaths {
         }
     }
 
+    /// Paths under `state_dir/recipes/<name>/jobs/<job>/`: one job's journal
+    /// and nonce record. Each job of a recipe has a directory of its own, so
+    /// two runs of one recipe never write the same file, and the directory
+    /// is removed when the job is over. The same rule for the name as
+    /// [`ProjectPaths::for_recipe`].
+    pub fn for_recipe_job(
+        state_dir: &Path,
+        recipe: &str,
+        job: u64,
+    ) -> Result<ProjectPaths, String> {
+        let recipe = ProjectPaths::for_recipe(state_dir, recipe)?;
+        Ok(ProjectPaths {
+            dir: recipe.recipe_jobs_dir().join(job.to_string()),
+        })
+    }
+
+    /// A recipe's `jobs/` directory, holding one directory per job that is
+    /// submitted or claimed and not yet over (see
+    /// [`ProjectPaths::for_recipe_job`]). Meaningful only for the paths
+    /// [`ProjectPaths::for_recipe`] returned.
+    pub fn recipe_jobs_dir(&self) -> PathBuf {
+        self.dir.join("jobs")
+    }
+
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -140,10 +164,10 @@ impl ProjectPaths {
         self.dir.join("journal.json")
     }
 
-    /// A recipe's record of the runner nonce it last submitted (see
+    /// The record of the runner nonce submitted for a recipe job (see
     /// [`crate::runner::journal::NonceRecord`]). Beside the journal and not
-    /// in it, so the journal stays a file a runner from before this record
-    /// reads.
+    /// in it. One per job, in the job's own directory; a runner from before
+    /// several recipes ran at once kept one per recipe, in the recipe's.
     pub fn nonce_json(&self) -> PathBuf {
         self.dir.join("nonce.json")
     }
@@ -239,6 +263,35 @@ mod tests {
             assert!(path.starts_with(base), "{}", path.display());
         }
         assert_eq!(p.trusted_json(), base.join("trusted.json"));
+    }
+
+    #[test]
+    fn a_recipe_jobs_state_is_under_the_recipe_and_keyed_by_job() {
+        let s = Path::new("/var/lib/r");
+        let recipe = ProjectPaths::for_recipe(s, "rotate-logs").unwrap();
+        assert_eq!(recipe.recipe_jobs_dir(), s.join("recipes/rotate-logs/jobs"));
+        let (a, b) = (
+            ProjectPaths::for_recipe_job(s, "rotate-logs", 7).unwrap(),
+            ProjectPaths::for_recipe_job(s, "rotate-logs", 8).unwrap(),
+        );
+        assert_eq!(
+            a.journal_json(),
+            s.join("recipes/rotate-logs/jobs/7/journal.json")
+        );
+        assert_eq!(
+            a.nonce_json(),
+            s.join("recipes/rotate-logs/jobs/7/nonce.json")
+        );
+        assert_ne!(a.journal_json(), b.journal_json());
+        assert_ne!(a.nonce_json(), b.nonce_json());
+        // The recipe's own files, where a runner from before kept one job.
+        assert_eq!(
+            recipe.journal_json(),
+            s.join("recipes/rotate-logs/journal.json")
+        );
+        for bad in ["..", "a/b", ""] {
+            assert!(ProjectPaths::for_recipe_job(s, bad, 1).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

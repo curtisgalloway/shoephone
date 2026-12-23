@@ -123,6 +123,7 @@ fn fixture() -> Fx {
         secret_command: vec!["/bin/sh".into(), r.join("secret.sh").display().to_string()],
         secret_env: Vec::new(),
         terraform_timeout_minutes: 60,
+        max_running_recipes: 4,
         projects: BTreeMap::new(),
         recipes: BTreeMap::new(),
         approval: None,
