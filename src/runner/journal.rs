@@ -362,20 +362,12 @@ impl NonceRecord {
         write_atomic(&self.path, &bytes)
     }
 
-    /// Records `runner_nonce` as the one drawn for `job`, not yet used.
-    /// Call it before the scope is submitted. Refuses a nonce the record
-    /// already holds: a nonce is drawn fresh for every scope, so the same
-    /// one twice means the random source failed.
+    /// Records `runner_nonce` as the one drawn for `job`, not yet used,
+    /// replacing whatever the job's record held. Call it before the scope
+    /// is submitted. What keeps an approval to one job and one use is
+    /// [`NonceRecord::spend`], which takes only this job's record, this
+    /// nonce, unused; this call compares nothing.
     pub fn submit(&self, job: u64, runner_nonce: &str) -> io::Result<()> {
-        if self
-            .read()?
-            .is_some_and(|last| last.runner_nonce == runner_nonce)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "the runner nonce was drawn before",
-            ));
-        }
         self.write(&Submitted {
             job: job.to_string(),
             runner_nonce: runner_nonce.to_string(),
@@ -451,9 +443,6 @@ mod tests {
         // Its own job can, once.
         record.spend(7, &n1).unwrap();
         assert!(record.spend(7, &n1).is_err(), "a second time is refused");
-        // The same nonce is never recorded again, used or not.
-        assert!(record.submit(9, &n1).is_err());
-
         // The next job's nonce replaces the record, and the old one is gone.
         record.submit(8, &n2).unwrap();
         assert!(record.spend(7, &n1).is_err());
@@ -466,8 +455,15 @@ mod tests {
         // A record that cannot be read refuses both, never a clean start,
         // and is told apart from the record saying no.
         std::fs::write(paths.nonce_json(), b"{").unwrap();
-        assert!(record.submit(10, &"3".repeat(64)).is_err());
         assert!(matches!(record.spend(8, &n2), Err(SpendError::Io(_))));
+        // A new submit compares nothing with what the record held (since
+        // M7 a record belongs to one job, so there is no earlier job's
+        // nonce in it to compare with): it replaces the record, and only
+        // the job and nonce it names can be spent afterward.
+        let n3 = "3".repeat(64);
+        record.submit(10, &n3).unwrap();
+        assert!(matches!(record.spend(8, &n2), Err(SpendError::Refused(_))));
+        record.spend(10, &n3).unwrap();
 
         // The journal beside it is untouched by any of this.
         assert!(!paths.journal_json().exists());

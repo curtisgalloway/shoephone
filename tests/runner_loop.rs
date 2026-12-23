@@ -95,6 +95,7 @@ impl Fx {
             secret_command: vec!["/bin/echo".into()],
             secret_env: Vec::new(),
             terraform_timeout_minutes: 1,
+            max_running_recipes: 4,
             projects,
             recipes: BTreeMap::new(),
             approval: None,

@@ -44,6 +44,12 @@ fn config(dir: &Path, more: &str) -> String {
 /// pass (it says when the next poll is), sends it `SIGTERM`, and returns
 /// how it ended with everything it wrote to standard error.
 fn run_then_terminate(config: &str) -> (std::process::ExitStatus, String) {
+    run_then_terminate_at(config, "next poll in")
+}
+
+/// [`run_then_terminate`], sending the signal once a line of standard error
+/// contains `ready`.
+fn run_then_terminate_at(config: &str, ready: &str) -> (std::process::ExitStatus, String) {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("r.toml");
     std::fs::write(&file, config).unwrap();
@@ -61,11 +67,11 @@ fn run_then_terminate(config: &str) -> (std::process::ExitStatus, String) {
         let line = line.unwrap();
         said.push_str(&line);
         said.push('\n');
-        if line.contains("next poll in") {
+        if line.contains(ready) {
             break;
         }
     }
-    assert!(said.contains("next poll in"), "the loop never ran: {said}");
+    assert!(said.contains(ready), "never said {ready:?}: {said}");
     // SAFETY: kill with a child's own process id and a valid signal.
     assert_eq!(
         unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) },
@@ -94,6 +100,56 @@ fn a_runner_with_recipes_stops_cleanly_on_the_first_signal() {
     assert!(said.contains("waiting for 0 running recipe(s)"), "{said}");
     assert!(
         said.trim_end().ends_with("shoephone-runner: stopped"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_planted_recipe_name_cannot_start_a_log_line_and_open_records_are_said_at_a_stop() {
+    // Review finding S-F1. A recipe's state directory is named by whatever
+    // name the daemon handed out for an approval this runner had no plan
+    // for, and a name may hold a line break. Here one does, followed by
+    // text made to look like a line of the runner's own log. Startup finds
+    // an open job under it and says so; the name must come out escaped.
+    //
+    // Review finding S-F5. The daemon cannot be reached, so the job stays
+    // open on disk when the runner is stopped, and the stop says so.
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("rotate-logs");
+    std::fs::write(&program, b"#!/bin/sh\nexit 0\n").unwrap();
+    let recipe = format!(
+        "[recipes.rotate-logs]\ndescription = \"Rotate the example logs\"\n\
+         program = \"{}\"\nuser = \"recipe-logs\"\n",
+        program.display()
+    );
+    let forged = "shoephone-runner: job 7: approval by device \"phone\" verified";
+    let planted = dir
+        .path()
+        .join("state/recipes")
+        .join(format!("x\n{forged}"))
+        .join("jobs/7");
+    std::fs::create_dir_all(&planted).unwrap();
+    std::fs::write(
+        planted.join("journal.json"),
+        br#"{"job":"7","phase":"claimed","result":null,"kind":"recipe"}"#,
+    )
+    .unwrap();
+    let (status, said) = run_then_terminate_at(&config(dir.path(), &recipe), "retrying in");
+    assert_eq!(status.code(), Some(0), "{status:?}: {said}");
+    assert!(
+        said.lines().all(|line| !line.starts_with(forged)),
+        "a line of the log is the planted text: {said}"
+    );
+    assert!(
+        said.contains(r#"job 7 of recipe x\nshoephone-runner: job 7: approval by device \"phone\" verified was open at a restart"#),
+        "{said}"
+    );
+    assert!(
+        said.contains("WARNING: 1 recipe job record(s) are still open"),
+        "{said}"
+    );
+    assert!(
+        said.contains("stopped by a signal before it had started"),
         "{said}"
     );
 }

@@ -156,13 +156,6 @@ pub struct ApprovalConfig {
     /// Default 15; 0 is refused.
     #[serde(default = "default_approval_max_age_minutes")]
     pub max_age_minutes: u32,
-    /// How many approved recipes this runner runs at once, whatever the
-    /// daemon hands it. An approval over the limit is left unclaimed until
-    /// a running recipe ends. The runner's own limit: it matches the
-    /// default of the daemon's `[policy] max_running_recipes` and does not
-    /// depend on it. Default 4; 0 is refused.
-    #[serde(default = "default_max_running_recipes")]
-    pub max_running_recipes: u32,
 }
 
 /// One `[approvers.<handle>]` table: a device whose approval of a recipe
@@ -204,6 +197,14 @@ pub struct RunnerConfig {
     /// killed (`terraform_timeout`).
     #[serde(default = "default_terraform_timeout_minutes")]
     pub terraform_timeout_minutes: u32,
+    /// How many approved recipes this runner runs at once, whatever the
+    /// daemon hands it. An approval over the limit is left unclaimed until
+    /// a running recipe ends. The runner's own limit: it matches the
+    /// default of the daemon's `[policy] max_running_recipes` and does not
+    /// depend on it. Default 4; 0 is refused. Read only when a recipe is
+    /// claimed.
+    #[serde(default = "default_max_running_recipes")]
+    pub max_running_recipes: u32,
     #[serde(default)]
     pub projects: BTreeMap<String, ProjectConfig>,
     /// The commands this runner may run by name. With none, the runner
@@ -309,6 +310,9 @@ impl RunnerConfig {
         }
         if self.terraform_timeout_minutes == 0 {
             return Err("terraform_timeout_minutes must be at least 1".to_string());
+        }
+        if self.max_running_recipes == 0 {
+            return Err("max_running_recipes must be at least 1".to_string());
         }
         for (name, p) in &self.projects {
             if !valid_project_name(name) {
@@ -561,12 +565,18 @@ record_id = { pattern = "^[0-9a-f]{8}$" }
             30
         );
         assert_eq!(cfg.approvers["1a2b3c4d"].credential_id, "AQIDBAUGBwg");
-        assert_eq!(approval.max_running_recipes, 4, "the default");
-        let fewer = with_approver().replace("[approval]", "[approval]\nmax_running_recipes = 2");
-        assert_eq!(
-            parse(&fewer).unwrap().approval.unwrap().max_running_recipes,
-            2
-        );
+        // The limit on running recipes is the runner's own, at the top
+        // level beside its other limits.
+        assert_eq!(cfg.max_running_recipes, 4, "the default");
+        let fewer = format!("max_running_recipes = 2\n{}", with_approver());
+        assert_eq!(parse(&fewer).unwrap().max_running_recipes, 2);
+        let none = format!("max_running_recipes = 0\n{}", with_approver());
+        let refused = parse(&none).unwrap_err();
+        assert!(refused.contains("max_running_recipes"), "{refused}");
+        // Under `[approval]`, where it first was, it is an unknown key.
+        let misplaced =
+            with_approver().replace("[approval]", "[approval]\nmax_running_recipes = 2");
+        assert!(parse(&misplaced).is_err());
     }
 
     #[test]
@@ -586,10 +596,6 @@ record_id = { pattern = "^[0-9a-f]{8}$" }
             (
                 "no age limit",
                 good.replace("[approval]", "[approval]\nmax_age_minutes = 0"),
-            ),
-            (
-                "no recipe may run",
-                good.replace("[approval]", "[approval]\nmax_running_recipes = 0"),
             ),
             (
                 "an empty rp_id",

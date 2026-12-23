@@ -176,13 +176,8 @@ pub struct Approvers {
     allow_synced: bool,
     /// How long after its submit a scope's approval is still acted on.
     max_age: Duration,
-    /// How many approved recipes the runner runs at once.
-    max_running: usize,
     devices: Vec<Device>,
 }
-
-/// How many recipes run at once when the configuration does not say.
-const DEFAULT_MAX_RUNNING: usize = 4;
 
 impl fmt::Debug for Approvers {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -272,7 +267,6 @@ impl Approvers {
                     origins: Vec::new(),
                     allow_synced: false,
                     max_age: Duration::from_secs(15 * 60),
-                    max_running: DEFAULT_MAX_RUNNING,
                     devices: Vec::new(),
                 });
             }
@@ -290,9 +284,6 @@ impl Approvers {
         }
         if approval.max_age_minutes == 0 {
             return Err("approval: max_age_minutes must be at least 1".to_string());
-        }
-        if approval.max_running_recipes == 0 {
-            return Err("approval: max_running_recipes must be at least 1".to_string());
         }
         for origin in &approval.origins {
             let ok = (origin.starts_with("https://") || origin.starts_with("http://"))
@@ -343,15 +334,8 @@ impl Approvers {
             origins: approval.origins.clone(),
             allow_synced: approval.allow_synced_credentials,
             max_age: Duration::from_secs(u64::from(approval.max_age_minutes) * 60),
-            max_running: usize::try_from(approval.max_running_recipes).unwrap_or(usize::MAX),
             devices,
         })
-    }
-
-    /// How many approved recipes the runner runs at once: `[approval]
-    /// max_running_recipes`, or 4 with no `[approval]` table.
-    pub fn max_running(&self) -> usize {
-        self.max_running
     }
 
     /// True when an approval is too old to act on. The caller measures how
@@ -549,35 +533,7 @@ mod tests {
             origins: vec![ORIGIN.into()],
             allow_synced_credentials: false,
             max_age_minutes: 15,
-            max_running_recipes: 4,
         }
-    }
-
-    #[test]
-    fn the_running_limit_is_the_runners_own_setting() {
-        let none = Approvers::from_config(None, &BTreeMap::new()).unwrap();
-        assert_eq!(none.max_running(), 4, "with no [approval] table");
-        let phone = Key::new(b"phone-credential");
-        let table: BTreeMap<String, ApproverConfig> =
-            [("phone".to_string(), phone.listed())].into();
-        let mut config = approval_config();
-        assert_eq!(
-            Approvers::from_config(Some(&config), &table)
-                .unwrap()
-                .max_running(),
-            4
-        );
-        config.max_running_recipes = 1;
-        assert_eq!(
-            Approvers::from_config(Some(&config), &table)
-                .unwrap()
-                .max_running(),
-            1
-        );
-        // No limit is not a setting.
-        config.max_running_recipes = 0;
-        let refused = Approvers::from_config(Some(&config), &table).unwrap_err();
-        assert!(refused.contains("max_running_recipes"), "{refused}");
     }
 
     #[test]
