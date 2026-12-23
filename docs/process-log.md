@@ -531,3 +531,38 @@ plan's backlog, not here.
 - Fix belongs in: the agent's own practice (the script is not kept in the
   repository); it could be a line in the project's notes on temporary
   changes.
+
+## 2026-12-22T19:53-08:00 — Fixes the project had already made, not carried to new code
+
+- Chapter: M8.
+- What happened: three of the review's findings were things this project
+  had found and fixed before, in a neighboring file, and the new git
+  launch did not have them: killing a command's process group when it
+  ends well (`secret.rs`), marking stray descriptors close-on-exec before
+  an exec (M3, after CI showed it), and not forking to search for a
+  program in a test binary (M4b). The builder had read all three files
+  at the opening and had called `settle_before_fork` for the third in the
+  production path, but not in the test helpers.
+- Cost: three findings, three fixes, four tests.
+- Would have prevented it: before writing a new place that starts a
+  process, list what every existing place that starts one does (how it
+  ends the group, what it lets the child inherit, how it finds the
+  program), and either do each or say why not.
+- Fix belongs in: the agent's own practice; and the project's
+  `AGENTS.md` could carry that list as a short "starting a process"
+  convention, since it now has four launches that must agree.
+
+## 2026-12-22T19:53-08:00 — A test that accepted two answers
+
+- Chapter: M8.
+- What happened: a test for the limit on a repository's file count was
+  written to pass on either of two refusals, because the builder had not
+  worked out which one the code would give. It passed on the one that
+  did not exercise the limit. A second test's name said "every kind of
+  change" and a third's "only the environment it is given"; neither
+  showed that. The review found all three.
+- Cost: three findings.
+- Would have prevented it: an assertion that accepts two outcomes is a
+  note that the behavior is not understood yet; find out which before
+  committing. And name a test for what its assertions can fail on.
+- Fix belongs in: the agent's own practice.
