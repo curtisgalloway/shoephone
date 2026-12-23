@@ -243,8 +243,9 @@ recipe request will be refused (see [Approver keys](#approver-keys)).
 
 One TOML file, unknown fields refused. Top level: `name`, `daemon`, `key`,
 `state_dir`, `log_dir`, `log_days` (default 30), `terraform`, `plugin_dir`,
-`bwrap`, `review_user`, `terraform_user`, `secret_command`, `secret_env`,
-`terraform_timeout_minutes` (default 60). Each
+`bwrap`, `git` (default `/usr/bin/git`; an absolute path, started only for a
+recipe that has a `source`), `review_user`, `terraform_user`,
+`secret_command`, `secret_env`, `terraform_timeout_minutes` (default 60). Each
 `[projects.<name>]` has `path`, `terraform_version`, `schema_file` (default
 `shoephone-schema.toml`) and the tables `backend_config`, `env` and
 `variables`. Project names match `^[A-Za-z0-9._-]{1,64}$`; paths are
@@ -273,8 +274,9 @@ absolute path with no empty, `.` or `..` segment), `args`, `user` (an unprivileg
 loading refuses the name `root`, and a run refuses any name that resolves to
 uid 0 or gid 0), `timeout_minutes` (default 10), `parallel` (default false),
 the tables `params`, `env` and `result`, and optionally
-`source = { remote = "...", branch = "..." }`, which is checked but not used
-yet. Refused at load: a recipe with the same name as a project (its log
+`source = { remote = "...", branch = "..." }` (see
+[Recipes that run from a source tree](#recipes-that-run-from-a-source-tree)).
+Refused at load: a recipe with the same name as a project (its log
 directory is named after it, as a project's is), an element of `args` that holds a brace without being
 exactly `{name}`, a placeholder that names no parameter, a parameter no
 placeholder uses, and an `env` name that is reserved for projects or starts
@@ -484,8 +486,8 @@ several recipes run at once, and a recipe runs beside a trust or an apply.
   each recipe's name, description, parameter declarations, `timeout_minutes`
   and definition digest. No program path, environment name, secret reference
   or value is in it. The daemon lets agents ask only for a recipe its own
-  runner has listed. A recipe whose program cannot be read at that moment,
-  or that names a `source` (not built yet), is left out and logged. The
+  runner has listed. A recipe whose program cannot be read at that moment
+  is left out and logged. The
   daemon's answer names what it did not list and why (`not_configured`,
   `other_runner`, `timeout_too_long`: a `timeout_minutes` that is not below
   the daemon's claim lifetime) and what it expected and did not get; the
@@ -567,6 +569,128 @@ several recipes run at once, and a recipe runs beside a trust or an apply.
   be left unclaimed, and the daemon then handed it out on every poll until
   it lapsed, so the runner served nothing else meanwhile.) A new job of
   that sort is refused (`unknown_project` or `unknown_recipe`).
+
+## Recipes that run from a source tree
+
+A deploy builds and publishes what is in a repository. For that, a recipe
+names where its source comes from:
+
+```toml
+[recipes.deploy-site.source]
+remote = "https://git.example.internal/team/site.git"
+branch = "main"
+fetch_timeout_seconds = 60
+```
+
+Terms used here: the **tree** is the files of one commit, exported into
+the job directory; the **tree digest** is the runner's own SHA-256 over
+those files and directories, and is what the approver signs; the **review
+user** is `review_user`, the unprivileged account that also reviews trust
+archives; the **job directory** is `state_dir/jobs/<job>/`.
+
+**What happens.** When a request for such a recipe is planned, after its
+parameters have been checked, the runner fetches the head of `branch` from
+`remote`, exports that commit's tree, and puts the tree digest in the
+scope. The approver is shown the commit id and the commit's subject line.
+On approval the runner hashes the tree again and runs the command in it.
+The branch is not fetched again: a push after the request changes nothing
+for that job. One approval, one commit, one run.
+
+**What the approver signs, and what they are only shown.** The tree
+digest is in the signed bytes. The commit id and the subject line are
+not: they are what git on the runner reported, relayed by the daemon, and
+the approve page shows them under "From the daemon, not covered by your
+signature". The runner runs the tree it hashed whatever the daemon shows.
+
+**The remote.** One of `https://host/path`, `file:///path`, or an absolute
+path. Nothing else loads: not `http://` or `git://`, and not `ssh://` or
+`user@host:path`, because the runner handles no key for a fetch and git's
+ssh would use whatever SSH files `review_user` happens to have. A remote
+that could carry a credential is refused at load and by `check-config`: a
+user part (`https://token@host/...`, `https://user:password@host/...`), a
+query (`?private_token=...`) or a fragment. The same characters are refused
+in a local path too, so a path holding `@`, `?` or `#` does not load: rename
+the directory or reach it through a path without them. A remote is an argument of a
+command, which every local user can read, and is written to logs; the
+refusal does not repeat it. **Private remotes are not supported.** The
+runner resolves no credential for a fetch. Use a remote anyone on the
+runner's network may read. The branch is 1 to 200 characters of
+`[A-Za-z0-9._/-]`.
+
+These checks are stricter than what an earlier build accepted for a
+`source` table, which it parsed and never used. Before starting a new
+runner on a configuration that has one, run `check-config` with the new
+binary.
+
+**How git is run.** As `review_user`, never as root. In a new, empty
+repository for each job (`<job dir>/fetch`), which is removed when the
+export has ended; nothing git wrote is kept from one job to the next, and
+there is no mirror to maintain or clear. With an environment of only what
+the runner sets: no system, user or template configuration, no hooks, no
+credential helper, no prompt, no submodules, and only the one transport
+the remote needs. The program is the configuration's `git`, an absolute
+path; it is never searched for. Everything a git command started is
+killed when that command ends, and git gets its three standard streams
+and no other open file. git never writes the tree: it writes an archive
+to a pipe and the runner's root process unpacks it.
+
+**Limits.** The fetch may take `fetch_timeout_seconds` (default 60, 1 to
+220); then git and everything it started is killed and the request is
+refused. The runner's loop does nothing else while it fetches: no poll, no
+Terraform plan, no result sent. Recipes already running go on. The
+longest one job can hold the loop is the fetch's limit plus 80 s for the
+other steps: 140 s with the default, and 300 s (five minutes) with the
+largest setting, which is why 220 is the largest. That is half the
+daemon's default limit on planning (`plan_timeout_minutes`, 10); if you
+lower that limit below ten minutes, lower `fetch_timeout_seconds` to
+match. When a fetch returns, the runner reads the job's state and submits
+nothing for a job the daemon has ended meanwhile. It does not look while
+the fetch is running. A fetched pack may be 128 MiB; the tree may
+hold 64 MiB in 10,000 files and directories, as a trust archive may.
+
+**What a tree may hold.** Regular files and directories. A tree with a
+symbolic link in it is refused whole. A submodule is an empty directory.
+A Git LFS file is its pointer file. Every file is exported byte for byte
+as it was committed: the repository's own `.gitattributes` cannot leave a
+file out of the export (`export-ignore`), expand text in it
+(`export-subst`), re-encode it, convert its line endings or pass it
+through a filter. So a tree is not what `git archive` of that repository
+would give you where those attributes are used.
+
+**What the command gets.** Its working directory is the tree, at
+`<job dir>/tree`, read-only: the files are root's, readable by the
+recipe's `user` through its group, and the sandbox binds the directory
+read-only. One directory is the command's to write: `<job dir>/work`,
+which is `../work` from where it starts, empty at the start and removed
+with the job. A build that writes into its own tree must copy the tree
+there first. Give each recipe with a source a `user` of its own.
+
+**Refusals.** Before anyone is asked, each ending the job `refused` with
+only its category: `source_fetch_failed` (the remote, the branch, the
+transport, a pack over the limit, or objects git's checks refuse),
+`source_fetch_timeout`, `source_too_large`, `source_commit_unreadable`,
+`source_export_failed`, `source_export_timeout`, `source_tree_refused`
+(a symbolic link, or a file name with a control or invisible character),
+`source_tree_too_large`, `source_unavailable` (git could not be started).
+What git wrote to standard error is in the runner's own log, one line a
+command, and nowhere else. After the claim: `source_tree_changed`, with
+nothing run and no secret resolved.
+
+**On disk, upgrading and going back.** Nothing is kept between jobs. The
+tree, `work` and the fetch's repository are inside the job directory,
+which is removed when the job is over and emptied at every start, as it
+always was. There is nothing to migrate and nothing to clean up. A runner
+with no recipe that has a `source` starts no git and makes no new
+directory. An older runner refuses a configuration that has
+`fetch_timeout_seconds` (it knows no such key) and gives a recipe with a
+`source` no scope, so before going back take the `source` tables out.
+A daemon older than this runner accepts the request but its approve page
+does not sign a scope that pins a tree, so upgrade the daemon first.
+
+**Not verified yet.** None of this has run as root, under bubblewrap or on
+Linux: git as `review_user`, the tree's ownership, and the read-only bind
+are checked in the Linux verification that also holds back every runner
+built since several recipes ran at once.
 
 ## Upgrading a runner that has recipe tables
 
@@ -792,6 +916,11 @@ Terraform's is visible. The user is looked up when the command is launched;
 one that resolves to uid 0 or gid 0 is refused (`recipe_user_root`), and one
 that does not exist is refused (`recipe_user_unknown`).
 
+For a recipe with a `source` the job directory itself is not bound: the
+sandbox sees the source tree (read-only, and the working directory) and
+the `work` directory beside it (read-write). See
+[Recipes that run from a source tree](#recipes-that-run-from-a-source-tree).
+
 - **The program.** The runner copies the program file once into a private
   file, hashing the bytes as it copies, and takes the definition digest with
   that hash. If it differs from the digest the approver signed, nothing runs
@@ -808,7 +937,10 @@ that does not exist is refused (`recipe_user_unknown`).
 - **Environment.** Exactly the recipe's `env` table, with each secret
   resolved by `secret_command` as for a project. There is no `PATH` and no
   `HOME`: a program that needs one declares it.
-- **Working directory.** The job directory.
+- **Working directory.** The job directory, which the command can write.
+  For a recipe with a `source`: the source tree, `<job dir>/tree`, which
+  the command can only read, with `<job dir>/work` (`../work`) the one
+  directory it can write.
 - **Standard streams.** Standard input is `/dev/null`, so a read returns end
   of file. Standard output and
   standard error go to `log_dir/<recipe>/<job>.log` (0600, directories 0700)

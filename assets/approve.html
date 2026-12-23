@@ -258,6 +258,11 @@ const PLAIN_ASCII = /^[\x20-\x7e]*$/;
 const RECIPE_UNSEEN = /(?! )[\p{Cc}\p{White_Space}\u{ad}\u{34f}\u{600}-\u{605}\u{61c}\u{6dd}\u{70f}\u{890}-\u{891}\u{8e2}\u{115f}-\u{1160}\u{17b4}-\u{17b5}\u{180b}-\u{180f}\u{200b}-\u{200f}\u{202a}-\u{202e}\u{2060}-\u{206f}\u{2800}\u{3164}\u{fe00}-\u{fe0f}\u{feff}\u{ffa0}\u{fff9}-\u{fffb}\u{110bd}\u{110cd}\u{13430}-\u{1343f}\u{1bca0}-\u{1bca3}\u{1d173}-\u{1d17a}\u{e0000}-\u{e0fff}]/u;
 const MAX_RECIPE_ARGS = 64, MAX_RECIPE_ARG_BYTES = 4096, MAX_RECIPE_SECRETS = 64;
 const MAX_RECIPE_SECRET_BYTES = 256, MAX_RECIPE_DESCRIPTION_CHARS = 200;
+// A source commit, as the daemon's text.rs allows one to be shown: the id
+// is lowercase hex, exactly 40 characters or exactly 64, and the subject is
+// one line of at most 200 characters with nothing RECIPE_UNSEEN names.
+const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+const MAX_RECIPE_SUBJECT_CHARS = 200;
 
 // Shows control, zero-width, line-separator, bidirectional and tag characters
 // as \uXXXX, and a literal backslash as two, so no text can pass for an
@@ -332,7 +337,9 @@ async function argsDigest(args) {
 
 // What is wrong with a recipe's display, as a list of plain sentences; empty
 // when it may be shown and signed. The daemon's rules, applied again here.
-function recipeDisplayProblems(r) {
+// s is the scope: one that pins a source tree must come with the commit to
+// show for it, and a commit is shown for no other scope.
+function recipeDisplayProblems(r, s) {
   if (!r || typeof r !== 'object') return ['The daemon sent nothing to show for this command.'];
   const out = [];
   if (!isText(r.description) || [...r.description].length > MAX_RECIPE_DESCRIPTION_CHARS || RECIPE_UNSEEN.test(r.description)) {
@@ -346,6 +353,17 @@ function recipeDisplayProblems(r) {
   if (!Array.isArray(secrets) || secrets.length > MAX_RECIPE_SECRETS ||
       !secrets.every(n => isText(n) && n !== '' && n.length <= MAX_RECIPE_SECRET_BYTES && PLAIN_ASCII.test(n))) {
     out.push('A secret name is empty, too long, or holds a character that is not printable ASCII.');
+  }
+  const pinned = !!s && s.tree !== null && s.tree !== undefined;
+  const c = r.source;
+  if (pinned) {
+    if (!c || typeof c !== 'object' || !isText(c.commit) || !COMMIT_ID.test(c.commit)) {
+      out.push('This request pins a source tree, and the commit it came from is missing or is not a commit id.');
+    } else if (!isText(c.subject ?? '') || [...(c.subject ?? '')].length > MAX_RECIPE_SUBJECT_CHARS || RECIPE_UNSEEN.test(c.subject ?? '')) {
+      out.push('The source commit\'s subject line is too long, or holds an invisible or blank character.');
+    }
+  } else if (c !== null && c !== undefined) {
+    out.push('A source commit is named, but this request pins no source tree.');
   }
   return out;
 }
@@ -498,10 +516,10 @@ async function verifyJob(job) {
   if (job.kind !== s.kind || job.project !== scopeName(s) || !scopeWellFormed(s)) throw new Error(MISMATCH);
   let bytes;
   if (s.kind === 'recipe') {
-    // The page has nothing to show for a pinned source tree yet, so it does
-    // not sign a scope that names one.
-    if (s.tree !== null && s.tree !== undefined) throw new Error(MISMATCH);
-    if (recipeDisplayProblems(d.recipe).length) throw new Error(MISMATCH);
+    // A scope that pins a source tree is signed only with a commit to show
+    // for it (recipeDisplayProblems). The tree digest is in the signed
+    // bytes; the commit id and its subject are the daemon's word.
+    if (recipeDisplayProblems(d.recipe, s).length) throw new Error(MISMATCH);
     if (await argsDigest(d.recipe.args) !== s.args) throw new Error(MISMATCH);
     bytes = recipeBytes(s, job.nonce);
   } else if (s.kind === 'trust') {
@@ -706,16 +724,24 @@ function visibleDescription(text) { return visible(text).replace(RECIPE_UNSEEN_E
 // description from a reassuring one. The label is words and a box, never a
 // color alone.
 //
+// A recipe that runs from a source tree has two more things to show, one in
+// each part. The digest of the tree is in the signed bytes and is shown,
+// whole, in the first part. The commit that tree was exported from, and
+// that commit's subject line, are in the second: the runner's git reported
+// them, the daemon relayed them, and nothing this page can compute ties
+// them to the digest. They tell the approver which commit to expect; what
+// the key commits to is the digest.
+//
 // If the text breaks the display rules it is still shown, escaped, under a
 // warning, and verifyJob() refuses to sign it.
 const RECIPE_SIGNED = 'Checked against what you sign';
 const RECIPE_UNSIGNED = 'From the daemon, not covered by your signature';
 const RECIPE_UNSIGNED_NOTE = 'This page cannot check the description or the secret names below against what you sign. Decide by the recipe name and the arguments above.';
+const RECIPE_COMMIT_NOTE = 'This command runs in a copy of a source tree. You sign the digest of that tree, shown above. The commit and its subject line below are what the runner reported for it; this page cannot check them against the digest.';
 function renderRecipe(j) {
   const s = j.scope, r = (j.display || {}).recipe;
   const nodes = [];
-  const problems = recipeDisplayProblems(r);
-  if (s.tree !== null && s.tree !== undefined) problems.push('This request pins a source tree, which this page cannot show yet.');
+  const problems = recipeDisplayProblems(r, s);
   if (problems.length) {
     const box = el('div', undefined, 'warn');
     box.append(el('div', 'This request cannot be approved here. Do not approve.'), lineList(problems.map(p => [p])));
@@ -729,6 +755,8 @@ function renderRecipe(j) {
     section('arguments, one per line (' + args.length + ')',
       args.length ? lineList(args.map(a => [quoted(a), 'argline', true])) : el('p', 'no arguments', 'muted')),
     kv([['definition digest', shortDigest(s.definition)], ['source tree', s.tree ? shortDigest(s.tree) : 'none']]));
+  const pinned = s.tree !== null && s.tree !== undefined;
+  if (pinned) signed.append(section('source tree digest, whole', el('p', visibleDescription(String(s.tree)), 'argline', true)));
   nodes.push(signed);
   const secrets = Array.isArray(r.secrets) ? r.secrets : [];
   const unsigned = el('div', undefined, 'unsignedpart');
@@ -736,6 +764,15 @@ function renderRecipe(j) {
     section('description', isText(r.description) ? el('p', visibleDescription(r.description), undefined, true) : el('p', 'none', 'muted')),
     section('secrets the command receives (names only)',
       secrets.length ? lineList(secrets.map(n => [quoted(n), 'argline', true])) : el('p', 'none', 'muted')));
+  const c = r.source;
+  if (pinned || (c !== null && c !== undefined)) {
+    const commit = c && typeof c === 'object' ? c : {};
+    unsigned.append(el('p', RECIPE_COMMIT_NOTE, 'muted'),
+      section('source commit',
+        isText(commit.commit) ? el('p', visibleDescription(commit.commit), 'argline', true) : el('p', 'none', 'muted')),
+      section('subject line of that commit',
+        isText(commit.subject) && commit.subject !== '' ? el('p', visibleDescription(commit.subject), undefined, true) : el('p', 'none', 'muted')));
+  }
   nodes.push(unsigned);
   return nodes;
 }

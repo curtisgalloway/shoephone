@@ -527,8 +527,52 @@ const withChallenge = async (job, bytes) => {
   await refused(await signed(j => { j.scope.recipe = 'bad name'; j.project = 'bad name'; }), 'name not a slug');
   await refused(await signed(j => { j.scope.definition = 'D'.repeat(64); }), 'digest not lowercase hex');
   await refused(await signed(j => { j.scope.runner_nonce = 'abc'; }), 'runner nonce not a digest');
-  // A scope that pins a source tree is not signed: the page shows no tree.
-  await refused(await signed(j => { j.scope.tree = 'c'.repeat(64); }), 'a pinned source tree');
+  // A scope that pins a source tree is signed only with a commit to show
+  // for it (B10). Without one there is nothing to show, so nothing is signed.
+  await refused(await signed(j => { j.scope.tree = 'c'.repeat(64); }), 'a pinned source tree and no commit');
+  // The vector that pins a tree: the page signs exactly its bytes, with the
+  // tree digest in them, when the display names a commit.
+  const v1 = recipeVectors.find(v => v.scope.tree !== null);
+  const commit = 'a1b2c3d4'.repeat(5), subjectLine = 'Publish the December page';
+  const pin = j => { j.scope.tree = v1.scope.tree; j.display.recipe.source = {commit, subject: subjectLine}; };
+  const pinnedOk = await signed(pin);
+  const pinnedBytes = await verifyJob(pinnedOk);
+  assert.ok(pinnedBytes.includes('\ntree=' + v1.scope.tree + '\n'), pinnedBytes);
+  assert.ok(await verifyJob(await signed(j => { pin(j); j.display.recipe.source.commit = 'f0'.repeat(32); })), 'a 64-character commit id');
+  assert.ok(await verifyJob(await signed(j => { pin(j); j.display.recipe.source.subject = ''; })), 'a commit with no message');
+  assert.ok(await verifyJob(await signed(j => { pin(j); delete j.display.recipe.source.subject; })), 'no subject sent');
+  assert.ok(await verifyJob(await signed(j => { pin(j); j.display.recipe.source.subject = 'x'.repeat(200); })));
+  // The tree in the signed bytes is the scope's: another digest is another
+  // challenge, so a tree swapped under the same display is not signed.
+  { const j = await signed(pin); j.scope.tree = 'd'.repeat(64); await refused(j, 'the tree digest changed after the challenge'); }
+  { const j = await signed(pin); j.scope.tree = null; delete j.display.recipe.source; await refused(j, 'the tree dropped after the challenge'); }
+  // The commit id is hex of a fixed length, and the subject one readable
+  // line: the rules of src/text.rs.
+  for (const bad of ['', 'a1b2c3d4'.repeat(5).toUpperCase(), 'a'.repeat(39), 'a'.repeat(41), 'a'.repeat(63), 'g'.repeat(40), 'a'.repeat(39) + ' ', 'a'.repeat(39) + '\n', String.fromCharCode(0x430).repeat(40), 7]) {
+    await refused(await signed(j => { pin(j); j.display.recipe.source.commit = bad; }), 'commit ' + JSON.stringify(bad));
+  }
+  await refused(await signed(j => { pin(j); j.display.recipe.source = 'a1b2c3d4'.repeat(5); }), 'a source that is not an object');
+  await refused(await signed(j => { pin(j); delete j.display.recipe.source.commit; }), 'no commit id');
+  await refused(await signed(j => { pin(j); j.display.recipe.source.subject = 'x'.repeat(201); }), 'a subject too long');
+  await refused(await signed(j => { pin(j); j.display.recipe.source.subject = 7; }), 'a subject that is not text');
+  for (const bad of [String.fromCharCode(0xa0), String.fromCharCode(0x202e), String.fromCharCode(0x200b), '\n', '\t', String.fromCharCode(0x1b), String.fromCodePoint(0xe0001)]) {
+    await refused(await signed(j => { pin(j); j.display.recipe.source.subject = 'Publish' + bad + 'page'; }), 'subject ' + JSON.stringify(bad));
+  }
+  // The page's copy of the two rules agrees with the Rust functions on
+  // every case the Rust side sent, each tried through verifyJob itself.
+  assert.ok(R.commits.length >= 14 && R.subjects.length >= 10);
+  for (const c of R.commits) {
+    assert.equal(COMMIT_ID.test(c.text), c.ok, 'commit id rule differs for ' + JSON.stringify(c.text));
+    const j = await signed(j => { pin(j); j.display.recipe.source.commit = c.text; });
+    if (c.ok) assert.ok(await verifyJob(j)); else await refused(j, 'commit ' + JSON.stringify(c.text));
+  }
+  for (const c of R.subjects) {
+    const j = await signed(j => { pin(j); j.display.recipe.source.subject = c.text; });
+    if (c.ok) assert.ok(await verifyJob(j), JSON.stringify(c.text)); else await refused(j, 'subject ' + JSON.stringify(c.text));
+  }
+  // A commit named for a scope that pins no tree is refused too: the
+  // display must not suggest a source the signed bytes do not have.
+  await refused(await signed(j => { j.display.recipe.source = {commit, subject: subjectLine}; }), 'a commit and no pinned tree');
   // A recipe scope under another kind's name is not a recipe.
   await refused(await signed(j => { j.scope.kind = 'future'; j.kind = 'future'; }), 'unknown kind');
 
@@ -643,8 +687,30 @@ const withChallenge = async (job, bytes) => {
   assert.ok(hostile[2].includes('|description|Rotate' + bs + 'u00a0logs' + bs + 'u202e|'), hostile[2]);
   assert.ok(hostile[2].endsWith('|secrets the command receives (names only)|"k' + bs + 'u200b"'), hostile[2]);
   for (const line of hostile) for (const c of [cyr, nbsp, bidi, zwsp]) assert.ok(!line.includes(c), 'raw character shown: ' + JSON.stringify(line));
-  const treed = rendered(await signed(j => { j.scope.tree = 'c'.repeat(64); }));
-  assert.ok(treed[0].includes('pins a source tree'), treed[0]);
+  // A pinned source tree. The digest is in the checked part, whole. The
+  // commit and its subject are in the part labeled as not covered by the
+  // signature, under a sentence that says so, and never in the checked part.
+  const commitNote = 'This command runs in a copy of a source tree. You sign the digest of that tree, shown above. The commit and its subject line below are what the runner reported for it; this page cannot check them against the digest.';
+  assert.equal(RECIPE_COMMIT_NOTE, commitNote);
+  const treed = rendered(pinnedOk);
+  assert.deepEqual(treed, [
+    signedHead + '|recipe|rotate-logs|arguments, one per line (4)|"--name"|"stale-host"|"--type"|"A"|definition digest|' + v0.scope.definition.slice(0, 12) + '|source tree|' + v1.scope.tree.slice(0, 12) + '|source tree digest, whole|' + v1.scope.tree,
+    unsignedHead + '|' + note + '|description|Rotate the example logs|secrets the command receives (names only)|"dns-zone-token"|' + commitNote + '|source commit|' + commit + '|subject line of that commit|' + subjectLine,
+  ]);
+  assert.ok(!treed[0].includes(commit) && !treed[0].includes(subjectLine), treed[0]);
+  const noSubject = rendered(await signed(j => { pin(j); j.display.recipe.source.subject = ''; }));
+  assert.ok(noSubject[1].endsWith('|subject line of that commit|none'), noSubject[1]);
+  // A pinned tree with no commit, and a hostile commit or subject, are shown
+  // under the warning, escaped, and are not signed.
+  const bare = rendered(await signed(j => { j.scope.tree = 'c'.repeat(64); }));
+  assert.ok(bare[0].startsWith('This request cannot be approved here. Do not approve.|') && bare[0].includes('pins a source tree'), bare[0]);
+  assert.ok(bare[2].endsWith('|source commit|none|subject line of that commit|none'), bare[2]);
+  const hostileCommit = rendered(await signed(j => { pin(j); j.display.recipe.source = {commit: 'a'.repeat(39) + bidi, subject: 'Publish' + nbsp + 'page' + zwsp}; }));
+  assert.ok(hostileCommit[0].startsWith('This request cannot be approved here. Do not approve.|') && hostileCommit[0].includes('not a commit id'), hostileCommit[0]);
+  assert.ok(hostileCommit[2].endsWith('|source commit|' + 'a'.repeat(39) + bs + 'u202e|subject line of that commit|Publish' + bs + 'u00a0page' + bs + 'u200b'), hostileCommit[2]);
+  for (const line of hostileCommit) for (const c of [nbsp, bidi, zwsp]) assert.ok(!line.includes(c), 'raw character shown: ' + JSON.stringify(line));
+  const stray = rendered(await signed(j => { j.display.recipe.source = {commit, subject: subjectLine}; }));
+  assert.ok(stray[0].includes('pins no source tree'), stray[0]);
   assert.deepEqual(rendered(await signed(j => { delete j.display.recipe; })), ['This request cannot be approved here. Do not approve.|The daemon sent nothing to show for this command.']);
   // A header that disagrees with the scope is called out, as for the others.
   const body = [];
@@ -696,7 +762,46 @@ fn rust_side() -> String {
             plain.push(cp);
         }
     }
-    serde_json::json!({ "args": args, "unseen": ranges, "plain": plain }).to_string()
+    // Commit ids and subject lines, each with what `src/text.rs` says of
+    // it, for the page's own copy of the two rules to be held to.
+    let commits: Vec<serde_json::Value> = [
+        "a1b2c3d4".repeat(5),
+        "f0".repeat(32),
+        String::new(),
+        "a".repeat(39),
+        "a".repeat(41),
+        "a".repeat(63),
+        "a".repeat(65),
+        "A".repeat(40),
+        "g".repeat(40),
+        format!("{} ", "a".repeat(39)),
+        format!("{}\n", "a".repeat(39)),
+        format!("{}\n", "a".repeat(40)),
+        "\u{430}".repeat(40),
+        "\u{ff11}".repeat(40),
+    ]
+    .iter()
+    .map(|text| serde_json::json!({ "text": text, "ok": shoephone::text::commit_id(text) }))
+    .collect();
+    let subjects: Vec<serde_json::Value> = [
+        String::new(),
+        "Publish the December page".to_string(),
+        "x".repeat(200),
+        "x".repeat(201),
+        "\u{e9}".repeat(200),
+        "\u{1f600}".repeat(200),
+        "\u{1f600}".repeat(201),
+        "a\nb".to_string(),
+        "a\u{a0}b".to_string(),
+        "a\u{202e}b".to_string(),
+    ]
+    .iter()
+    .map(|text| serde_json::json!({ "text": text, "ok": shoephone::text::subject(text) }))
+    .collect();
+    serde_json::json!({
+        "args": args, "unseen": ranges, "plain": plain, "commits": commits, "subjects": subjects
+    })
+    .to_string()
 }
 
 #[test]

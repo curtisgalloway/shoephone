@@ -29,7 +29,10 @@ use ssh_key::sha2::{Digest, Sha256};
 use crate::api::{CatalogRecipe, MAX_DISPLAY_ARG_BYTES, ParamView};
 use crate::job::Failure;
 use crate::runner::config::{ParamConfig, RecipeConfig, Source, valid_project_name};
-use crate::runner::exec::{hash_reader, open_regular, recipe_env_name_allowed};
+use crate::runner::exec::{
+    MAX_SOURCE_STALL, fetch_timeout_ok, hash_reader, max_fetch_timeout_seconds, open_regular,
+    recipe_env_name_allowed, source_branch_ok, source_transport,
+};
 use crate::runner::schema::{self, Kind, RawVariable, Val};
 use crate::scope::{RecipeScope, clean};
 use crate::text::{plain_ascii, readable};
@@ -152,6 +155,10 @@ pub struct Recipe {
     /// Result field names and the pattern each value must match.
     result: BTreeMap<String, String>,
     source: Option<RecipeSource>,
+    /// How long a fetch of the source may take. Not part of the definition
+    /// the approver signs: it changes how long the runner waits, not what
+    /// runs.
+    fetch_timeout_seconds: u32,
     /// The argument template as written, which the definition digest covers.
     template: Vec<String>,
     args: Vec<Arg>,
@@ -463,6 +470,27 @@ impl Recipe {
                          with '-'"
                     ));
                 }
+                if source_transport(&s.remote).is_none() {
+                    return Err(format!(
+                        "recipe {name}: source remote must be https://host/path, file:///path or \
+                         an absolute path, with no user, password, query or fragment in it"
+                    ));
+                }
+                if !source_branch_ok(&s.branch) {
+                    return Err(format!(
+                        "recipe {name}: source branch must be 1 to 200 characters of \
+                         [A-Za-z0-9._/-] that name one branch"
+                    ));
+                }
+                if !fetch_timeout_ok(s.fetch_timeout_seconds) {
+                    return Err(format!(
+                        "recipe {name}: source fetch_timeout_seconds must be 1 to {}: the \
+                         runner's loop waits for a fetch, and must not wait longer than {} s \
+                         in all",
+                        max_fetch_timeout_seconds(),
+                        MAX_SOURCE_STALL.as_secs()
+                    ));
+                }
                 Some(RecipeSource {
                     remote: s.remote.clone(),
                     branch: s.branch.clone(),
@@ -479,6 +507,7 @@ impl Recipe {
             env: raw.env.clone(),
             result,
             source,
+            fetch_timeout_seconds: raw.source.as_ref().map_or(0, |s| s.fetch_timeout_seconds),
             template: raw.args.clone(),
             args,
             params,
@@ -526,6 +555,12 @@ impl Recipe {
 
     pub fn source(&self) -> Option<&RecipeSource> {
         self.source.as_ref()
+    }
+
+    /// How long a fetch of this recipe's source may take. Zero for a recipe
+    /// with no source.
+    pub fn fetch_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::from(self.fetch_timeout_seconds))
     }
 
     /// The declared parameter names, sorted.
@@ -677,26 +712,43 @@ impl Recipe {
         sha256_hex(self.definition_text(program_sha256).as_bytes())
     }
 
-    /// Checks the agent's values and builds the scope the approver signs,
-    /// with `runner_nonce` as the runner's own nonce (see
-    /// [`fresh_runner_nonce`]).
+    /// Checks the agent's values and builds the scope the approver signs
+    /// for a recipe with no source, with `runner_nonce` as the runner's own
+    /// nonce (see [`fresh_runner_nonce`]). A recipe that has a source is
+    /// refused `recipe_tree_missing`: its scope is built by
+    /// [`Recipe::prepare_at`], with the digest of the tree that was
+    /// fetched for this request.
     pub fn prepare(
         &self,
         given: &[(String, String)],
         runner_nonce: String,
     ) -> Result<Prepared, Failure> {
-        // recipes: M8 wires this. Until a source tree is fetched and its
-        // digest is in the scope, a recipe that names one must not get a
-        // scope that says `tree=none`.
-        if self.source.is_some() {
-            return Err(fail("recipe_source_unsupported", ""));
+        self.prepare_at(given, runner_nonce, None)
+    }
+
+    /// [`Recipe::prepare`] with the source tree pinned: `tree` is the
+    /// digest of the tree exported for this request, and goes into the
+    /// scope. The two must agree, whichever way they differ: a recipe with
+    /// a source never gets a scope that says `tree=none`
+    /// (`recipe_tree_missing`), and a recipe without one never gets a scope
+    /// that pins a tree nothing fetched (`recipe_tree_unexpected`).
+    pub fn prepare_at(
+        &self,
+        given: &[(String, String)],
+        runner_nonce: String,
+        tree: Option<String>,
+    ) -> Result<Prepared, Failure> {
+        match (&self.source, &tree) {
+            (Some(_), None) => return Err(fail("recipe_tree_missing", "")),
+            (None, Some(_)) => return Err(fail("recipe_tree_unexpected", "")),
+            _ => {}
         }
         let args = self.render(given)?;
         let scope = RecipeScope {
             recipe: self.name.clone(),
             definition: self.definition_digest()?,
             args: args_digest(&args),
-            tree: None,
+            tree,
             runner_nonce,
         };
         if !scope.is_well_formed() {
@@ -1418,7 +1470,7 @@ snapshot = { pattern = "^[0-9a-f]{8}$" }
     }
 
     #[test]
-    fn a_source_is_parsed_and_checked_but_gets_no_scope_yet() {
+    fn a_source_is_parsed_and_checked_and_its_scope_needs_the_fetched_tree() {
         let text = format!(
             "{BASE}\n[source]\nremote = \"https://git.example.internal/site.git\"\nbranch = \"main\"\n"
         );
@@ -1430,10 +1482,14 @@ snapshot = { pattern = "^[0-9a-f]{8}$" }
                 branch: "main".into(),
             })
         );
+        assert_eq!(r.fetch_timeout(), std::time::Duration::from_secs(60));
+        // B10: a recipe with a source gets a scope, and only with the
+        // digest of a fetched tree in it. It can never be signed with
+        // `tree=none`.
         let f = r
             .prepare(&pairs(&[("id", "abc")]), fresh_runner_nonce())
             .unwrap_err();
-        assert_eq!(f.category, "recipe_source_unsupported");
+        assert_eq!(f.category, "recipe_tree_missing");
         for (from, to) in [
             ("\"main\"", "\"\""),
             ("\"main\"", "\"--upload-pack=x\""),
@@ -1696,6 +1752,117 @@ id = { max_len = 20, pattern = "[a-z]+", type = "string" }
     }
 
     // --- the scope ----------------------------------------------------
+
+    #[test]
+    fn a_scope_pins_a_tree_exactly_when_the_recipe_has_a_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let sourced = format!(
+            "{FULL}[source]\nremote = \"https://git.example.internal/a.git\"\nbranch = \"main\"\n"
+        );
+        let with = on_disk(dir.path(), &sourced);
+        let without = on_disk(dir.path(), FULL);
+        let given = pairs(&[("id", "abc"), ("n", "2")]);
+        let tree = "c".repeat(64);
+        let nonce = fresh_runner_nonce;
+        // A source and its tree: the digest is in the scope and so in the
+        // signed bytes.
+        let p = with
+            .prepare_at(&given, nonce(), Some(tree.clone()))
+            .unwrap();
+        assert_eq!(p.scope.tree.as_deref(), Some(tree.as_str()));
+        let bytes = p.scope.bytes_to_sign("n1").unwrap();
+        assert!(
+            String::from_utf8_lossy(&bytes).contains(&format!("\ntree={tree}\n")),
+            "the tree is signed"
+        );
+        // Neither mismatch gets a scope, whichever way it is asked.
+        let category = |r: &Recipe, tree: Option<String>| {
+            r.prepare_at(&given, nonce(), tree).unwrap_err().category
+        };
+        assert_eq!(category(&with, None), "recipe_tree_missing");
+        assert_eq!(
+            with.prepare(&given, nonce()).unwrap_err().category,
+            "recipe_tree_missing"
+        );
+        assert_eq!(category(&without, Some(tree)), "recipe_tree_unexpected");
+        assert_eq!(
+            without
+                .prepare_at(&given, nonce(), None)
+                .unwrap()
+                .scope
+                .tree,
+            None
+        );
+        // A tree that is not a digest is not a well-formed scope.
+        assert_eq!(
+            category(&with, Some("none".into())),
+            "recipe_scope_malformed"
+        );
+        // The fetch's time limit is not part of what is signed.
+        let slower = sourced.replace(
+            "branch = \"main\"",
+            "branch = \"main\"\nfetch_timeout_seconds = 200",
+        );
+        let slower = on_disk(dir.path(), &slower);
+        assert_eq!(slower.fetch_timeout(), std::time::Duration::from_secs(200));
+        assert_eq!(
+            slower.definition_digest().unwrap(),
+            with.definition_digest().unwrap()
+        );
+    }
+
+    #[test]
+    fn a_source_remote_branch_and_time_limit_are_checked_at_load() {
+        let text = |remote: &str, more: &str| {
+            format!("{BASE}\n[source]\nremote = {remote:?}\nbranch = \"main\"\n{more}")
+        };
+        for ok in [
+            "https://git.example.internal/site.git",
+            "file:///srv/git/site.git",
+            "/srv/git/site.git",
+        ] {
+            assert!(recipe(&text(ok, "")).source().is_some(), "{ok}");
+        }
+        // A remote that carries a credential is refused, and the message
+        // does not repeat it: this text goes to a console and into logs.
+        for bad in [
+            "https://deploy:example-token-value@git.example.internal/site.git",
+            "https://example-token-value@git.example.internal/site.git",
+            "ssh://git:example-token-value@git.example.internal/site.git",
+            "https://git.example.internal/site.git?private_token=example-token-value",
+            "https://git.example.internal/site.git#example-token-value",
+        ] {
+            let message = refused(&text(bad, ""));
+            assert!(message.contains("source remote"), "{message}");
+            assert!(!message.contains("example-token-value"), "{message}");
+        }
+        for bad in [
+            "http://git.example.internal/site.git",
+            "git://git.example.internal/site.git",
+            // No key is handled for a fetch, so no ssh remote loads.
+            "ssh://git@git.example.internal/site.git",
+            "git@git.example.internal:team/site.git",
+            "ext::sh -c 'touch x'",
+            "relative/site.git",
+        ] {
+            assert!(refused(&text(bad, "")).contains("source remote"), "{bad}");
+        }
+        let ok = "https://git.example.internal/site.git";
+        for branch in ["main:refs/heads/x", "a b", "refs/*", "a..b"] {
+            let message = refused(&text(ok, "").replace("\"main\"", &format!("{branch:?}")));
+            assert!(message.contains("source branch"), "{message}");
+        }
+        // One fetch and export may hold the loop five minutes in all, which
+        // leaves 220 s for the fetch itself.
+        assert_eq!(max_fetch_timeout_seconds(), 220);
+        for seconds in ["0", "221", "600"] {
+            let message = refused(&text(ok, &format!("fetch_timeout_seconds = {seconds}\n")));
+            assert!(message.contains("fetch_timeout_seconds"), "{message}");
+        }
+        for seconds in ["1", "220"] {
+            recipe(&text(ok, &format!("fetch_timeout_seconds = {seconds}\n")));
+        }
+    }
 
     #[test]
     fn prepare_builds_a_well_formed_scope_bound_to_the_values() {

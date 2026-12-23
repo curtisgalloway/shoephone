@@ -52,7 +52,9 @@ use crate::notify::{Apns, Delivery, Notifier, Push};
 use crate::runner_auth::{self, Verifier};
 use crate::scope::{self, Action, ApplyScope, BaselineStatus, Counts, RecipeScope, TrustScope};
 use crate::store::{self, Device, EnrollCode, LedgerEntry, Store, TrustRecord};
-use crate::text::{MAX_FAILURE_ERROR_CHARS, MAX_FAILURE_ERRORS, plain_ascii, readable};
+use crate::text::{
+    MAX_FAILURE_ERROR_CHARS, MAX_FAILURE_ERRORS, commit_id, plain_ascii, readable, subject,
+};
 
 pub const PAGE: &str = include_str!("../assets/approve.html");
 
@@ -2932,6 +2934,13 @@ fn check_consistency(scope: &JobScopeWire, display: &DisplayWire) -> Result<(), 
                 .as_ref()
                 .ok_or_else(|| inconsistent("the display carries no recipe"))?;
             check_recipe_display(shown)?;
+            // A scope that pins a source tree comes with the commit to
+            // show for it, and a commit is shown for no other scope.
+            if r.tree.is_some() != shown.source.is_some() {
+                return Err(inconsistent(
+                    "a recipe display's source commit does not go with the scope's tree",
+                ));
+            }
             if crate::runner::recipe::args_digest(&shown.args) != r.args {
                 return Err(inconsistent(
                     "the arguments digest does not match the display",
@@ -3031,6 +3040,16 @@ fn check_recipe_display(shown: &RecipeDisplay) -> Result<(), Fail> {
         .any(|s| s.is_empty() || !plain_ascii(s, 256))
     {
         return Err(inconsistent("a recipe display has an unusable secret name"));
+    }
+    // The commit id and the subject line are a repository author's text,
+    // relayed by the runner, and no digest ties them to the signed bytes:
+    // hex of a fixed length and one readable line, or nothing.
+    if let Some(source) = &shown.source
+        && !(commit_id(&source.commit) && subject(&source.subject))
+    {
+        return Err(inconsistent(
+            "a recipe display has an unusable source commit",
+        ));
     }
     Ok(())
 }
@@ -4085,6 +4104,7 @@ mod tests {
             description: "Delete one DNS record in the example zone".into(),
             args: args.iter().map(|a| (*a).to_owned()).collect(),
             secrets: vec!["dns-zone-token".into()],
+            source: None,
         }
     }
 
@@ -4177,6 +4197,84 @@ mod tests {
         assert!(!with(&|s| s.args = vec!["x".into(); MAX_DISPLAY_ARGS]));
         // An empty argument is a real argument and is allowed.
         assert!(!with(&|s| s.args.push(String::new())));
+    }
+
+    #[test]
+    fn a_source_commit_goes_with_a_pinned_tree_and_is_held_to_its_rules() {
+        use crate::api::SourceDisplay;
+        let shown = recipe_shown(&["--name", "old-host"]);
+        let commit = || SourceDisplay {
+            commit: "a1b2c3d4".repeat(5),
+            subject: "Publish the December page".into(),
+        };
+        let pair = |tree: Option<String>, source: Option<SourceDisplay>| {
+            let JobScopeWire::Recipe(mut scope) = recipe_wire(&shown.args) else {
+                unreachable!()
+            };
+            scope.tree = tree;
+            let display = DisplayWire {
+                recipe: Some(RecipeDisplay {
+                    source,
+                    ..shown.clone()
+                }),
+                ..DisplayWire::default()
+            };
+            check_consistency(&JobScopeWire::Recipe(scope), &display)
+        };
+        let tree = || Some("c".repeat(64));
+        // Both or neither. A recipe with no source is what it was.
+        pair(None, None).unwrap();
+        pair(tree(), Some(commit())).unwrap();
+        // A pinned tree with nothing to show for it, and a commit shown for
+        // a scope that pins nothing, are both refused.
+        assert!(pair(tree(), None).is_err());
+        assert!(pair(None, Some(commit())).is_err());
+        // The commit id: lowercase hex, 40 or 64 characters, nothing else.
+        let with_commit = |text: &str| {
+            pair(
+                tree(),
+                Some(SourceDisplay {
+                    commit: text.into(),
+                    ..commit()
+                }),
+            )
+        };
+        with_commit(&"0f".repeat(32)).unwrap();
+        for bad in [
+            String::new(),
+            "a".repeat(39),
+            "a".repeat(41),
+            "A".repeat(40),
+            "g".repeat(40),
+            format!("{}\n", "a".repeat(39)),
+            format!("{}\u{202e}", "a".repeat(39)),
+        ] {
+            assert!(with_commit(&bad).is_err(), "{bad:?}");
+        }
+        // The subject: one readable line of at most 200 characters; empty
+        // is a commit with no message.
+        let with_subject = |text: &str| {
+            pair(
+                tree(),
+                Some(SourceDisplay {
+                    subject: text.into(),
+                    ..commit()
+                }),
+            )
+        };
+        with_subject("").unwrap();
+        with_subject(&"x".repeat(200)).unwrap();
+        with_subject("Supprime un enregistrement, \u{e9}t\u{e9}").unwrap();
+        for bad in [
+            "x".repeat(201),
+            "a\nb".into(),
+            "a\u{202e}b".into(),
+            "a\u{200b}b".into(),
+            "a\u{a0}b".into(),
+            "a\u{1b}[2Jb".into(),
+        ] {
+            assert!(with_subject(&bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

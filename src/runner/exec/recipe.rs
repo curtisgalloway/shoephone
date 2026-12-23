@@ -10,7 +10,9 @@
 //! - the rendered argument list, and nothing else on the command line;
 //! - an environment of exactly the recipe's `env`, with secrets resolved by
 //!   the root process. No `PATH`, no `HOME`;
-//! - its job directory as the working directory;
+//! - its job directory as the working directory, or, for a recipe with a
+//!   source, the exported source tree, read-only, with one writable
+//!   directory beside it (see [`run_recipe_in_tree`]);
 //! - standard input on `/dev/null`, standard output and standard error going to the
 //!   root-only log, and descriptor 3 for result fields.
 //!
@@ -76,8 +78,12 @@ const DIRECT_PROGRAM: &str = "recipe-program";
 #[derive(Debug, Clone, Copy)]
 pub struct RecipeJob<'a> {
     pub id: u64,
-    /// The job directory, absolute. It must exist and belong to the
-    /// recipe's user (see [`recipe_owner`]); the command runs in it.
+    /// The one directory the command can write, absolute. It must exist
+    /// and belong to the recipe's user (see [`recipe_owner`]). For a recipe
+    /// with no source it is the job directory and the command runs in it.
+    /// For a recipe with a source it is the job directory's `work`, and
+    /// the command runs in the source tree beside it, which it can only
+    /// read (see [`run_recipe_in_tree`]): `work` is `../work` from there.
     pub dir: &'a Path,
 }
 
@@ -368,10 +374,40 @@ pub fn run_recipe(
     resolved: &Resolved,
 ) -> Result<RecipeRun, Failure> {
     let timeout = Duration::from_secs(u64::from(recipe.timeout_minutes()) * 60);
-    run_recipe_capped(
+    run_recipe_at(
         cfg,
         recipe,
         job,
+        None,
+        args,
+        signed_definition,
+        resolved,
+        timeout,
+        MAX_RECIPE_LOG_BYTES,
+    )
+}
+
+/// [`run_recipe`] for a recipe that runs from a source tree. `tree` is the
+/// exported tree, absolute; the caller has just hashed it against the
+/// signed digest. It is the command's working directory, mounted read-only
+/// in the sandbox, and `job.dir` is the one directory the command can
+/// write. When the tests run without the sandbox the command runs in the
+/// tree itself and nothing makes it read-only.
+pub fn run_recipe_in_tree(
+    cfg: &RunnerConfig,
+    recipe: &Recipe,
+    job: &RecipeJob,
+    tree: &Path,
+    args: &[String],
+    signed_definition: &str,
+    resolved: &Resolved,
+) -> Result<RecipeRun, Failure> {
+    let timeout = Duration::from_secs(u64::from(recipe.timeout_minutes()) * 60);
+    run_recipe_at(
+        cfg,
+        recipe,
+        job,
+        Some(tree),
         args,
         signed_definition,
         resolved,
@@ -404,11 +440,39 @@ fn run_recipe_within(
 
 /// [`run_recipe`] with its two limits given: how long the command may run,
 /// and how many bytes of its output the log keeps.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_recipe_capped(
     cfg: &RunnerConfig,
     recipe: &Recipe,
     job: &RecipeJob,
+    args: &[String],
+    signed_definition: &str,
+    resolved: &Resolved,
+    timeout: Duration,
+    log_cap: u64,
+) -> Result<RecipeRun, Failure> {
+    run_recipe_at(
+        cfg,
+        recipe,
+        job,
+        None,
+        args,
+        signed_definition,
+        resolved,
+        timeout,
+        log_cap,
+    )
+}
+
+/// [`run_recipe_capped`] with the working directory given: `tree`, a source
+/// tree, or the job directory when there is none.
+#[allow(clippy::too_many_arguments)]
+fn run_recipe_at(
+    cfg: &RunnerConfig,
+    recipe: &Recipe,
+    job: &RecipeJob,
+    tree: Option<&Path>,
     args: &[String],
     signed_definition: &str,
     resolved: &Resolved,
@@ -423,6 +487,9 @@ fn run_recipe_capped(
     // one that ends up holding number 3.
     hold_result_fd();
     if !plain_path(job.dir) || !job.dir.is_dir() {
+        return Err(refuse("path_refused"));
+    }
+    if tree.is_some_and(|t| !plain_path(t) || !t.is_dir()) {
         return Err(refuse("path_refused"));
     }
     if !resolved.env.iter().all(|(k, _)| recipe_env_name_allowed(k))
@@ -491,6 +558,7 @@ fn run_recipe_capped(
             cfg,
             launch,
             job.dir,
+            tree,
             executable,
             &argv,
             &env,

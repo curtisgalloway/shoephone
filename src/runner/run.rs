@@ -39,6 +39,18 @@
 //! what it can run, with no secret. With no `[recipes]` table none of this
 //! happens, nothing new is sent and no thread is started.
 //!
+//! A recipe with a **source** (a git remote and a branch) is fetched on the
+//! polling thread when its request is planned, after its parameters have
+//! been checked and before its scope is built: the branch head is fetched
+//! into a repository of that job's own by the unprivileged review user, the
+//! commit's tree is exported by the root process into the job directory,
+//! and the digest of what was exported is the scope's `tree`. The loop does
+//! nothing else meanwhile, as during a Terraform plan; the fetch has its
+//! own time limit (see [`exec::SourceLimits`]). A fetch or an export that
+//! fails ends the job `refused` before anyone is asked. After the claim the
+//! worker hashes the tree again and runs the command in it. Nothing is
+//! fetched at claim, and nothing a fetch wrote outlives the job.
+//!
 //! # Several recipes at once
 //!
 //! Everything up to and including the claim is done by the polling thread:
@@ -93,8 +105,8 @@ use ssh_key::PrivateKey;
 use crate::api::{
     ApplyScopeWire, ApprovalWire, CatalogBody, ClaimReply, CountsWire, DisplayWire, FailureView,
     FinishBody, JobScopeWire, MAX_CATALOG_RECIPES, MAX_RUN_FIELDS, MAX_RUN_VALUE_CHARS,
-    MAX_WARNINGS, RecipeDisplay, RecipeScopeWire, RefuseBody, RunView, RunnerJob, SubmitBody,
-    TrustScopeWire, WarningView,
+    MAX_WARNINGS, RecipeDisplay, RecipeScopeWire, RefuseBody, RunView, RunnerJob, SourceDisplay,
+    SubmitBody, TrustScopeWire, WarningView,
 };
 use crate::client::Error;
 use crate::exit::Status;
@@ -663,11 +675,8 @@ fn recipe_refusal(f: Failure) -> Failure {
 /// have or cannot run), `plan_failed` when the runner could not prepare it.
 fn recipe_stop(f: Failure) -> Stop {
     let f = recipe_refusal(f);
-    let request = f.category.starts_with("param")
-        || matches!(
-            f.category.as_str(),
-            "unknown_recipe" | "recipe_source_unsupported"
-        );
+    let request =
+        f.category.starts_with("param") || matches!(f.category.as_str(), "unknown_recipe");
     if request {
         refused_with(f)
     } else {
@@ -1745,12 +1754,6 @@ impl Runner {
                 );
                 break;
             }
-            if recipe.source().is_some() {
-                eprintln!(
-                    "shoephone-runner: recipe {name} names a source tree, which this runner cannot run yet; not listed"
-                );
-                continue;
-            }
             match recipe.catalog_entry() {
                 Ok(entry) => recipes.push(entry),
                 Err(f) => eprintln!(
@@ -2781,12 +2784,77 @@ impl Runner {
             return Err(plan_failed(failure("no_approver_keys")));
         }
         let given = parse_params(j.params.as_deref().unwrap_or("")).map_err(recipe_stop)?;
-        let prepared = recipe
-            .prepare(&given, fresh_runner_nonce())
-            .map_err(recipe_stop)?;
         // The command runs in the job directory as the recipe's user.
         let owner = exec::recipe_owner(recipe).map_err(|f| plan_failed(category_only(&f)))?;
-        exec::hand_over(job_dir, owner).map_err(|f| plan_failed(category_only(&f)))?;
+        // A recipe with a source: the head of its branch is fetched now,
+        // on this thread, and that commit's tree exported into the job
+        // directory. The digest of what was exported goes into the scope,
+        // so the approver signs this tree and no later push changes what
+        // runs. The parameters are checked first, so a request that would
+        // be refused anyway costs no fetch; and a fetch or an export that
+        // fails ends the job `refused`, before anyone is asked. A recipe
+        // with no source does none of this and starts no git.
+        let pinned = match recipe.source() {
+            None => None,
+            Some(source) => {
+                recipe.render(&given).map_err(recipe_stop)?;
+                let limits = exec::SourceLimits::with_fetch_timeout(recipe.fetch_timeout());
+                let pinned = exec::fetch_source(
+                    &self.cfg,
+                    &source.remote,
+                    &source.branch,
+                    job_dir,
+                    owner.map(|(_, gid)| gid),
+                    &limits,
+                )
+                .map_err(|f| {
+                    eprintln!(
+                        "shoephone-runner: job {}: the source of recipe {} was not fetched: {}",
+                        j.id,
+                        recipe.name(),
+                        f.category
+                    );
+                    refused_with(category_only(&f))
+                })?;
+                // A fetch can take minutes. If the daemon ended the job
+                // meanwhile (a kill, or its limit on planning), nothing is
+                // submitted for it. A status that cannot be read lets the
+                // submit go on; it is refused anyway if the job is over.
+                let wanted = match self.client.job(j.id) {
+                    Ok(Some(st)) => st.state == "working",
+                    Ok(None) => false,
+                    Err(_) => true,
+                };
+                if !wanted {
+                    return Err(Stop::Cancelled);
+                }
+                Some(pinned)
+            }
+        };
+        let prepared = recipe
+            .prepare_at(
+                &given,
+                fresh_runner_nonce(),
+                pinned.as_ref().map(|p| p.tree.clone()),
+            )
+            .map_err(recipe_stop)?;
+        // What the recipe's user is given. With no source: the job
+        // directory, empty, as before. With one: only an empty `work`
+        // directory inside it. The job directory and the tree in it stay
+        // root's, so the user can read the tree and can neither change it
+        // nor put something else where it is.
+        let own = match &pinned {
+            None => job_dir.to_path_buf(),
+            Some(_) => {
+                let work = job_dir.join(exec::WORK_DIR);
+                DirBuilder::new()
+                    .mode(0o700)
+                    .create(&work)
+                    .map_err(|_| plan_failed(failure("job_dir_unavailable")))?;
+                work
+            }
+        };
+        exec::give(&own, owner).map_err(|f| plan_failed(category_only(&f)))?;
         let context = exec::recipe_context_digest(&self.cfg, recipe)
             .map_err(|f| plan_failed(category_only(&f)))?;
         // The runner nonce is recorded for this job before the scope leaves
@@ -2813,6 +2881,10 @@ impl Runner {
                 description: recipe.description().to_string(),
                 args: prepared.args.clone(),
                 secrets: recipe.secret_names(),
+                source: pinned.map(|p| SourceDisplay {
+                    commit: p.commit,
+                    subject: p.subject,
+                }),
             }),
             ..DisplayWire::default()
         };
@@ -3161,11 +3233,33 @@ impl RecipeCtx {
             .get(&p.project)
             .ok_or_else(|| failure("unknown_recipe"))?;
         if approved.recipe != recipe.name()
-            || approved.tree.is_some()
+            || approved.tree.is_some() != recipe.source().is_some()
             || args_digest(args) != approved.args
         {
             return Err(failure("scope_mismatch"));
         }
+        // A recipe with a source runs in the tree that was exported into
+        // its job directory at the submit. The tree has been root's since
+        // then, readable by the recipe's user and writable by nobody else,
+        // and it is hashed again here all the same, before any secret is
+        // resolved: it must still have the digest the approver signed. The
+        // branch is not fetched again: what runs is the tree that was
+        // signed, whatever has been pushed since.
+        let tree_dir = match &approved.tree {
+            None => None,
+            Some(signed) => {
+                let now = exec::source_tree_digest(&p.job_dir);
+                if now.as_ref().ok() != Some(signed) {
+                    eprintln!(
+                        "shoephone-runner: job {}: not run: the source tree in its job \
+                         directory is not the tree that was approved",
+                        p.id
+                    );
+                    return Err(failure("source_tree_changed"));
+                }
+                Some(p.job_dir.join(exec::TREE_DIR))
+            }
+        };
         // The definition is hashed again here, before any secret is
         // resolved, and once more by the executor over the very bytes it
         // runs. A recipe or a program changed since the approver signed
@@ -3186,18 +3280,36 @@ impl RecipeCtx {
         if self.test_panic == Some(TestPanic::AfterStart) {
             panic!("injected by a test, after the start was journaled");
         }
+        // With a source tree the command runs in the tree, read-only, and
+        // the directory it can write is `work`; without one both are the
+        // job directory, as before.
+        let own = match &tree_dir {
+            None => p.job_dir.clone(),
+            Some(_) => p.job_dir.join(exec::WORK_DIR),
+        };
         let job = exec::RecipeJob {
             id: p.id,
-            dir: &p.job_dir,
+            dir: &own,
         };
-        let outcome = exec::run_recipe(
-            &self.cfg,
-            recipe,
-            &job,
-            args,
-            &approved.definition,
-            &resolved,
-        );
+        let outcome = match &tree_dir {
+            None => exec::run_recipe(
+                &self.cfg,
+                recipe,
+                &job,
+                args,
+                &approved.definition,
+                &resolved,
+            ),
+            Some(tree) => exec::run_recipe_in_tree(
+                &self.cfg,
+                recipe,
+                &job,
+                tree,
+                args,
+                &approved.definition,
+                &resolved,
+            ),
+        };
         drop(resolved);
         outcome
     }
@@ -3445,7 +3557,7 @@ mod tests {
             ("params_malformed", "refused"),
             ("param_not_ascii", "refused"),
             ("unknown_recipe", "refused"),
-            ("recipe_source_unsupported", "refused"),
+            ("recipe_tree_missing", "plan_failed"),
             ("recipe_program_unreadable", "plan_failed"),
             ("sandbox_unavailable", "plan_failed"),
         ] {
@@ -3525,6 +3637,7 @@ mod tests {
             terraform: "/usr/bin/false".into(),
             plugin_dir: dir.path().join("plugins"),
             bwrap: "/usr/bin/bwrap".into(),
+            git: "/usr/bin/git".into(),
             review_user: "shoephone-review".into(),
             terraform_user: "shoephone-terraform".into(),
             secret_command: vec!["/usr/bin/false".into()],

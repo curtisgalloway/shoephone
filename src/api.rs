@@ -717,7 +717,8 @@ pub const MAX_DISPLAY_SECRETS: usize = 64;
 /// list whose digest is the scope's `args`; the daemon checks that. The
 /// description and the secret names are covered only through the
 /// definition digest, which the approver cannot recompute, so the daemon
-/// holds them to the rules for text a person reads.
+/// holds them to the rules for text a person reads. `source` (a commit id
+/// and its subject line) is covered by nothing the approver signs.
 ///
 /// Every argument and every secret name is printable ASCII only (U+0020 to
 /// U+007E): no character the approver could fail to see, or read as a
@@ -731,6 +732,26 @@ pub struct RecipeDisplay {
     /// Names of the secrets the command receives. Never a value.
     #[serde(default)]
     pub secrets: Vec<String>,
+    /// For a recipe that runs from a source tree: the commit whose tree
+    /// the scope's `tree` digest pins. Present exactly when the scope has a
+    /// `tree`; absent, and not written, otherwise, so a recipe with no
+    /// source is on the wire what it was before source trees. A daemon
+    /// from before this field ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceDisplay>,
+}
+
+/// The commit a recipe's source tree was exported from, as the runner's git
+/// reported it. Display text: the signed scope holds the digest of the
+/// exported tree, and neither of these. `commit` is lowercase hex, 40 or 64
+/// characters ([`crate::text::commit_id`]); `subject` is one readable line
+/// of at most [`crate::text::MAX_SUBJECT_CHARS`] characters
+/// ([`crate::text::subject`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceDisplay {
+    pub commit: String,
+    #[serde(default)]
+    pub subject: String,
 }
 
 /// What the approver needs in order to recompute the digests in a scope.
