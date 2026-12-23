@@ -8,16 +8,16 @@
 #           systemctl enable --now shoephone-runner
 #           (contrib/runner/README.md has the users, directories and firewall.)
 #
-# The runner runs as root because it must drop to two unprivileged users
-# (review_user and terraform_user), chown job directories to them, and read
-# the secrets identity. This unit therefore cannot be as tight as
+# The runner runs as root because it must drop to unprivileged users
+# (review_user, terraform_user and each recipe's user), chown job
+# directories to them, and read the secrets identity. This unit therefore cannot be as tight as
 # shoephoned.service. What it does take away: a read-only system, a private
 # /tmp, no home directories, and every capability except the six the runner
 # and bubblewrap use. State and logs are the only writable paths; keep
 # ReadWritePaths= equal to state_dir and log_dir in the config.
 
 [Unit]
-Description=shoephone runner (Terraform with phone-approved plans)
+Description=shoephone runner (phone-approved Terraform plans and recipes)
 Documentation=https://github.com/curtisgalloway/shoephone
 After=network-online.target
 Wants=network-online.target
@@ -27,13 +27,55 @@ Type=exec
 ExecStart=/usr/local/bin/shoephone-runner --config /etc/shoephone-runner/shoephone-runner.toml run
 Restart=on-failure
 RestartSec=10s
-TimeoutStopSec=30s
+# Stopping.
+#
+# ONLY A RUNNER WITH AT LEAST ONE RECIPE CONFIGURED WAITS AT A STOP. A
+# runner with Terraform projects and no recipe does not handle the stop
+# signal: it is ended at once, its Terraform command with it, whatever
+# KillMode says. Measured on Debian 13 with a Terraform stand-in that traps
+# SIGTERM: a runner from before recipes with systemd's default KillMode,
+# this runner with the default, and this runner with mixed all did the
+# same: the stop took 0 s, Terraform got no chance to act on a signal, and
+# the job was reported outcome_unknown. So on a Terraform-only runner this
+# unit changes nothing, and the rule is the old one: do not stop, restart
+# or reboot it while an apply is running.
+#
+# With a recipe configured, KillMode=mixed sends the stop signal to the
+# runner alone, not to the commands it is running. The runner then takes no
+# new work, lets the Terraform step in progress and every running recipe
+# finish, sends their results and exits. Measured on the same host: with
+# systemd's default (control-group), where every process gets the signal,
+# a running recipe ended recipe_failed / signal and a running apply was
+# cut off and reported outcome_unknown, which leaves real state to be
+# checked by hand. With mixed, both finished (ran, applied) and the stop
+# took about 10 s.
+#
+# TimeoutStopSec is how long such a stop waits before everything left is
+# killed without warning. Keep it longer than the longest recipe
+# timeout_minutes and the longest apply you expect. The config's
+# terraform_timeout_minutes is a cap on one Terraform command (60 in the
+# example), not what an apply usually takes: if an apply here can run
+# longer than 15 minutes, raise TimeoutStopSec to cover it. What it costs:
+# `systemctl stop`, `systemctl restart` and a reboot of this host can take
+# that long. When it runs out, an apply that was still running is reported
+# outcome_unknown at the next start, and a recipe likewise.
+#
+# To stop at once while a stop is waiting, send the runner a SECOND
+# SIGTERM. The first is the stop itself, so start it without waiting:
+#   systemctl stop --no-block shoephone-runner
+#   systemctl kill --kill-whom=main shoephone-runner
+# (systemd before 252 spells the option --kill-who.) Measured with this
+# unit: the runner was gone about 3 s after the stop began, and the recipe
+# that had been running was reported outcome_unknown at the next start.
+KillMode=mixed
+TimeoutStopSec=15min
 UMask=0077
 
 ReadWritePaths=/var/lib/shoephone-runner /var/log/shoephone-runner
 
 # Capabilities, and why each is kept:
-#   CAP_SETUID CAP_SETGID  drop to review_user and terraform_user.
+#   CAP_SETUID CAP_SETGID  drop to review_user, terraform_user and a
+#                          recipe's user.
 #   CAP_CHOWN CAP_FOWNER   hand a job directory to the worker user.
 #   CAP_DAC_OVERRIDE       read and clean up files a worker user owns.
 #   CAP_KILL               kill a worker running as another uid when its

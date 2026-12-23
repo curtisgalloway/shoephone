@@ -5,7 +5,8 @@
 
 # Deploying shoephone-runner
 
-The runner is the host that holds Terraform credentials. Read
+The runner is the host that holds Terraform credentials and the secrets
+of any recipe (a named command an agent may ask for). Read
 [RUNNER.md](../../RUNNER.md) for what it does and
 [the design](../../docs/superpowers/specs/2026-10-26-plan-approval-design.md)
 for why. This file is the install checklist. Every name, path and address
@@ -21,8 +22,11 @@ here is a placeholder; use your own.
   code with no credentials.
 - **terraform_user:** an unprivileged user that runs Terraform inside
   bubblewrap (`bwrap`, a Linux sandbox tool) and sees only one job's files.
+- **Recipe user:** the unprivileged user one recipe's command runs as,
+  named by that recipe's `user`. Only needed with recipes.
 - **Secrets identity:** the runner's own login to a secrets store, able to
-  read the credentials the projects need. The agent's identity must not.
+  read the credentials the projects and recipes need. The agent's identity
+  must not.
 
 Linux only: the sandbox and the user switch use Linux interfaces.
 
@@ -39,7 +43,10 @@ repository's tests set. Never set it on the runner host, and never enable the
 feature for a deployed `shoephoned` or `shoephone-runner`.
 
 Install `bubblewrap` and `terraform` from your distribution or the vendor, as
-root-owned files no other user can write.
+root-owned files no other user can write. Recipes need bubblewrap 0.5 or
+later (the runner refuses a recipe under an older one). A recipe with a
+`source` also needs `git` at the path the config's `git` key names (default
+`/usr/bin/git`) and `/usr/bin/true`.
 
 ## 2. Users
 
@@ -51,6 +58,19 @@ useradd --system --no-create-home --shell /usr/sbin/nologin shoephone-terraform
 Two different users, neither in any group that can read `/etc/shoephone-runner`
 or the state directory. The names must match `review_user` and
 `terraform_user` in the config and the `meta skuid` rules in the firewall.
+
+With recipes, add one more user per recipe (or per group of recipes that
+may reach the same places), made the same way, and name it in the recipe's
+`user`:
+
+```bash
+useradd --system --no-create-home --shell /usr/sbin/nologin recipe-dns
+```
+
+A recipe's user must not be root, should not be `review_user` or
+`terraform_user`, and should be in no group that can read anything it does
+not need. Give each recipe with a `source` a user of its own: the exported
+tree is made readable to that user's group.
 
 ## 3. Directories and modes
 
@@ -76,6 +96,12 @@ command is run with the reference as its last argument, with an environment of
 only `PATH=/usr/bin:/bin` plus the variables named in `secret_env`. Never put
 the token in a project's `env` table.
 
+With recipes, keep the secrets recipes use in a vault of their own that
+this identity can read, apart from anything an agent's identity can read.
+A recipe's secret reference is shown to the approver as the secret's name
+and is readable from the daemon while a request waits, so a reference
+must not itself be private.
+
 ## 5. Runner key and config
 
 ```bash
@@ -92,6 +118,25 @@ one. Put the printed public key in the daemon's config as
 [shoephone-runner.toml.example](shoephone-runner.toml.example), mode 0600. The
 `daemon` URL must be `https://` (loopback excepted); a private CA in the
 host's trust store works.
+
+For recipes, the example file's last part shows the tables: `[approval]`,
+one `[approvers.<handle>]` per approver device, and each
+`[recipes.<name>]`. The example lists no approver, only the shape of a
+table in comments: the tables come only from `shoephoned devices
+--export-keys`, run at the daemon's console, pasted whole and then
+confirmed one by one as [RUNNER.md](../../RUNNER.md) ("Approver keys")
+describes. Never write a key by hand or copy one from a document. Until a
+table is there the runner fails closed: every recipe job ends
+`no_approver_keys` before anyone is asked. Name each recipe
+in the daemon's config too, `[recipes.<name>] runner = "<name>"`. Install
+each recipe's program as a root-owned file no other user can write, then:
+
+```bash
+shoephone-runner check-config
+```
+
+It prints each recipe's definition digest and warns when recipes have no
+approver. Leave the recipe tables out and none of this applies.
 
 ## 6. The plugin directory, pinned by hash
 
@@ -129,7 +174,18 @@ documentation addresses with your daemon host, resolver, secrets store,
 operator network and each project's endpoints. The rules are per user
 (`meta skuid`): `terraform_user` reaches only the listed endpoints, the
 review user nothing, root only the daemon, the secrets store and the
-resolver. Everything else is counted and rejected. Check, then load:
+resolver. Everything else is counted and rejected. The example has no rule
+for a recipe's user, so a recipe's command reaches nothing until you add
+one: give each recipe user a `meta skuid` rule for exactly the endpoints
+that recipe needs (a DNS recipe's user reaches the DNS provider and
+nothing else), and for the resolver too when the endpoint is named by
+host and not by address. That is why each recipe names its own `user`.
+The review user also runs git for a recipe with a `source`. The example
+has one line that rejects everything that user sends, and nftables takes
+the first rule that matches, so the accept rules for the review user (the
+remote's address and port, and the resolver when the remote is named by
+host) must be written **before** that reject line, or the fetch still
+fails. Give it no other destination. Check, then load:
 
 ```bash
 nft -c -f /etc/nftables.d/shoephone-runner.conf
@@ -149,6 +205,36 @@ journalctl -u shoephone-runner -f
 
 Startup prints sandbox warnings on stderr; fix every one. Keep
 `ReadWritePaths=` in the unit equal to `state_dir` and `log_dir`.
+
+Read the unit's comment on stopping. It depends on whether the runner
+has any recipe configured.
+
+- **No recipe configured (Terraform only):** the runner does not handle
+  the stop signal. A stop ends it at once and its Terraform command with
+  it, whatever the unit's `KillMode` says, and an apply that was running
+  is reported `outcome_unknown`. This is how the runner behaved before
+  recipes, and the shipped unit does not change it (measured: 0 s, the
+  same with the old unit and the new). **Do not stop, restart or reboot
+  such a runner while an apply is running.**
+- **At least one recipe configured:** as shipped (`KillMode=mixed`,
+  `TimeoutStopSec=15min`) a stop signals the runner alone, which finishes
+  the Terraform step in progress and any running recipes before it
+  exits, so `systemctl stop`, `restart` and a reboot can take up to that
+  long. Keep `TimeoutStopSec` longer than your longest recipe
+  `timeout_minutes` and the longest apply you expect;
+  `terraform_timeout_minutes` (60 in the example) is only a cap on one
+  Terraform command, so raise `TimeoutStopSec` if an apply here can take
+  longer than 15 minutes. To stop at once, start the stop without
+  waiting and then send the runner its second signal:
+
+  ```bash
+  systemctl stop --no-block shoephone-runner
+  systemctl kill --kill-whom=main shoephone-runner
+  ```
+
+  The first command is the first signal; the second alone would only
+  begin the wait. systemd before 252 spells the option `--kill-who`.
+  What was running is reported `outcome_unknown` at the next start.
 
 ## 10. First trust of a project
 
@@ -171,14 +257,50 @@ credentials may reach only their provider and approved destinations.
 
 ## 11. Verify on Linux before relying on it
 
-The runner was written on a host without Linux or bubblewrap. These checks
-have not been run and must be, on the runner host, before it holds a real
-credential:
+The runner was written on a host without Linux or bubblewrap. It was
+verified on one Linux host on 2026-12-23 (Debian 13, bubblewrap 0.12.0;
+`docs/evidence/M9.md`), which found and fixed a fault no other test had
+shown. Your host is not that host: run these on the runner host before it
+holds a real credential:
 
 ```bash
 cargo test
 cargo test bwrap_hides_runner_secrets -- --ignored
 ```
+
+With recipes, also:
+
+```bash
+cargo test bwrap_runs_a_recipe_from_the_verified_bytes -- --ignored
+```
+
+which runs a recipe through the real sandbox and checks its result field
+and its environment. What the sandbox hides is checked by a fuller set
+that runs as root,
+with real drops to unprivileged users (the file's header says which users
+to create first):
+
+```bash
+cargo test --test linux_root -- --ignored --test-threads=1
+```
+
+It checks, among other things, that a recipe's command cannot read the
+runner's key, its configuration, its state or another job's directory,
+that a `#!/bin/sh` program starts, and that git runs as the review user.
+What was shown on Linux, and what was not (a real Terraform binary, a
+physical key or phone, two hosts), is in `docs/evidence/M9.md`.
+
+Those root tests need five test accounts, one of them (`sp-gid0` by
+default) with root's group as its primary group. Do not leave them on a
+host that will hold credentials: remove all five when the run is over
+(`userdel`), the group-0 one above all, or run the tests on a disposable
+host built like the runner.
+
+For a recipe whose `source` is a local path, the repository must be owned
+by `review_user`: git refuses one that another user owns. That makes the
+runner's least trusted account the owner of what a recipe runs, so prefer
+an `https` remote; [RUNNER.md](../../RUNNER.md) has the precautions for a
+local one.
 
 The first compiles and tests the Linux-only code (the signal sender id and the
 file-descriptor binding for `bwrap`). The second runs a command in the real

@@ -32,6 +32,13 @@ that operator's private infrastructure repository.
 - **Kill switch:** the daemon action that closes a window early.
 - **Failsafe host:** the small machine that runs the daemon and holds the CA,
   outside the failure domains it helps with.
+- **Runner:** a second single-purpose host, with no agent account, that
+  holds the credentials Terraform and recipes need. See "Plan approval" and
+  "Recipes".
+- **Recipe:** one command the runner is configured to run, known by name.
+  An agent chooses a recipe and supplies parameter values; it never
+  supplies the command.
+- **Scope:** the exact text an approver's device signs for one request.
 
 ## Problem
 
@@ -424,6 +431,50 @@ in [the plan approval design](superpowers/specs/2026-10-26-plan-approval-design.
 Operating the runner is in [RUNNER.md](../RUNNER.md), and installing it is in
 [contrib/runner/README.md](../contrib/runner/README.md).
 
+## Recipes
+
+Most of what still stopped an agent after SSH windows and plan approval
+had one shape: a known command, a secret only a person may use, and a
+person who should say yes. A recipe is that command, fixed in the
+runner's configuration: its program, its arguments with typed parameters,
+the secrets it receives as environment variables, the unprivileged user
+and sandbox it runs in. The agent asks for a recipe by name with
+parameter values; the approver reads the name and the exact arguments and
+signs a scope that pins the recipe's definition, the arguments, a source
+tree if the recipe builds from one, and two nonces. The secret never
+reaches the agent; only an exit status, a run time and declared result
+fields, each checked against a pattern, come back.
+
+Three rules carry over from the rest of this design, and one is new.
+
+- **The agent never supplies code to anything holding credentials.** A
+  recipe's command is runner configuration, deployed from the operator's
+  private repository; a recipe that runs from a source tree runs one
+  commit already on the branch its configuration names, pinned by a
+  digest the approver signs. The review of that code is whatever protects
+  the branch on the forge, so the operator must name a branch the forge
+  protects: the runner fetches the branch it is told to and checks no
+  protection.
+- **The daemon holds no credential.** Recipe secrets live in a vault only
+  the runner's own identity reads.
+- **Asking is one at a time.** Recipe requests share the gate with SSH
+  requests and Terraform jobs: one question on the phone, the hourly cap,
+  the cooldown. Only running is concurrent.
+- **New: the runner does not take the daemon's word.** For a recipe the
+  runner verifies the approver's WebAuthn assertion itself, against device
+  keys in its own configuration, over a challenge it computes from the
+  scope it submitted and a nonce it drew, within its own time limit. This
+  proves which bytes an enrolled device signed. It does not yet prove what
+  the person was shown, because the web approve page is served by the
+  daemon; until the approver is something the daemon does not serve, a
+  daemon trusted less than its runner should not serve recipes.
+
+The design, the operator's decisions, and every place the build differs
+from the approved text ("Changes during the build") are in
+[the recipe job design](superpowers/specs/2026-12-07-recipe-job-design.md).
+Operating a runner with recipes is in [RUNNER.md](../RUNNER.md); the
+agent's side is `shoephone --skill`.
+
 ## Build order
 
 0. **Close the perimeters:** the backup server append-only with per-client
@@ -440,6 +491,8 @@ Operating the runner is in [RUNNER.md](../RUNNER.md), and installing it is in
    `Match User` block, the CLI, tested on cellular. Make the apply step and
    trust-anchor edits dangerous-tier.
 4. **A better approver,** a hardware key or an app, after living with step 3.
+   Then plan approval and recipes on a runner host, each with its own
+   design and build plan (linked above).
 5. **Optional:** a failover pair, or a cold spare and a rebuild runbook.
 
 ## What this deliberately does not do

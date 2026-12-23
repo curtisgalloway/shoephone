@@ -479,6 +479,31 @@ fn bwrap_args_expose_only_job_and_plugin_dirs() {
 }
 
 #[test]
+fn the_sandbox_has_bin_and_the_library_directories_as_the_host_has_them() {
+    // A script that starts `#!/bin/sh` needs `/bin` in the sandbox. What is
+    // expected is read from this host, whatever its layout.
+    let fx = fixture();
+    let dir = fx.job_dir();
+    let args: Vec<OsString> = bwrap_args(&fx.cfg, &dir, None);
+    let has = |seq: [&std::ffi::OsStr; 3]| args.windows(3).any(|w| w == seq);
+    assert!(Path::new("/bin").exists(), "every test host has /bin");
+    for path in ["/bin", "/sbin", "/lib", "/lib64"] {
+        let link = fs::read_link(path).ok();
+        let bound = has(["--ro-bind".as_ref(), path.as_ref(), path.as_ref()]);
+        let linked = link
+            .as_ref()
+            .is_some_and(|to| has(["--symlink".as_ref(), to.as_os_str(), path.as_ref()]));
+        let present = fs::symlink_metadata(path).is_ok();
+        assert_eq!(linked, link.is_some(), "{path} is made again as a link");
+        assert_eq!(
+            bound,
+            present && link.is_none(),
+            "{path} is bound exactly when it is a real directory"
+        );
+    }
+}
+
+#[test]
 fn log_file_is_0600() {
     let mut fx = fixture();
     fx.cfg.log_dir = fx.path("fresh-logs");
@@ -1079,6 +1104,66 @@ fn reveals_and_scrub_use_only_secrets_of_eight_or_more_characters() {
     });
     assert_eq!(f.addresses, ["ok.a", "x.short"]);
     assert_eq!(f.category, "apply_failed");
+}
+
+#[test]
+fn reveals_finds_a_line_of_a_secret_and_its_escaped_forms() {
+    let resolved = Resolved {
+        masks: vec![
+            Secret("first-line-of-key\nsecond-line-of-key\r\nshort\n\n".into()),
+            Secret("p&ss\"w<rd\\9@x".into()),
+            Secret("one\ntwo\nsix".into()),
+            Secret("  padded".into()),
+        ],
+        ..Resolved::default()
+    };
+    for text in [
+        "bad key: first-line-of-key",
+        "near second-line-of-key.",
+        r#"cannot parse "first-line-of-key\nsecond-line"#,
+        r#"password p&ss"w<rd\9@x refused"#,
+        r#"password "p&ss\"w<rd\\9@x" refused"#,
+        r#"{"password":"p\u0026ss\"w\u003crd\\9@x"}"#,
+        "whole value, lines too short alone: one\ntwo\nsix",
+        r"escaped: one\ntwo\nsix",
+        "white space counts:   padded",
+        "parse https://u:p%26ss%22w%3Crd%5C9%40x@db.example.internal",
+        "parse https://u:p&ss%22w%3crd%5c9@x@db.example.internal",
+    ] {
+        assert!(resolved.reveals(text), "{text}");
+    }
+    for text in [
+        "a short word",
+        "one or two of six, padded",
+        "first-line-of",
+        r"C:\path \u12 \ud800 \",
+        "100% of %zz %4 %",
+        "\u{e9}%\u{e9}\\\u{e9}",
+        "",
+    ] {
+        assert!(!resolved.reveals(text), "{text}");
+    }
+}
+
+#[test]
+fn a_failed_plan_that_quotes_part_of_a_secret_carries_no_text() {
+    let resolved = Resolved {
+        masks: vec![Secret(
+            "line-one-of-the-key\nline-two-of-the-key\n\n".into(),
+        )],
+        ..Resolved::default()
+    };
+    let diagnostics = [
+        r#"{"diagnostic":{"severity":"error","summary":"Bad key","detail":"near line-two-of-the-key"}}"#,
+        r#"{"diagnostic":{"severity":"error","summary":"Quota exceeded","detail":""}}"#,
+    ]
+    .join("\n");
+    let f = crate::runner::plan::categorize_masked(
+        &diagnostics,
+        crate::runner::plan::Phase::Plan,
+        &|t| resolved.reveals(t),
+    );
+    assert_eq!(f.errors, ["Quota exceeded"]);
 }
 
 #[test]

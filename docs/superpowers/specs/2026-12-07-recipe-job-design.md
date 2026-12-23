@@ -5,8 +5,13 @@
 
 # Recipes: an agent runs one named command with secrets after one phone tap
 
-Status: approved by the operator for planning, 2026-12-09. Nothing here is
-built. Decisions marked **(operator)** were made by the operator, on
+Status: approved by the operator for planning, 2026-12-09, and built in
+milestones M1 to M8 of the build plan between 2026-12-14 and 2026-12-22.
+The sections down to [Risks](#risks) are the design as approved and are
+kept as written; where the build differs, [Changes during the
+build](#changes-during-the-build) at the end says how, and that section
+wins. The final verification on Linux (the plan's M9) passed on
+2026-12-23; the section's last part says what it showed. Decisions marked **(operator)** were made by the operator, on
 2026-12-07 or 2026-12-09 as the table under [Decisions made](#decisions-made)
 says; **(builder's call)** marks the author's defaults, open to change in
 review. The build plan is
@@ -448,3 +453,148 @@ Labels are stable; the build plan refers to them.
   such a build can send anything.
 - **The approver app** vendors the scope vectors and needs its own change
   to show a recipe. Until then the web approve page is the approver.
+
+## Changes during the build
+
+Written 2026-12-23, at the plan's M9, by re-reading the sections above
+against the code at the end of M8. Each row is a place where what was
+built differs from, or says more than, the approved text. "Evidence" names
+the milestone whose evidence file (`docs/evidence/<ID>.md`) has the
+reasoning; "B" numbers are rows of the build plan's backlog, which is
+where anything still open is tracked. **(orchestrator)** marks a decision
+the orchestrating session made in the operator's place, open to the
+operator's review; **(builder's call)** one the implementing session made;
+**(review)** one a milestone's review forced.
+
+Terms used below that the sections above do not define: the **catalog** is
+the list of recipes a runner tells the daemon it can run; the **display**
+is what the daemon passes to the approver to read, beside the signed
+scope; the **job directory** is the private directory the runner makes for
+one job; the **review user** is the runner's unprivileged account that
+already reviews trust archives.
+
+### How the work was divided
+
+| Design | Built | Evidence |
+|---|---|---|
+| The plan's M4 was one milestone: the daemon, the approve page and the runner's loop. | Split on 2026-12-14 into M4a (the daemon: configuration, routes, catalog, ledger, pushes) and M4b (the runner's loop end to end, and the approve page). No acceptance criterion was dropped. **(orchestrator)** | plan, M4 |
+| Nothing said how the work reaches a running service. | Five rollout rules **(operator, 2026-12-14)**: `main` is deployable after every milestone; recipes are inert until configured; mixed daemon and runner versions work; a rollback is possible or its cost is stated; a runner built from M7 or later is not deployed until the Linux verification has passed. | plan, Rollout rules |
+
+### A recipe's definition
+
+| Design | Built | Evidence |
+|---|---|---|
+| "Parameters use the types and constraints the Terraform schema already has." | A parameter is `string` (with `pattern` or `one_of`, optionally `max_len`), `number` (optionally `min`, `max`, `integer`) or `bool`. No list parameters and no defaults. `one_of` holds at most 64 values. **(builder's call)** | M2, M4b |
+| "Each parameter is substituted into one whole list element." | A brace in `args` is allowed only as a whole `{name}` element. A placeholder that names no parameter, and a parameter no placeholder uses, are refused at load. One parameter may fill two arguments. | M2 |
+| "The reserved-name list ... applies here too, with the recipe's own additions." | The additions are the prefixes `LD_` and `SHOEPHONE_`. | M2 |
+| No default was given for a recipe's timeout. | `timeout_minutes` defaults to 10. A recipe whose timeout is not below the daemon's claim lifetime is not listed and is refused `recipe_timeout_too_long`. **(orchestrator)** | M2, M4a (B14) |
+| "The parameters" travel from the CLI to the runner; no form was given. | A text of `name=value` lines, at most 16 KiB. The daemon never reads it, never ledgers, pushes or returns it. | M2, M4a |
+| The `definition` digest "covers the program path and its file hash, the argument template, the parameter declarations, the secret names, the user and the sandbox settings." | A versioned canonical text with exactly those parts, plus `parallel`; it holds no secret value. The arguments digest is over the rendered list, one argument per line; both formats are fixed by vectors. A separate **context digest** (the sandbox program and the user's numeric ids) is checked at claim and is not in the signed scope. `fetch_timeout_seconds` is not in the definition digest. | M2, M3, M8 |
+| Nothing about names shared with projects. | A recipe may not have a project's name, on the runner (its log directory is named after it) or on the daemon. | M3, M4a |
+| Nothing about which characters a recipe's text may hold. | The approver is shown printable ASCII only: a literal argument, a rendered argument and a secret reference must be printable ASCII (a parameter value that is not is refused `param_not_ascii`), and a description, pattern and choice must be readable text with no control, invisible or look-alike blank character. So a recipe cannot take a non-ASCII argument. The rules are one set of functions (`src/text.rs`) that the daemon and the runner both call; the approve page has its own copy, which a test compares with those functions at every code point. **(review)** | M4a, M4b (B20) |
+| `user` is "an unprivileged user". | Loading refuses the name `root`; a launch refuses any user that resolves to uid 0 or gid 0. | M2, M3 (B9) |
+
+### What the approver reads and signs
+
+| Design | Built | Evidence |
+|---|---|---|
+| The approver "sees the recipe's name and description, the full argument list ..., the names (never the values) of the secrets". | The name and the arguments are checked by the approve page against the signed bytes. The description and the secret names cannot be: the definition digest that covers them includes the program's hash, which a device cannot recompute. The page shows them under a label saying they are the daemon's word and not covered by the signature. Whether a later scope version should carry a digest of that text is open. | M4b (B22) |
+| "the names ... of the secrets" | Each secret is shown by its **reference** (what `secret_command` is given), not by its environment variable's name, because the reference says which secret a run will use. A reference is therefore not private: the unauthenticated pending view carries it while a request waits. **(orchestrator)**, open for the operator. | M4b (B24) |
+| The page shows the arguments. | In JSON string form, each one whole, every space kept as written. | M4b |
+| "The phone shows the commit id and its subject line." | It does, and neither is in the signed bytes: the signed `tree` is the runner's own digest of the exported files, not a git tree id, so nothing lets a device check that the tree is that commit's. The page labels both as the daemon's word. | M8 (B66) |
+| The approver is "the phone". | Until the approver app handles recipes, the web approve page is the approver for them. The app has not seen a recipe job, its push kinds or its ledger kinds. | M1, M4a (B1) |
+
+### The runner checks the approval itself
+
+| Design | Built | Evidence |
+|---|---|---|
+| "The runner reuses the library the daemon already depends on where it can." | It could not: `webauthn-rs` verifies only against ceremony state it made itself. The runner verifies the ES256 signature directly with `ring`, which was already present. Only ES256 (P-256) keys can approve a recipe; the daemon refuses a recipe approval from a device with any other key. | M5 |
+| "The operator copies each one there at enrollment, at the runner's console." | `shoephoned devices --export-keys` prints one `[approvers.<handle>]` table per device (credential id and public key). The runner also needs an `[approval]` table with the relying-party id and the origins. A key that is not a point on the curve is refused at load. The export reads the daemon's own device file, so it is only as good as the daemon's host was when it ran; each table is confirmed afterward by one approval from the device. Nothing shows a key fingerprint on the device yet. | M5 (B35) |
+| The runner checks "the relying-party id and the user-presence flag". | Also: the credential id is listed; the backup flags say the credential is not synced (unless `allow_synced_credentials`); the client data is an assertion made at a listed origin over the runner's own challenge. User verification (a PIN or biometric) is not required, as in the daemon; the signature counter is not used, because the runner nonce is what stops a replay. | M5 (B34) |
+| A replay is stopped by `runner_nonce`. | The nonce is recorded on disk for its job before the submit and spent once, after the approval verifies and before anything starts. Since M7 the record is one per job. | M5, M7 (B33) |
+| No time limit of the runner's own. | The runner refuses an approval older than `[approval] max_age_minutes` (default 15), measured from the submit on two clocks, its monotonic clock and its wall clock, either one refusing, so time spent suspended counts. A wall clock stepped backward while an approval is pending costs that approval. Without this a daemon could hold a real approval and release it later. **(review)** | M5 |
+| "It runs the command only if that passes." | Fail closed, with no switch. No approval with the claim (an older daemon, the test hook, a lost claim answer) runs nothing and ends `recipe_failed` / `approval_unverified`; with recipes configured and no approver listed, every recipe job ends `plan_failed` / `no_approver_keys` before anyone is asked. | M5 |
+| A lost claim answer was not discussed. | The approval travels in the claim's answer and the daemon hands it out once, so a recipe claim whose answer is lost runs nothing and must be requested and approved again. (A trust or an apply in the same position is still carried out.) Accepted **(orchestrator)**. | M5 (B30) |
+| "With this, a daemon under someone else's control can refuse work or lose results, and nothing more." | **Not true as built, and the sentence above must not be relied on.** The check proves which bytes a listed device signed. It does not prove what the person was shown: the web approve page is served by the daemon, so a daemon under someone else's control can show one request while the key signs another, and one tap then runs a configured recipe with parameters of its choosing. The claim holds only when the approver reads the request in something the daemon does not serve (the app, once it handles recipes). Until then recipes should not be configured on a runner whose daemon is trusted less than the runner, and a hosted daemon should not serve them. **(review, high)** | M5 (B32, in front of B4) |
+
+### Lifecycle, limits and the ledger
+
+| Design | Built | Evidence |
+|---|---|---|
+| `max_running` | The key is `max_running_recipes`: `[policy] max_running_recipes` on the daemon and a top-level `max_running_recipes` on the runner, both default 4. | M1, M7 |
+| The limits are stated once. | They are enforced twice. The daemon refuses a request over a limit `busy` before anyone is asked. The runner keeps the same limits on its own, whatever the daemon hands out: an approval over one is left unclaimed, not failed, and claimed when there is room. If the daemon's limits are looser than the runner's, an approval waiting for room holds back everything queued behind it, a trust or an apply included. | M7 (B50) |
+| "The runner sends the daemon a catalog when it starts." | At start, and again whenever a poll's answer asks for it (the daemon keeps catalogs in memory and has none after a restart). It goes to a signed runner route, `POST /api/runner/recipes`. A runner with no recipes sends nothing; a daemon that answers 404 is carried on without. | M4a, M4b |
+| A parameter that does not fit "ends the job as refused". | `refused` is for a fault in the request; a fault of the runner's own (a program it cannot read, a user that does not exist) ends `plan_failed`. A source that cannot be fetched is `refused`. A failure has a closed form: a category, with parameter names on a refusal or an exit status on a failed run. Nothing a command printed, and no parameter value, is in it. | M4a, M4b, M8 |
+| "Every step is a ledger line and a content-free push." | Ledger kinds `recipe_requested`, `recipe_started`, `recipe_waiting`, `recipe_ran`, `recipe_failed`; approval, refusal, decline, timeout and unknown outcome share the existing job kinds. Push kinds `recipe_started`, `recipe_waiting` (the only one that interrupts), `recipe_ran`, `recipe_failed`. | M4a |
+| Nothing about ending a waiting recipe request. | `kill` takes a host or a project and does not reach a recipe request; only the approver's decline or the timeout ends one. Open for the operator. | M4a (B19) |
+| "The runner therefore runs each claimed job in its own worker." | A claimed recipe runs on a thread of its own; a trust and an apply stay on the loop's thread, one at a time. Only the loop's thread talks to the daemon. A worker that panics fails its own job only. | M7 |
+| "Its journal already records every claim." | A project's journal is unchanged. A recipe job's journal and nonce record are a directory of its own, `state_dir/recipes/<name>/jobs/<job>/`, removed when the job is over. (M4b first kept one journal per recipe; a runner still reads that older file at start.) | M4b, M7 |
+| Nothing about what the runner assumes of the daemon. | The loop assumes nothing about what a poll answers: every submitted job is kept until the daemon says it is over (at most 16), a job that is running or whose result is undelivered is never acted on again whatever the daemon names, and an approval whose kind does not fit its name is claimed and failed at once. | M7 (B8) |
+| Nothing about stopping the runner. | A runner with recipes takes the first `SIGTERM` or `SIGINT` as "take no new work and wait for running recipes", and warns at the stop when recipe job records are still open; a second signal ends it, and what was running is reported `outcome_unknown` at the next start. The shipped systemd unit was changed in M9 to signal the runner alone (`KillMode=mixed`, 15 minutes), so the wait happens under it, for a Terraform step as well. A runner with no recipe configured still does not handle the signal and is ended at once, mid-apply (the plan's backlog B74). **(orchestrator)** | M7, M9 (B51) |
+| Nothing about directories left by a project that is no longer configured. | At start the runner recovers a stray directory under `state_dir/projects/` only when it holds a journal and nothing else (what the runner itself makes for a misnamed approval); a directory with anything else in it is a project's own state and is never touched. **(review)** | M7 |
+
+### What comes back to the agent
+
+| Design | Built | Evidence |
+|---|---|---|
+| "The command writes `name=value` lines to a dedicated file descriptor." | Descriptor 3. | M3 |
+| "The runner returns only declared names whose values match their pattern, and drops any value that contains a resolved secret." | Also: fields are reported only for exit status 0; a field written twice is dropped; a value is at most 256 characters; more than 16 KiB or 64 lines on the descriptor drops every field; a resolved secret of 8 or more characters anywhere on the descriptor drops every field, not only the value that holds it. A pattern is anchored at both ends. | M3 |
+| "Full output goes to a root-only log on the runner." | The log keeps at most 8 MiB of one run's output, then one truncation line; the rest is read and thrown away so the command is not slowed. Terraform's log is unchanged. **(review)** | M4b (B16) |
+| The outcomes listed are `ran`, `recipe_failed`, `outcome_unknown`, `declined`, `timed_out`. | Also `refused` and `plan_failed`, before anyone is asked. | M4b |
+| The Terraform error text rule did not exist. | It was added on 2026-12-21 for failed Terraform plans and never applies to a recipe. | `AGENTS.md`, "Terraform error text" |
+
+### Sandbox and secrets
+
+| Design | Built | Evidence |
+|---|---|---|
+| "The existing Terraform sandbox is reused." | The same bubblewrap sandbox with a recipe's own bindings: the job directory, the program, the read-only system. The environment is exactly the recipe's `env` table: no `PATH` and no `HOME` unless the recipe declares one. Standard input is `/dev/null`. The command has only descriptors 0 to 3 open. | M3 |
+| `program` is "an absolute path to an executable on the runner". | The runner does not execute that path. It copies the file once into a private copy, hashing the bytes as it copies, compares the definition digest taken with that hash against the signed one, and has the sandbox execute the copy, mounted read-only at the program's own path. So a file replaced after the check does not change what runs. This needs bubblewrap 0.5 or later (`--perms`); an older one refuses the recipe. A program over 512 MiB is refused. | M3 (B9, B15) |
+| Secrets are resolved "as root, with a time limit and a size cap". | Unchanged, and only after the approval has verified, the nonce is spent and the definition, context and tree have been checked again. | M4b, M5, M8 |
+
+### Recipes that run from a source tree
+
+| Design | Built | Evidence |
+|---|---|---|
+| "A git remote and a branch the runner can read." | `source = { remote, branch }`, optionally `fetch_timeout_seconds` (default 60, 1 to 220). A remote is `https://`, `file:///` or an absolute path. `ssh` remotes, and a remote with a user part, a query or a fragment, are refused at load. **Private remotes are not supported**: no credential is resolved for a fetch, because a runner secret is resolved only after an approval and a fetch happens before anyone is asked. | M8 (B60) |
+| "At submit, the runner fetches the branch head." | git runs as the review user, never as root, in a new empty repository for that job, with a cleared environment, no configuration, hooks, credential helper, prompt or submodules, one transport, a time limit that kills its process group, and limits on what it may write. The repository is removed when the export has ended; nothing git wrote is kept between jobs and there is no mirror. The fetch is shallow (`--depth=1`, one ref) with `fetch.fsckObjects`. The fetch holds the runner's loop while it runs: 140 s at the default limit, 300 s at most. **(review)** for the limits. | M8 (B68) |
+| "The scope's `tree` is the digest of that tree." | The runner's own SHA-256 over the exported files and directories (directories included, so an empty one counts). git never writes the tree: `git archive` writes to a pipe and the root process unpacks it with the trust archive's unpacker (regular files and directories only, 64 MiB, 10,000 entries). | M8 |
+| Nothing about what a tree may hold. | A tree with a symbolic link is refused whole. A submodule is an empty directory; a Git LFS file is its pointer. Open for the operator. | M8 (B62) |
+| Nothing about the repository's own export rules. | A commit's `.gitattributes` does not shape its export: the runner's own attributes file outranks it and turns off `export-ignore`, `export-subst`, re-encoding, line-ending conversion and filters, and the signature programs are set to one that does nothing. A tree is exported byte for byte as committed, so it is not what a release archive of that repository would hold where those attributes are used. **(review)** | M8 (B63, closed) |
+| "The command runs in a copy of exactly that tree." | The command's working directory is the exported tree itself, **read-only**: the files are root's, readable by the recipe's user through its group, and the sandbox binds the tree read-only. One empty directory beside it, `../work`, is the command's to write. A build that writes into its own tree must copy it there first. The tree is hashed again at claim, before any secret is resolved, and nothing runs unless it is the digest that was signed (`source_tree_changed`). **(orchestrator)**, after a security check during the build; open for the operator, with whether the command should be told the two paths. | M8 (B65) |
+| "A branch that moves after the approval does not change what runs." | The branch is not fetched again after the submit, so a later push changes nothing for that job. | M8 |
+| Handing a directory to an unprivileged user was assumed to exist. | Recipes use a new routine that works on open descriptors only, deepest first, the top last. Terraform's older routine walks by path and is unchanged; replacing it is the operator's decision. | M8 (B61) |
+
+### CLI
+
+| Design | Built | Evidence |
+|---|---|---|
+| "`103` `recipe_failed`: the command ran and exited nonzero." | 103 is every `recipe_failed`: the command exited nonzero, timed out or was killed, or the runner stopped the run before the command started (for example `approval_unverified`, `recipe_changed`, `source_tree_changed`). The category, and a `null` exit status, tell them apart. **(orchestrator)**, open for the operator. | M6 (B41) |
+| "Every other outcome fits the existing codes." | The choices the design left open: `recipe_unavailable`, `recipe_timeout_too_long` and a daemon with no recipe routes exit 3; `shoephone recipes` with nothing listed exits 1; a refused parameter exits 30 and names the parameter, never the value. **(orchestrator)** | M6 (B41) |
+| Nothing about withdrawing a request. | A waiting recipe request cannot be withdrawn from the CLI. | M6 (B19) |
+| Nothing about messages. | No message repeats what might be a parameter value, and text from the daemon is filtered before it is printed. `shoephone doctor` says nothing about recipes. | M6 (B42) |
+
+### What the Linux verification showed, and what is still not shown
+
+Written 2026-12-23; the build plan's M9 evidence file has the detail.
+
+- The real sandbox path for a recipe, git as the review user, the tree's
+  ownership and the read-only bind ran on Linux as root (B15, B52, B64).
+  The run found one fault: the sandbox bound `/usr` and recreated only
+  `/lib` and `/lib64`, so on a host where `/bin` is a link into `/usr`
+  there was no `/bin/sh` and no recipe that is a shell script could
+  start, in every build from M3 to M8. The sandbox now has `/bin` and
+  `/sbin` as the host has them, for Terraform and for recipes alike.
+- A local source repository must be owned by the review user, or git
+  refuses it.
+- The shipped systemd unit now signals the runner alone at a stop
+  (`KillMode=mixed`) and waits 15 minutes, so that running recipes and a
+  Terraform step finish. **(orchestrator)**, on measurements, for the
+  operator's review (B51). This holds only for a runner with at least one
+  recipe: a Terraform-only runner is ended at once by a stop, as it
+  always was (B74).
+- Not shown: a real Terraform binary, a physical hardware key or a phone
+  as the approver, the daemon and the runner on two hosts.
+- The approver app: the web approve page is the approver for recipes
+  until the app shows and signs a recipe scope (B1).
+- The same runner-side check for `trust` and `apply` is still under
+  [Later](#later) (B2).

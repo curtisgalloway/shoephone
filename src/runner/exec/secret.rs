@@ -69,12 +69,20 @@ pub struct Resolved {
 pub(super) const MIN_MASK_CHARS: usize = 8;
 
 impl Resolved {
-    /// True when `text` contains a resolved secret value of at least
-    /// [`MIN_MASK_CHARS`] characters.
+    /// True when `text` holds a resolved secret, or any one line of one, of
+    /// at least [`MIN_MASK_CHARS`] characters, white space at the line's ends
+    /// aside: a message may quote one line of a key, or a value without the
+    /// newline it ends with. The text is also read with its backslash escapes
+    /// and with its percent escapes undone, because a provider often quotes a
+    /// value (`\"`, `\u0026`) or puts it in a URL. Any other encoding of a
+    /// secret is not recognized.
     pub fn reveals(&self, text: &str) -> bool {
+        let forms = [text.to_owned(), unescape(text), percent_decode(text)];
         self.masks
             .iter()
-            .any(|m| m.0.chars().count() >= MIN_MASK_CHARS && text.contains(m.0.as_str()))
+            .flat_map(|m| std::iter::once(m.0.as_str()).chain(m.0.lines().map(str::trim)))
+            .filter(|part| part.chars().count() >= MIN_MASK_CHARS)
+            .any(|part| forms.iter().any(|f| f.contains(part)))
     }
 
     /// `f` without any address or error text that [reveals](Self::reveals)
@@ -85,6 +93,60 @@ impl Resolved {
         f.errors.retain(|e| !self.reveals(e));
         f
     }
+}
+
+/// `text` with these backslash escapes undone: `\"`, `\\`, `\/`, `\'`, `\n`,
+/// `\r`, `\t` and `\uXXXX`. Any other is left as written.
+fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let (c, used) = match after.chars().next() {
+            Some(c @ ('"' | '\\' | '/' | '\'')) => (Some(c), 1),
+            Some('n') => (Some('\n'), 1),
+            Some('r') => (Some('\r'), 1),
+            Some('t') => (Some('\t'), 1),
+            Some('u') => (
+                after
+                    .get(1..5)
+                    .and_then(|h| u32::from_str_radix(h, 16).ok())
+                    .and_then(char::from_u32),
+                5,
+            ),
+            _ => (None, 0),
+        };
+        match c {
+            Some(c) => {
+                out.push(c);
+                rest = &after[used..];
+            }
+            None => {
+                out.push('\\');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `text` with its `%XX` escapes undone; what is then not UTF-8 is replaced.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let decoded = (bytes[i] == b'%')
+            .then(|| text.get(i + 1..i + 3))
+            .flatten()
+            .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        out.push(decoded.unwrap_or(bytes[i]));
+        i += if decoded.is_some() { 3 } else { 1 };
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// `^[A-Za-z_][A-Za-z0-9_]*$`, with `-` allowed after the first byte when

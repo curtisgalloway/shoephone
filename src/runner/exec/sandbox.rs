@@ -313,6 +313,12 @@ pub(super) fn bwrap_args(
 /// The bwrap arguments every sandboxed command shares: the namespaces, the
 /// dropped capabilities and the read-only system. No job directory, program
 /// or credential is bound here.
+///
+/// The system is `/usr`, and `/bin`, `/sbin`, `/lib` and `/lib64` as the
+/// host has them: on a merged-`/usr` system the four are symbolic links
+/// into `/usr`, made again as links; a real directory is bound read-only;
+/// one that is absent is left out. Without `/bin` a script that starts
+/// `#!/bin/sh` has no interpreter.
 fn bwrap_base(cfg: &RunnerConfig) -> Vec<OsString> {
     let mut a: Vec<OsString> = [
         "--die-with-parent",
@@ -341,14 +347,14 @@ fn bwrap_base(cfg: &RunnerConfig) -> Vec<OsString> {
         ]
         .map(OsString::from),
     );
-    for lib in ["/lib", "/lib64"] {
-        match std::fs::symlink_metadata(lib) {
+    for dir in ["/bin", "/sbin", "/lib", "/lib64"] {
+        match std::fs::symlink_metadata(dir) {
             Ok(m) if m.file_type().is_symlink() => {
-                if let Ok(target) = std::fs::read_link(lib) {
-                    a.extend(["--symlink".into(), target.into(), lib.into()]);
+                if let Ok(target) = std::fs::read_link(dir) {
+                    a.extend(["--symlink".into(), target.into(), dir.into()]);
                 }
             }
-            Ok(_) => a.extend(["--ro-bind", lib, lib].map(OsString::from)),
+            Ok(_) => a.extend(["--ro-bind", dir, dir].map(OsString::from)),
             Err(_) => {}
         }
     }

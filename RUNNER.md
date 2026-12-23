@@ -4,11 +4,35 @@ SPDX-License-Identifier: Apache-2.0
 -->
 # shoephone-runner {{VERSION}}
 
-The runner is the single-purpose host that holds Terraform credentials. It
-polls the shoephone daemon for jobs, reviews the agent's bundle in a
-credential-free worker, plans and applies only what a person approved on
-their phone, and reports digests back. Full Terraform output stays on the
+The runner is the single-purpose host that holds credentials agents must
+not have: Terraform's, and the secrets of any recipe. It polls the
+shoephone daemon for jobs and does three kinds of work, each only after a
+person approved it on their phone:
+
+- a **trust**: it reviews the agent's bundle of a Terraform project in a
+  credential-free worker;
+- an **apply**: it plans at the trusted revision and applies the one saved
+  plan that was approved;
+- a **recipe**: it runs one named command from its own configuration, with
+  the secrets that command needs, after checking the approver's signature
+  itself. An agent chooses the recipe and supplies parameter values, never
+  the command.
+
+It reports digests, an exit status and declared result fields back. Full
+Terraform output, and everything a recipe's command prints, stays on the
 runner. Agents do not run it; the operator does.
+
+Where to read what: [Config](#config) for every key;
+[Approver keys](#approver-keys), [Recipe jobs](#recipe-jobs),
+[Recipes that run from a source tree](#recipes-that-run-from-a-source-tree)
+and [Recipe runs](#recipe-runs) for recipes;
+[Upgrading](#upgrading-a-runner-that-has-recipe-tables) and
+[Going back to an older runner](#going-back-to-an-older-runner) before
+changing the binary; [State](#state) for what is on disk. Installing a
+runner is `contrib/runner/README.md`. Why recipes are built this way, and
+where the build differs from the approved design, is
+`docs/superpowers/specs/2026-12-07-recipe-job-design.md` ("Changes during
+the build").
 
 ## Verbs
 
@@ -24,7 +48,13 @@ runner. Agents do not run it; the operator does.
   version.
 
 `--config` defaults to `/etc/shoephone-runner/shoephone-runner.toml`. An
-example with placeholder values is `contrib/runner/shoephone-runner.toml.example`.
+example with placeholder values is
+`contrib/runner/shoephone-runner.toml.example`: a Terraform project, the
+`[approval]` table, a plain recipe and a recipe with a `source`. It lists
+no approver device, on purpose; the tables come only from `shoephoned
+devices --export-keys` (see [Approver keys](#approver-keys)). The
+repository's tests load that file through `check-config`, so it is a
+configuration this version accepts.
 
 ### run
 
@@ -89,7 +119,9 @@ Last, a runner with a `[recipes]` table uploads its **catalog** (see
 [Recipe jobs](#recipe-jobs)). A runner with none sends nothing.
 
 The loop polls every 2 s, backing off to 30 s while the daemon cannot be
-reached, and handles one job at a time. Every request is signed with the
+reached. It does a trust or an apply itself, one at a time; a claimed
+recipe runs on a thread of its own while the loop goes on polling (see
+[Recipe jobs](#recipe-jobs)). Every request is signed with the
 runner key over a fresh nonce and the current time; a `stale_signature`
 refusal is retried with a new signature. The daemon URL must be `https://`
 (rustls with the platform verifier, so a private CA in the system trust
@@ -477,7 +509,16 @@ several recipes run at once, and a recipe runs beside a trust or an apply.
   submitted and not yet claimed is dropped, as at any restart: if it is
   approved later, the next start claims it and reports it failed with
   nothing run. A runner with no recipes does not handle the signal and is
-  ended by it, as before. Under systemd, see the note on `KillMode` in
+  ended by it, as before: **its Terraform command ends with it, at once,
+  and an apply that was running is reported `outcome_unknown`, so do not
+  stop, restart or reboot a Terraform-only runner while an apply is
+  running.** Under systemd the shipped unit sends the first
+  signal to the runner alone (`KillMode=mixed`) and waits up to
+  `TimeoutStopSec` (15 minutes as shipped); to stop at once, start the
+  stop with `systemctl stop --no-block shoephone-runner` and then send
+  the second signal with `systemctl kill --kill-whom=main
+  shoephone-runner` (`--kill-who` before systemd 252).
+  See the note on stopping in
   [Upgrading](#upgrading-a-runner-that-has-recipe-tables).
 
 - **The catalog.** At start, and whenever the answer to a poll carries the
@@ -617,6 +658,28 @@ runner resolves no credential for a fetch. Use a remote anyone on the
 runner's network may read. The branch is 1 to 200 characters of
 `[A-Za-z0-9._/-]`.
 
+**A local remote must be owned by `review_user`.** git runs as that user
+and refuses a repository another user owns ("detected dubious ownership"),
+so a `file:///` or absolute-path remote that root or anyone else owns ends
+every request `source_fetch_failed`. Seen on Linux with a repository owned
+by root. Make `review_user` the owner of the repository's directory, or
+serve it over `https`.
+
+**Prefer an `https` remote.** A local repository owned by `review_user`
+is owned by the runner's least trusted account: the one that unpacks and
+reviews archives agents upload. Anything that can run as that user could
+then change the branch a recipe is built from, and so what the next
+request for it fetches. The approver is shown the commit and signs the
+tree's digest, but nobody reads a tree on a phone. If you do use a local
+remote, keep it where the runner's service cannot write (the shipped
+unit's `ProtectSystem=strict` does that for every path outside
+`state_dir` and `log_dir`) and where no other account can, and treat a
+change to it as a deploy.
+
+Every fetch is shallow (one commit), so git's object checks
+(`fetch.fsckObjects`) see only that commit's objects, not the
+repository's history.
+
 These checks are stricter than what an earlier build accepted for a
 `source` table, which it parsed and never used. Before starting a new
 runner on a configuration that has one, run `check-config` with the new
@@ -687,10 +750,11 @@ directory. An older runner refuses a configuration that has
 A daemon older than this runner accepts the request but its approve page
 does not sign a scope that pins a tree, so upgrade the daemon first.
 
-**Not verified yet.** None of this has run as root, under bubblewrap or on
-Linux: git as `review_user`, the tree's ownership, and the read-only bind
-are checked in the Linux verification that also holds back every runner
-built since several recipes ran at once.
+**Verified on Linux, 2026-12-23** (`docs/evidence/M9.md`): as root, under
+bubblewrap, git ran as `review_user` with nothing inherited and left no
+child behind; the tree was root's with the recipe's user's group, readable
+and not writable by the command; `../work` was writable; a fetch over
+`https` ran and a remote that answered with a redirect was refused.
 
 ## Upgrading a runner that has recipe tables
 
@@ -736,13 +800,22 @@ before ran it once the daemon showed the job claimed.
 
 ### The version that runs several recipes at once
 
-**A runner built from the version that runs several recipes at once, or any
-later one, is not to be deployed until the Linux verification in the
-recipe plan's last milestone (M9) has passed.** That version changes the
-loop every Terraform job goes through, it was built and tested on a
-machine that cannot run the sandbox, and no test deployment was available
-when it was built. The daemon is not changed by it and may be upgraded at
-any time.
+**Which builds may be deployed.** The version that runs several recipes
+at once changed the loop every Terraform job goes through and was built
+on a machine that cannot run the sandbox, so it and every later build
+were held back until a verification on Linux. That verification passed on
+2026-12-23 (`docs/evidence/M9.md`), and found one fault on the way: the
+sandbox had no `/bin`, so a recipe whose program is a script starting
+`#!/bin/sh` could not start. **A runner built from the recipe plan's last
+milestone (M9) or later may be deployed. One built from M3 to M8 has that
+fault and should not be deployed for recipes.** The daemon may be upgraded
+at any time.
+
+What that verification did not show, so that nobody reads more into it:
+Terraform ran as a stand-in program, not a real Terraform binary; the
+approver was a software security key (and, separately, a browser's
+virtual one), not a physical hardware key or a phone; the daemon and the
+runner were on one host. The phone app does not handle recipes yet.
 
 What changes for a runner that is upgraded to it:
 
@@ -760,13 +833,37 @@ What changes for a runner that is upgraded to it:
   first `SIGTERM`; it waits for running recipes (see
   [Recipe jobs](#recipe-jobs)). If a Terraform step is in progress on the
   loop when the signal arrives, that step is finished first. The service
-  unit in `contrib/systemd/` is unchanged: with its default `KillMode`,
-  systemd also signals the commands themselves, so a running recipe is
-  ended by the signal and reported `recipe_failed` / `signal`, and
-  `TimeoutStopSec=30s` ends whatever is left. To let recipes finish at a
-  stop, set `KillMode=mixed` and a `TimeoutStopSec` longer than the longest
-  `timeout_minutes`; that also changes how a Terraform command is stopped,
-  so try it on the runner host first.
+  unit in `contrib/systemd/` is set for this: `KillMode=mixed`, so that
+  systemd signals the runner alone and not the commands, and
+  `TimeoutStopSec=15min`. Measured on Linux (2026-12-23): under the unit
+  as it was before (the default `KillMode`, 30 s) a `systemctl stop` ended
+  a running recipe `recipe_failed` / `signal` and cut off a running apply,
+  which was reported `outcome_unknown`; with `KillMode=mixed` the recipe
+  and the apply both finished and the stop took about 10 s. **On a runner
+  with a recipe configured this changes how a Terraform command is
+  stopped too**: it no longer gets the signal, so a stop waits for the
+  step in progress. Keep `TimeoutStopSec` longer than the longest recipe
+  `timeout_minutes` and the longest apply you expect
+  (`terraform_timeout_minutes` is a cap on one command, 60 in the
+  example, so raise `TimeoutStopSec` if an apply can take longer than 15
+  minutes); a stop, a restart or a reboot of the host can take that long.
+  When it runs out everything left is killed, and an apply still running
+  is reported `outcome_unknown` at the next start. To stop at once, send
+  the second signal while the stop waits: `systemctl stop --no-block
+  shoephone-runner`, then `systemctl kill --kill-whom=main
+  shoephone-runner` (`--kill-who` before systemd 252). Measured with the
+  shipped unit: the runner was gone about 3 s after the stop began, and
+  the recipe that had been running was reported `outcome_unknown` at the
+  next start.
+  **A runner with no recipe configured is not changed by any of this.**
+  It does not handle the signal, so a stop ends it and its Terraform
+  command at once. Measured with a Terraform stand-in that traps
+  `SIGTERM`: a runner from before recipes under the old unit, this runner
+  under the old unit and this runner under the new one all did the same
+  (0 s, no chance for Terraform to act on a signal, the job
+  `outcome_unknown`). Only a runner with at least one recipe waits.
+  If you installed the unit before this version, it still has the old
+  settings until you copy the new file and run `systemctl daemon-reload`.
 - **Recipes now overlap, with no change to the configuration.** A runner
   that has recipe tables used to run one job at a time. After the upgrade
   it runs up to four approved recipes at once, and a recipe's command may
@@ -781,6 +878,23 @@ What changes for a runner that is upgraded to it:
   it refuses any unknown key.
 
 ## Going back to an older runner
+
+**An older program does not start on a newer configuration.** Both the
+runner and the daemon refuse a key they do not know, so take out what the
+older build does not know before you start it. Seen on Linux (2026-12-23):
+a runner and a daemon from before recipes each refused to start with the
+recipe tables still in place (`unknown field`), and each started, with the
+open window still open and the project's trust kept, once they were
+removed.
+
+- From the runner's configuration: every `[recipes.<name>]` table,
+  `[approval]`, every `[approvers.<handle>]` table, and the top-level keys
+  `max_running_recipes` and `git`.
+- From the daemon's configuration, when the daemon goes back too: every
+  `[recipes.<name>]` table and `max_running_recipes` under `[policy]`.
+
+A build from partway through knows some of these (the steps below say
+which); removing all of them is always safe, and it turns recipes off.
 
 Do these first, in this order:
 
@@ -876,8 +990,9 @@ directory.
 ## Terraform runs
 
 Terraform runs as `terraform_user` inside bubblewrap, which sees only the
-job directory (read-write), the Terraform binary, `plugin_dir`, `/usr`, the
-`/lib` directories, and `/etc/ssl`, `/etc/pki` and `/etc/resolv.conf` where
+job directory (read-write), the Terraform binary, `plugin_dir`, `/usr`,
+`/bin`, `/sbin`, `/lib` and `/lib64` as the host has them (a link into
+`/usr` is made again as a link, a real directory is bound read-only), and `/etc/ssl`, `/etc/pki` and `/etc/resolv.conf` where
 present (a missing `/etc/ssl` or `/etc/resolv.conf` is warned about at
 startup). Its environment is only the project's values, `TF_IN_AUTOMATION`,
 `TF_INPUT`, `HOME` (the job directory), an empty `TF_CLI_CONFIG_FILE` and
@@ -899,9 +1014,12 @@ names and code snippets are never copied. An error from a precondition,
 postcondition, check, variable validation or function call keeps its address
 and summary and loses its detail, because the configuration's author writes
 or steers that text. A failed apply, and every recipe
-job, report a category and addresses only. An entry that contains a resolved
-secret of 8 or more characters is dropped whole, before it is journaled or
-sent. The accepted risk: a provider can echo a value inside an error message
+job, report a category and addresses only. An entry is dropped whole,
+before it is journaled or sent, when it holds a resolved secret's whole
+value, or any one line of 8 or more characters of a secret that has
+several lines (a PEM key, say), in plain form, with backslash escapes
+(`\"`, `\\`, `\/`, `\'`, `\n`, `\r`, `\t`, `\uXXXX`) or percent-encoded.
+Other encodings (base64, hex, other escapes) are not recognized. The accepted risk: a provider can echo a value inside an error message
 that is not one of the runner's secrets, and the daemon serves job status
 without authentication, so such a value would be readable there.
 
@@ -911,7 +1029,10 @@ What the executor does for a claimed recipe job.
 
 A recipe's command runs as the recipe's `user` inside the same bubblewrap
 sandbox, which sees only the job directory (read-write), the program, `/usr`,
-the `/lib` directories, and the same `/etc` entries as Terraform. Nothing of
+`/bin`, `/sbin`, `/lib` and `/lib64` as the host has them, and the same
+`/etc` entries as Terraform. (A runner built before the Linux verification
+of 2026-12-23 left `/bin` and `/sbin` out, so a program that is a script
+starting `#!/bin/sh` could not start in its sandbox at all.) Nothing of
 Terraform's is visible. The user is looked up when the command is launched;
 one that resolves to uid 0 or gid 0 is refused (`recipe_user_root`), and one
 that does not exist is refused (`recipe_user_unknown`).
@@ -960,7 +1081,9 @@ the `work` directory beside it (read-write). See
   rule for a reported value, so a finish is never refused over one), the
   value matches the field's whole pattern (the
   pattern is anchored at both ends, as parameter patterns are), the value
-  does not contain one line (of 8 or more characters) of a resolved secret,
+  does not contain a resolved secret or any one line of one (8 or more
+  characters, white space at its ends aside, also when backslash-escaped or
+  percent-encoded),
   and no other line names the same field. More than 16 KiB or 64 lines on
   the descriptor drops every field, and so does a resolved secret of 8 or
   more characters anywhere in what was written. Fields are reported only when the command exits 0.

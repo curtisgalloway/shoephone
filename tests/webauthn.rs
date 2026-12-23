@@ -315,6 +315,10 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 async fn start(dir: &Path) -> (Client, Arc<Daemon>) {
+    start_with(dir, PolicyConfig::default()).await
+}
+
+async fn start_with(dir: &Path, policy: PolicyConfig) -> (Client, Arc<Daemon>) {
     let ca_key = dir.join("user_ca");
     UserCa::generate("test CA")
         .unwrap()
@@ -330,7 +334,7 @@ async fn start(dir: &Path) -> (Client, Arc<Daemon>) {
         rp_origin: "http://localhost".into(),
         rp_name: "test".into(),
         principals,
-        policy: PolicyConfig::default(),
+        policy,
         notify: None,
         allow_synced_credentials: false,
         apns: None,
@@ -1336,6 +1340,42 @@ async fn assertion_over_ssh_challenge_cannot_approve_job() {
     let c = client.clone();
     let status = blocking(move || c.job(id)).await.unwrap();
     assert_eq!(status.state, "waiting", "the job must still be waiting");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attest_request_nobody_answered_does_not_block_an_ssh_request() {
+    // From the closing review: only the attest endpoints and the approve
+    // page used to notice that it had timed out, so with its requester gone
+    // every other kind of request was refused `busy` without end.
+    let dir = scratch("attest-lapsed");
+    let policy = PolicyConfig {
+        pending_ttl_minutes: Some(0),
+        base_cooldown_minutes: Some(0),
+        ..PolicyConfig::default()
+    };
+    let (client, _daemon) = start_with(&dir, policy).await;
+    let base = client.base().to_owned();
+    let agent = test_agent();
+    let _ = enroll(&dir, &base, &agent, "test-phone");
+    let body = AttestBody {
+        service: "board".into(),
+        fields: vec![AttestField {
+            key: "action".into(),
+            value: "admin_user_add".into(),
+        }],
+        service_nonce: "c2VydmljZS1ub25jZS0xMjM0NTY3OA".into(),
+        requester: "agent".into(),
+        reason: "add a helper account".into(),
+        context: None,
+    };
+    let client = Arc::new(client);
+    let c = client.clone();
+    blocking(move || c.attest(&body)).await.unwrap();
+    let session_key = Session::new(dir.join("session")).public_key().unwrap();
+    let body = request_body(&session_key, "webauthn test: after a lapsed attest");
+    blocking(move || client.request(&body)).await.unwrap();
 
     let _ = std::fs::remove_dir_all(&dir);
 }
