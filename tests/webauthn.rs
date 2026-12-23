@@ -1344,9 +1344,6 @@ async fn assertion_over_ssh_challenge_cannot_approve_job() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The attest flow end to end, checked the way an outside service checks
-/// it: rebuild the statement from its own copy, then verify the assertion
-/// against the public key `status` lists, never trusting the daemon's word.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_attest_request_nobody_answered_does_not_block_an_ssh_request() {
     // From the closing review: only the attest endpoints and the approve
@@ -1379,8 +1376,13 @@ async fn an_attest_request_nobody_answered_does_not_block_an_ssh_request() {
     let session_key = Session::new(dir.join("session")).public_key().unwrap();
     let body = request_body(&session_key, "webauthn test: after a lapsed attest");
     blocking(move || client.request(&body)).await.unwrap();
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The attest flow end to end, checked the way an outside service checks
+/// it: rebuild the statement from its own copy, then verify the assertion
+/// against the public key `status` lists, never trusting the daemon's word.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attest_returns_an_assertion_a_service_can_verify_itself() {
     let dir = scratch("attest");
