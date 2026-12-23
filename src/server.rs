@@ -1035,6 +1035,16 @@ fn bind_challenge(
     Ok((rcr, auth))
 }
 
+/// Times out whatever waits past its limit in the shared gate, jobs and
+/// attest requests alike (an SSH request is settled by `Grants` itself).
+/// Every handler that asks the gate for a place, or shows what holds it,
+/// calls this first: a request whose requester has gone must not keep the
+/// place taken for a request of another kind.
+fn settle_lapsed(inner: &mut Inner, now: SystemTime, policy: &Policy) {
+    inner.jobs.tick(now, inner.grants.gate_mut(), policy);
+    inner.attests.tick(now, inner.grants.gate_mut(), policy);
+}
+
 async fn page() -> Html<&'static str> {
     Html(PAGE)
 }
@@ -1043,7 +1053,7 @@ async fn status(State(d): App) -> Reply<StatusReply> {
     let now = now();
     let policy = d.config.policy();
     let (devices, windows, job, approvers) = d.with(|inner| {
-        inner.jobs.tick(now, inner.grants.gate_mut(), &policy);
+        settle_lapsed(inner, now, &policy);
         (
             inner.devices.iter().map(|x| x.name.clone()).collect(),
             window_views(inner, now),
@@ -1072,8 +1082,10 @@ async fn request(State(d): App, Json(body): Json<RequestBody>) -> Reply<RequestR
         .window_minutes
         .map(|m| Duration::from_secs(m.saturating_mul(60)));
     let now = now();
-    let ttl = d.config.policy().pending_ttl;
+    let policy = d.config.policy();
+    let ttl = policy.pending_ttl;
     let p = d.audited(|inner| {
+        settle_lapsed(inner, now, &policy);
         let mut entropy = ca::OsEntropy;
         inner
             .grants
@@ -1291,7 +1303,7 @@ fn file_job(
         // Under the same lock as the filing, so what `check` saw cannot
         // change before the job exists.
         check(inner, &policy)?;
-        inner.jobs.tick(now, inner.grants.gate_mut(), &policy);
+        settle_lapsed(inner, now, &policy);
         prune_jobs(inner, now);
         let id = inner.grants.next_id();
         let mut entropy = ca::OsEntropy;
@@ -1420,7 +1432,7 @@ fn precheck_job(d: &Daemon, project: &str) -> Result<(), Fail> {
     d.audited(|inner| {
         // Settle anything that has timed out first, as `file_job` does, so a
         // lapsed job does not make this say `busy`.
-        inner.jobs.tick(now, inner.grants.gate_mut(), &policy);
+        settle_lapsed(inner, now, &policy);
         prune_jobs(inner, now);
         inner
             .jobs
@@ -1539,7 +1551,7 @@ async fn run(State(d): App, Json(body): Json<RunBody>) -> Reply<JobReply> {
     let (now, policy) = (now(), d.config.policy());
     d.audited(|inner| {
         recipe_entry(&d, inner, &policy, &body.recipe)?;
-        inner.jobs.tick(now, inner.grants.gate_mut(), &policy);
+        settle_lapsed(inner, now, &policy);
         prune_jobs(inner, now);
         inner
             .jobs
@@ -1665,7 +1677,7 @@ async fn job(State(d): App, Path(id): Path<u64>) -> Reply<JobStatus> {
     let now = now();
     let policy = d.config.policy();
     let status = d.with(|inner| {
-        inner.jobs.tick(now, inner.grants.gate_mut(), &policy);
+        settle_lapsed(inner, now, &policy);
         inner
             .jobs
             .job(now, id)
@@ -1747,7 +1759,7 @@ async fn attest(State(d): App, Json(body): Json<AttestBody>) -> Reply<AttestRepl
     };
     let context = clean_context(body.context.as_deref());
     let a = d.audited(|inner| {
-        inner.jobs.tick(now, inner.grants.gate_mut(), &policy);
+        settle_lapsed(inner, now, &policy);
         let id = inner.grants.next_id();
         let mut entropy = ca::OsEntropy;
         let a = inner.attests.request(
@@ -1837,7 +1849,7 @@ async fn pending(State(d): App) -> Reply<ApproverState> {
     let (now, policy) = (now(), d.config.policy());
     let ttl = policy.pending_ttl;
     let state = d.with(|inner| {
-        inner.jobs.tick(now, inner.grants.gate_mut(), &policy);
+        settle_lapsed(inner, now, &policy);
         prune_jobs(inner, now);
         ApproverState {
             pending: inner.grants.pending(now).map(|p| pending_view(p, ttl)),
@@ -1895,7 +1907,7 @@ async fn approve_start(State(d): App, Json(body): Json<ById>) -> Reply<RequestCh
                 "no approver device is enrolled; run `shoephoned enroll` at the console",
             ));
         }
-        inner.jobs.tick(now, inner.grants.gate_mut(), &policy);
+        settle_lapsed(inner, now, &policy);
         // At most one of an SSH request and a job is waiting, so whichever
         // has this id is the subject of the ceremony.
         let (nonce, scope) = match inner.grants.pending(now).filter(|p| p.id == body.id) {
@@ -2064,8 +2076,7 @@ async fn decline(State(d): App, Json(body): Json<ById>) -> Reply<serde_json::Val
     let (now, policy) = (now(), d.config.policy());
     d.with(|inner| {
         inner.approve = None;
-        inner.jobs.tick(now, inner.grants.gate_mut(), &policy);
-        inner.attests.tick(now, inner.grants.gate_mut(), &policy);
+        settle_lapsed(inner, now, &policy);
         if inner.jobs.waiting(now).is_some_and(|j| j.id == body.id) {
             inner
                 .jobs
@@ -3126,7 +3137,7 @@ async fn runner_poll(
     let (now, policy) = (now(), d.config.policy());
     d.audited(|inner| {
         refresh_trusted(&d, inner)?;
-        inner.jobs.tick(now, inner.grants.gate_mut(), &policy);
+        settle_lapsed(inner, now, &policy);
         prune_jobs(inner, now);
         let job = inner.jobs.poll(now, inner.grants.gate_mut(), &runner);
         let mut out = HeaderMap::new();
@@ -3271,7 +3282,7 @@ async fn runner_archive(
     let runner = authenticate(&d, &headers, "GET", &path, b"", Some(id))?;
     let (now, policy) = (now(), d.config.policy());
     let bytes = d.with(|inner| {
-        inner.jobs.tick(now, inner.grants.gate_mut(), &policy);
+        settle_lapsed(inner, now, &policy);
         prune_jobs(inner, now);
         let working = inner
             .jobs

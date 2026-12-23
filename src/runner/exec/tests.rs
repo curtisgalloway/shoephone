@@ -1107,6 +1107,66 @@ fn reveals_and_scrub_use_only_secrets_of_eight_or_more_characters() {
 }
 
 #[test]
+fn reveals_finds_a_line_of_a_secret_and_its_escaped_forms() {
+    let resolved = Resolved {
+        masks: vec![
+            Secret("first-line-of-key\nsecond-line-of-key\r\nshort\n\n".into()),
+            Secret("p&ss\"w<rd\\9@x".into()),
+            Secret("one\ntwo\nsix".into()),
+            Secret("  padded".into()),
+        ],
+        ..Resolved::default()
+    };
+    for text in [
+        "bad key: first-line-of-key",
+        "near second-line-of-key.",
+        r#"cannot parse "first-line-of-key\nsecond-line"#,
+        r#"password p&ss"w<rd\9@x refused"#,
+        r#"password "p&ss\"w<rd\\9@x" refused"#,
+        r#"{"password":"p\u0026ss\"w\u003crd\\9@x"}"#,
+        "whole value, lines too short alone: one\ntwo\nsix",
+        r"escaped: one\ntwo\nsix",
+        "white space counts:   padded",
+        "parse https://u:p%26ss%22w%3Crd%5C9%40x@db.example.internal",
+        "parse https://u:p&ss%22w%3crd%5c9@x@db.example.internal",
+    ] {
+        assert!(resolved.reveals(text), "{text}");
+    }
+    for text in [
+        "a short word",
+        "one or two of six, padded",
+        "first-line-of",
+        r"C:\path \u12 \ud800 \",
+        "100% of %zz %4 %",
+        "\u{e9}%\u{e9}\\\u{e9}",
+        "",
+    ] {
+        assert!(!resolved.reveals(text), "{text}");
+    }
+}
+
+#[test]
+fn a_failed_plan_that_quotes_part_of_a_secret_carries_no_text() {
+    let resolved = Resolved {
+        masks: vec![Secret(
+            "line-one-of-the-key\nline-two-of-the-key\n\n".into(),
+        )],
+        ..Resolved::default()
+    };
+    let diagnostics = [
+        r#"{"diagnostic":{"severity":"error","summary":"Bad key","detail":"near line-two-of-the-key"}}"#,
+        r#"{"diagnostic":{"severity":"error","summary":"Quota exceeded","detail":""}}"#,
+    ]
+    .join("\n");
+    let f = crate::runner::plan::categorize_masked(
+        &diagnostics,
+        crate::runner::plan::Phase::Plan,
+        &|t| resolved.reveals(t),
+    );
+    assert_eq!(f.errors, ["Quota exceeded"]);
+}
+
+#[test]
 fn scrub_drops_whole_error_entries_that_reveal_a_secret() {
     let resolved = Resolved {
         masks: vec![Secret("s3cr3t-value".into()), Secret("short".into())],

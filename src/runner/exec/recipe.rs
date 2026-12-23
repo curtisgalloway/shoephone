@@ -247,19 +247,6 @@ fn raw_holds_a_secret(raw: &[u8], resolved: &Resolved) -> bool {
     })
 }
 
-/// Every line of [`MIN_MASK_CHARS`] or more characters of every resolved
-/// secret, without a carriage return at its end. A value holding one of
-/// these holds part of a secret that has several lines.
-fn secret_lines(resolved: &Resolved) -> Vec<&str> {
-    resolved
-        .masks
-        .iter()
-        .flat_map(|m| m.expose().split('\n'))
-        .map(|line| line.trim_end_matches('\r'))
-        .filter(|line| line.chars().count() >= MIN_MASK_CHARS)
-        .collect()
-}
-
 /// The result fields worth reporting, out of what the command wrote to its
 /// result descriptor, and how many lines were dropped.
 ///
@@ -298,7 +285,6 @@ pub(super) fn filter_results(
     {
         return (BTreeMap::new(), lines.len());
     }
-    let secret_lines = secret_lines(resolved);
     let mut kept: BTreeMap<String, String> = BTreeMap::new();
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     let mut dropped = 0;
@@ -329,7 +315,7 @@ pub(super) fn filter_results(
         // fit.
         let fits = schema::check(name, kind, &Val::Str(value.to_string())).is_ok()
             && readable(value, MAX_RESULT_VALUE_CHARS);
-        if !fits || resolved.reveals(value) || secret_lines.iter().any(|l| value.contains(l)) {
+        if !fits || resolved.reveals(value) {
             dropped += 1;
             continue;
         }
