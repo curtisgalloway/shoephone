@@ -386,7 +386,10 @@ impl RunnerConfig {
 mod tests {
     use super::*;
 
-    const EXAMPLE: &str = include_str!("../../contrib/runner/shoephone-runner.toml.example");
+    /// The shipped example as it was before recipes: Terraform only. The
+    /// shipped file itself, recipes included, is loaded by
+    /// `tests/runner_check_config.rs`, which also holds the two in step.
+    const EXAMPLE: &str = include_str!("../../tests/fixtures/runner-terraform-only.toml");
 
     fn parse(text: &str) -> Result<RunnerConfig, String> {
         let cfg: RunnerConfig = toml::from_str(text).map_err(|e| e.to_string())?;
@@ -444,7 +447,8 @@ record_id = { pattern = "^[0-9a-f]{8}$" }
 
     #[test]
     fn config_without_recipes_loads_as_before() {
-        // The shipped example is an existing-style config: no `[recipes]`.
+        // The Terraform-only fixture is an existing-style config: no
+        // `[recipes]`.
         assert!(!EXAMPLE.contains("recipes"));
         let cfg = parse(EXAMPLE).unwrap();
         assert!(cfg.recipes.is_empty());

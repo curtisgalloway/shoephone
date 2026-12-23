@@ -5,7 +5,11 @@
 use std::path::Path;
 use std::process::Command;
 
-const EXAMPLE: &str = include_str!("../contrib/runner/shoephone-runner.toml.example");
+/// The example config as shipped, recipes included.
+const FULL_EXAMPLE: &str = include_str!("../contrib/runner/shoephone-runner.toml.example");
+
+/// The same config with nothing about recipes, which the tests build on.
+const EXAMPLE: &str = include_str!("fixtures/runner-terraform-only.toml");
 
 fn runner(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_shoephone-runner"))
@@ -171,4 +175,80 @@ fn check_config_says_when_recipes_have_no_approver_and_lists_the_ones_there_are(
     let out = runner(&["--config", path, "check-config"]);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert!(out.stderr.is_empty(), "{out:?}");
+}
+
+/// The example config is what an operator copies, so it must load as
+/// shipped: every key the documents name, the approval tables, a plain
+/// recipe and one with a source. Only the two program paths are pointed at
+/// files that exist here, because `check-config` reads each program.
+#[test]
+fn the_shipped_example_config_loads_with_its_recipes_and_approver() {
+    const PROGRAMS: [&str; 2] = [
+        "/usr/local/lib/shoephone-recipes/dns-record-delete",
+        "/usr/local/lib/shoephone-recipes/deploy-site",
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let mut text = FULL_EXAMPLE.to_string();
+    for (n, program) in PROGRAMS.iter().enumerate() {
+        let line = format!("program = \"{program}\"");
+        assert_eq!(text.matches(&line).count(), 1, "{program}");
+        let stand_in = dir.path().join(format!("program-{n}"));
+        std::fs::write(&stand_in, b"#!/bin/sh\nexit 0\n").unwrap();
+        text = text.replace(&line, &format!("program = \"{}\"", stand_in.display()));
+    }
+    // What the documents say the example shows.
+    for wanted in [
+        "\nmax_running_recipes = ",
+        "\ngit = ",
+        "\n[approval]\n",
+        "\n[approvers.",
+        "\nsource = { remote = ",
+    ] {
+        assert!(text.contains(wanted), "the example lost {wanted:?}");
+    }
+    let file = dir.path().join("r.toml");
+    std::fs::write(&file, &text).unwrap();
+    let file = file.to_str().unwrap();
+
+    let out = runner(&["--config", file, "--json", "check-config"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["projects"], serde_json::json!(["example"]));
+    let names: Vec<&str> = v["recipes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["deploy-site", "dns-record-delete"]);
+    assert_eq!(v["approvers"], serde_json::json!(["00000000"]));
+    assert_eq!(v["warnings"], serde_json::json!([]));
+
+    // As shipped, with programs that are not installed here, the only
+    // complaint is about a program file: every table parsed.
+    let shipped = dir.path().join("shipped.toml");
+    std::fs::write(&shipped, FULL_EXAMPLE).unwrap();
+    let out = runner(&["--config", shipped.to_str().unwrap(), "check-config"]);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("recipe_program_unreadable"), "{err}");
+}
+
+/// The tests build on a Terraform-only copy of the example. It must stay
+/// that: the shipped example with everything about recipes taken out.
+#[test]
+fn the_terraform_only_fixture_is_the_shipped_example_without_its_recipe_keys() {
+    let mut shipped: toml::Table = toml::from_str(FULL_EXAMPLE).unwrap();
+    for key in [
+        "max_running_recipes",
+        "git",
+        "approval",
+        "approvers",
+        "recipes",
+    ] {
+        assert!(shipped.remove(key).is_some(), "the example lost {key}");
+    }
+    let fixture: toml::Table = toml::from_str(EXAMPLE).unwrap();
+    assert_eq!(shipped, fixture);
 }

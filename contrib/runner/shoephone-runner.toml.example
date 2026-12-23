@@ -23,6 +23,13 @@ secret_command = ["/usr/local/bin/secret-tool", "read"]
 secret_env = []
 # Minutes one Terraform command may run before it is killed.
 terraform_timeout_minutes = 60
+# How many approved recipes this runner runs at once (default 4). Keep the
+# daemon's [policy] max_running_recipes no larger. Read only when there is
+# a [recipes] table.
+max_running_recipes = 4
+# The git program, an absolute path (default /usr/bin/git). Started only
+# for a recipe that has a `source`.
+git = "/usr/bin/git"
 
 [projects.example]
 path = "infra/example"
@@ -39,3 +46,69 @@ PROVIDER_TOKEN = { secret = "vault/item/provider-token" }
 [projects.example.variables]
 region = { value = "example-region-1" }
 api_key = { secret = "vault/item/api-key" }
+
+# --- Recipes (optional) ---
+#
+# Everything below is for recipes: named commands an agent may ask for,
+# each run after one approval. Leave it all out and the runner serves
+# Terraform exactly as before. RUNNER.md has every rule ("Config",
+# "Approver keys", "Recipe jobs", "Recipes that run from a source tree").
+# Check the file with `shoephone-runner check-config` before a restart.
+
+# Whose approval of a recipe the runner accepts. rp_id and origins are the
+# daemon's own rp_id and rp_origin.
+[approval]
+rp_id = "approve.example.internal"
+origins = ["https://approve.example.internal"]
+# Minutes from the submit within which the approval must arrive.
+max_age_minutes = 15
+
+# One table per approver device, pasted from `shoephoned devices
+# --export-keys` at the daemon's console. The table's name is the device's
+# handle. THESE VALUES ARE NOT A DEVICE: the credential id is the bytes 1
+# to 8 and the key is the P-256 base point, a public constant that nobody
+# holds the private half of. Replace the whole table.
+[approvers.00000000]
+credential_id = "AQIDBAUGBwg"
+public_key = "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU"
+
+# A plain recipe: one program, arguments filled from checked parameters,
+# one secret in its environment, one declared result field.
+[recipes.dns-record-delete]
+description = "Delete one DNS record in the example zone"
+program = "/usr/local/lib/shoephone-recipes/dns-record-delete"
+args = ["--name", "{name}", "--type", "{type}"]
+user = "recipe-dns"
+timeout_minutes = 2
+
+[recipes.dns-record-delete.params]
+name = { type = "string", pattern = "^[a-z0-9-]{1,40}$" }
+type = { type = "string", one_of = ["A", "AAAA", "CNAME", "TXT"] }
+
+[recipes.dns-record-delete.env]
+DNS_TOKEN = { secret = "vault/item/dns-zone-token" }
+
+# The command writes `record_id=<value>` to file descriptor 3; only a
+# value that matches is returned to the agent.
+[recipes.dns-record-delete.result]
+record_id = { pattern = "^[0-9a-f]{8,32}$" }
+
+# A recipe that runs from a source tree: the head of one branch of one
+# remote, fetched when the request is planned and pinned by the digest the
+# approver signs. The command starts in the tree (read-only) and may write
+# only to ../work. Give such a recipe a user of its own. Only a remote that
+# needs no credential is supported.
+[recipes.deploy-site]
+description = "Build and publish the example site from its main branch"
+program = "/usr/local/lib/shoephone-recipes/deploy-site"
+args = ["--target", "{target}"]
+user = "recipe-deploy"
+timeout_minutes = 20
+source = { remote = "https://git.example.internal/team/site.git", branch = "main" }
+
+[recipes.deploy-site.params]
+target = { type = "string", one_of = ["staging", "production"] }
+
+[recipes.deploy-site.env]
+PUBLISH_TOKEN = { secret = "vault/item/site-publish-token" }
+PATH = { value = "/usr/bin:/bin" }

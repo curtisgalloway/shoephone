@@ -15,7 +15,8 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-const EXAMPLE: &str = include_str!("../contrib/runner/shoephone-runner.toml.example");
+/// The example configuration's Terraform part, with nothing about recipes.
+const EXAMPLE: &str = include_str!("fixtures/runner-terraform-only.toml");
 
 /// The example configuration with its paths moved under `dir`, its daemon
 /// an address nothing listens on, and `more` appended.
