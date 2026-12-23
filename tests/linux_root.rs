@@ -25,6 +25,9 @@
 //! The last one is a user whose primary group is root's (gid 0), for the
 //! refusal of a recipe user that resolves to root.
 //!
+//! Delete the test users after the run, above all `sp-gid0`, before the host
+//! holds real credentials, or run the suite on a disposable host.
+//!
 //! Scratch directories go under `SHOEPHONE_TEST_DIR` (default `/var/tmp`),
 //! which every one of those users must be able to reach, and one test also
 //! writes a directory of its own under `/usr/local/lib`. Both are removed.
@@ -152,6 +155,32 @@ fn require() -> Users {
     users
 }
 
+/// Gives this process a supplementary group that no test user has, so that a
+/// drop which kept groups would show one. glibc's `setgroups` changes every
+/// thread, those of a runner started afterward included.
+fn hold_a_group(users: &Users) {
+    let planted: libc::gid_t = 64_999;
+    for user in [
+        &users.review,
+        &users.recipe,
+        &users.recipe2,
+        &users.terraform,
+    ] {
+        assert_ne!(user.gid, planted, "{user:?}");
+    }
+    // SAFETY: the pointer is to one gid_t, and the count says one.
+    let rc = unsafe { libc::setgroups(1, &planted) };
+    assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+    for task in std::fs::read_dir("/proc/self/task").unwrap() {
+        // A thread may end between the listing and the read.
+        let Ok(status) = std::fs::read_to_string(task.unwrap().path().join("status")) else {
+            continue;
+        };
+        let groups = status.lines().find_map(|l| l.strip_prefix("Groups:"));
+        assert_eq!(groups.map(str::trim), Some("64999"), "{status}");
+    }
+}
+
 // ---------------------------------------------------------------------
 // Files
 
@@ -203,7 +232,7 @@ fn scratch_root(name: &str) -> (tempfile::TempDir, PathBuf) {
     (tmp, root)
 }
 
-/// The names of the processes' command lines that are exactly `args`.
+/// The pids of the processes whose command line is exactly `args`.
 fn processes_running(args: &[&str]) -> Vec<u32> {
     let wanted: Vec<u8> = args
         .iter()
@@ -571,6 +600,7 @@ async fn a_recipe_runs_from_request_to_ran_as_its_own_user() {
         vec![("who", table)]
     })
     .await;
+    hold_a_group(&users);
     let version = Command::new("/usr/bin/bwrap")
         .arg("--version")
         .output()
@@ -618,8 +648,9 @@ const PROBE: &str = "probe() {\n\
 #[ignore = "needs root on Linux with bwrap, git, and the test users"]
 async fn the_command_cannot_read_the_runners_key_config_state_or_another_jobs_directory() {
     let users = require();
-    // Each place holds a root-only marker and one everybody may read: the
-    // second is hidden by the sandbox or by nothing.
+    // Each place holds a root-only marker and one everybody may read, in
+    // directories the recipe's user could pass through (`other_job_own` is
+    // that user's own): the sandbox is what hides them.
     const PLACES: [&str; 6] = [
         "key",
         "config",
@@ -684,7 +715,10 @@ async fn the_command_cannot_read_the_runners_key_config_state_or_another_jobs_di
     let runner = fx.runner().await;
     let jobs = fx.cfg.state_dir.join("jobs");
     make_dir(&jobs, 0o711);
-    make_dir(&jobs.join("999999"), 0o700);
+    make_dir(&jobs.join("999999"), 0o711);
+    // Not the mode a daemon keeps: passable here so that only the sandbox
+    // hides what is in it.
+    set_mode(&fx.root.join("daemon"), 0o711);
     make_dir(&jobs.join("999998"), 0o700);
     for (name, path) in paths(&fx.root) {
         // The key and the CA key are there already, root's and 0600.
@@ -705,11 +739,11 @@ async fn the_command_cannot_read_the_runners_key_config_state_or_another_jobs_di
     assert_eq!(fields["own_program"], "ok", "the probe can say ok");
     for (name, path) in paths(&fx.root) {
         assert!(path.exists(), "the marker is really there: {path:?}");
-        assert!(
-            matches!(fields[&name].as_str(), "denied" | "missing"),
-            "{name} ({}) is {} to the command",
-            path.display(),
-            fields[&name]
+        assert_eq!(
+            fields[&name],
+            "missing",
+            "{name} ({}) is there for the command",
+            path.display()
         );
     }
 }
@@ -719,7 +753,7 @@ async fn the_command_cannot_read_the_runners_key_config_state_or_another_jobs_di
 async fn the_command_gets_only_descriptors_zero_to_three_while_the_runner_holds_another() {
     let users = require();
     let fx = Fx::new("fds", &users, |root| {
-        // The fourth number is the one `ls` opens to read the directory.
+        // The last number, 4, is the one `ls` opens to read the directory.
         let body = "printf 'fds=%s\\n' \"$(ls /proc/self/fd | tr '\\n' ,)\" >&3\n";
         let tool = install_tool(root, "tool", body);
         vec![("fds", recipe_text(&tool, &users.recipe, &[], &["fds"], ""))]
@@ -1085,9 +1119,24 @@ async fn a_source_tree_with_a_symbolic_link_is_refused_whole() {
     fx.assert_no_job_dirs();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[test]
 #[ignore = "needs root on Linux with bwrap, git, and the test users"]
-async fn git_runs_as_the_review_user_with_nothing_inherited_and_leaves_no_child_behind() {
+fn git_runs_as_the_review_user_with_nothing_inherited_and_leaves_no_child_behind() {
+    // A variable of the runner's own that git must not be handed.
+    // SAFETY: this suite is run with --test-threads=1 and no runtime has been
+    // built yet, so no other thread is reading or writing the environment.
+    unsafe { std::env::set_var(SENTINEL, "1") };
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(git_inherits_nothing());
+}
+
+const SENTINEL: &str = "SHOEPHONE_TEST_SENTINEL";
+
+async fn git_inherits_nothing() {
     let users = require();
     // A sleep no other test starts.
     const LEFT: &str = "291";
@@ -1109,6 +1158,7 @@ async fn git_runs_as_the_review_user_with_nothing_inherited_and_leaves_no_child_
     make_dir(&notes, 0o777);
     let wrapper = fx.root.join("git-wrapper");
     let calls = notes.join("calls");
+    let names = notes.join("env");
     let leftover = notes.join("leftover");
     put(
         &wrapper,
@@ -1119,6 +1169,7 @@ async fn git_runs_as_the_review_user_with_nothing_inherited_and_leaves_no_child_
              done\n\
              printf '%s %s %s %s %s\\n' \"$verb\" \"$(id -u)\" \"$(id -g)\" \
              \"$(id -G | tr ' ' +)\" \"$(ls /proc/self/fd | tr '\\n' ,)\" >> '{calls}'\n\
+             env | sed 's/=.*//' >> '{names}'\n\
              if [ \"$verb\" = fetch ]; then\n\
              \x20 sleep {LEFT} > /dev/null 2>&1 &\n\
              \x20 echo $! > '{leftover}'\n\
@@ -1126,6 +1177,7 @@ async fn git_runs_as_the_review_user_with_nothing_inherited_and_leaves_no_child_
              exec /usr/bin/git \"$@\"\n",
             calls = calls.display(),
             leftover = leftover.display(),
+            names = names.display(),
         ))
         .as_bytes(),
         0o755,
@@ -1135,11 +1187,15 @@ async fn git_runs_as_the_review_user_with_nothing_inherited_and_leaves_no_child_
     // SAFETY: fcntl on a descriptor held here.
     let held = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 200) };
     assert!(held >= 200, "{}", std::io::Error::last_os_error());
+    hold_a_group(&users);
     let runner = fx.runner().await;
     let (_runner, _) = fx.submitted(runner, "site").await;
     // SAFETY: held was made above and is closed once.
     unsafe { libc::close(held) };
 
+    let names = std::fs::read_to_string(&names).unwrap();
+    assert!(names.lines().any(|n| n == "GIT_CONFIG_NOSYSTEM"), "{names}");
+    assert!(!names.lines().any(|n| n == SENTINEL), "{names}");
     let said = std::fs::read_to_string(&calls).unwrap();
     let review = &users.review;
     let mut verbs = BTreeSet::new();
@@ -1223,15 +1279,33 @@ async fn a_fetch_is_stopped_at_the_file_size_limit() {
 #[ignore = "needs root on Linux with bwrap, git, and the test users"]
 async fn a_fetch_is_stopped_when_its_repository_grows_past_its_bound() {
     let users = require();
-    let fx = Fx::new("watch", &users, |_| Vec::new()).await;
-    let remote = incompressible_remote(&fx.root, &users.review, 512 * 1024);
+    let mut fx = Fx::new("watch", &users, |_| Vec::new()).await;
+    let remote = incompressible_remote(&fx.root, &users.review, 1024);
+    // A fetch that cannot end by itself in time: it goes past the bound and
+    // then sleeps, so only the watch can end it early.
+    let wrapper = fx.root.join("git-wrapper");
+    put(
+        &wrapper,
+        script(
+            "for a in \"$@\"; do\n\
+             \x20 if [ \"$a\" = fetch ]; then head -c 65536 /dev/zero > filler; sleep 30; fi\n\
+             done\n\
+             exec /usr/bin/git \"$@\"\n",
+        )
+        .as_bytes(),
+        0o755,
+    );
+    fx.cfg.git = wrapper;
     let mut limits = exec::SourceLimits::with_fetch_timeout(Duration::from_secs(60));
     // Room for an empty repository, and not for the pack.
     limits.repo_bytes = 32 * 1024;
+    let started = Instant::now();
     assert_eq!(
         fetched(&fx, &remote, "large", &users, &limits),
         Err("source_too_large".to_string())
     );
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(10), "not the watch: {took:?}");
     assert!(!fx.root.join("large/fetch").exists());
 }
 
@@ -1428,7 +1502,11 @@ async fn a_second_signal_exits_at_once_and_the_next_start_reports_outcome_unknow
     const LONG: &str = "297";
     let (fx, config, mut binary, id) = sleeping_under_the_binary("second-signal", LONG).await;
     binary.terminate_and_hear("stopping on a signal").await;
-    binary.terminate_and_hear("a second signal").await;
+    // Words only the second handler writes: the first message also says
+    // "a second signal".
+    binary
+        .terminate_and_hear("a second signal: exiting now")
+        .await;
     let code = binary.ended(Duration::from_secs(10)).await;
     assert_eq!(code, Some(128 + libc::SIGTERM), "{}", binary.said());
     assert_ne!(fx.status(id).await["state"], "done");

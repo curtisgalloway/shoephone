@@ -95,8 +95,8 @@ impl Resolved {
     }
 }
 
-/// `text` with the backslash escapes of JSON and Go strings undone. Anything
-/// that is not such an escape is kept as it is.
+/// `text` with these backslash escapes undone: `\"`, `\\`, `\/`, `\'`, `\n`,
+/// `\r`, `\t` and `\uXXXX`. Any other is left as written.
 fn unescape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
