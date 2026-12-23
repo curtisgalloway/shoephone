@@ -419,3 +419,57 @@ plan's backlog, not here.
   directory and every function that writes it.
 - Fix belongs in: the `project-plan` skill's guidance for a milestone
   whose review focus is shared state (draft the table before the code).
+
+## 2026-12-22T17:50-08:00 — A week's interruption between a milestone's build and its review
+
+- Chapter: M7.
+- What happened: a usage limit stopped the session on 2026-12-15, after
+  the implementation was committed and while the closing review was
+  running. It resumed on 2026-12-22. In that week the base branch moved
+  (one merge of an earlier milestone and one unrelated change), so the
+  branch had to be rebased, with one conflict; the review's first run
+  lost five of fourteen reviewers and had to be run again in full; and
+  the scratch space was cleared.
+- Cost: a second full review run; a rebase and its checks; a week between
+  writing the code and fixing what the review found in it.
+- Would have prevented it: nothing in this session's control. The files
+  in the repository (evidence, notebook, plan) were enough to resume from,
+  which is what they are for.
+- Fix belongs in: the `orchestrate-milestones` skill (when a run is close
+  to a limit, do not start a review that cannot finish).
+
+## 2026-12-22T17:50-08:00 — Run logs kept only in the scratch space were lost
+
+- Chapter: M7.
+- What happened: the evidence file reported six full runs, 30 repeat runs
+  and eight temporary changes from logs that lived only in a private run
+  directory, which was cleared during the interruption. The counts were
+  already written down; the logs behind them cannot be shown. The same
+  goes for the first review run's result files. The runs made after the
+  review were made again from scratch and their logs are, once more, only
+  in a private run directory.
+- Cost: none to the result; the evidence for the first part of the
+  session is now its own record and no more.
+- Would have prevented it: nothing cheap. Run logs do not belong in a
+  public repository, and the scratch space is not durable.
+- Fix belongs in: the `project-plan` skill's note on evidence (quote the
+  line that matters into the evidence file at the time, as was done, and
+  say plainly that the log itself is not kept).
+
+## 2026-12-22T17:50-08:00 — Assertions kept passing, not kept testing
+
+- Chapter: M7.
+- What happened: when a job's nonce record began to be removed at the
+  job's end, four inherited assertions that read it afterward were changed
+  to assert that it was gone, with messages that still claimed the old
+  thing ("never spent", "no nonce was drawn"). They passed whatever the
+  code did. The review found them; the builder's own list of changed tests
+  had described the change without noticing what it gave up.
+- Cost: two findings, four assertions rewritten, three temporary changes
+  to show they bite again.
+- Would have prevented it: for every assertion changed to keep an old test
+  passing, name the temporary change that would make the new assertion
+  fail, and try it.
+- Fix belongs in: the agent's own practice; it is the same rule the
+  temporary changes already follow for new tests.
+
