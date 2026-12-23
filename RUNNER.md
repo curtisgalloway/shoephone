@@ -58,14 +58,20 @@ and never claimed) is removed. Two open records that name one job are
 reported once: with the result both hold, or `outcome_unknown` when they
 differ.
 
-Startup also reads `journal.json` in every directory under
-`state_dir/projects/` that is not one of this runner's projects, and
-reports what is open there in the same way. The runner writes such a
-journal when it claims an approved trust or apply under a name it does not
-serve as a project (see "A kind that does not fit its name" under
-[Recipe jobs](#recipe-jobs)). Nothing else in such a directory is read or
-changed, and a journal there that cannot be read is logged and passed
-over.
+Startup also looks at every directory under `state_dir/projects/` that is
+not one of this runner's projects. The runner makes one, holding
+`journal.json` and nothing else, when it claims an approved trust or apply
+under a name it does not serve as a project (see "A kind that does not fit
+its name" under [Recipe jobs](#recipe-jobs)), and what is open in such a
+journal is reported in the same way as above. **A directory that holds
+anything besides a journal is a project's own state and is never touched,
+open journal included**: it is what a project leaves when it is taken out
+of the configuration. If its journal has a job open, startup names the
+directory in the log and leaves it exactly as it is. Put the project back
+in the configuration and the next start recovers it as it always did: an
+apply that may have run marks the baseline `uncertain`, and a trust
+installed and not yet recorded is kept or undone. A journal that cannot be
+read in a directory like either is logged and passed over.
 
 Startup does not finish until the daemon has every one of these (it retries
 with backoff). An unreadable journal, or a job directory whose journal
@@ -654,24 +660,27 @@ What changes for a runner that is upgraded to it:
 
 Do these first, in this order:
 
-1. Stop the runner with one signal and let it finish (it waits for the
-   recipes that are running and sends their results), then check that no
-   recipe job is open. **Read the runner's log for the stop:** if it has a
-   line starting `shoephone-runner: WARNING:` that says recipe job records
-   are still open, they are, and the line gives the count; the exit status
-   is 0 either way. With no such line, every
-   `state_dir/recipes/<name>/jobs/` directory is
-   empty or absent, and every `state_dir/recipes/<name>/journal.json` that
-   exists says `"phase":"done"`. If a `jobs/` directory is not empty, start
-   the same runner once more: it reports what is there at start and removes
-   it. A runner from before several recipes ran at once does not read
-   `jobs/`, and a runner from before recipes does not read
-   `state_dir/recipes/` at all. Either starts normally, but a recipe claim
-   or result left open where it does not look is never reported, so the
-   daemon records that job as `outcome_unknown` when its claim lifetime
-   runs out (3 hours by default), and nobody is told sooner. That is all a
-   rollback loses.
-2. Remove every `[recipes.<name>]` table from the runner's configuration. A
+1. Stop the runner with one signal and let it finish: it waits for the
+   recipes that are running and sends their results.
+2. Read the runner's log for the stop. A line starting
+   `shoephone-runner: WARNING:` there says either that recipe job records
+   are still open, with the count, or that the records could not all be
+   read, so that it could not check. The exit status is 0 either way.
+   **No such line is not proof that nothing is open**; it only means the
+   runner found nothing. Do the next step in any case.
+3. Look at the directories yourself. Nothing is open when every
+   `state_dir/recipes/<name>/jobs/` directory is empty or absent, and every
+   `state_dir/recipes/<name>/journal.json` that exists says
+   `"phase":"done"`. If a `jobs/` directory is not empty, or such a journal
+   says anything else, start the same runner once more: it reports what is
+   there at start and removes or closes it. A runner from before several
+   recipes ran at once does not read `jobs/`, and a runner from before
+   recipes does not read `state_dir/recipes/` at all. Either starts
+   normally, but a recipe claim or result left open where it does not look
+   is never reported, so the daemon records that job as `outcome_unknown`
+   when its claim lifetime runs out (3 hours by default), and nobody is
+   told sooner. That is all a rollback loses.
+4. Remove every `[recipes.<name>]` table from the runner's configuration. A
    runner from before recipes refuses a configuration that has one, as it
    refuses any unknown key, and does not start. The same goes for the
    `[approval]` and `[approvers.<handle>]` tables and a runner from before

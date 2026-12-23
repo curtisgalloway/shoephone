@@ -35,7 +35,7 @@ use shoephone::runner::config::{
 };
 use shoephone::runner::exec;
 use shoephone::runner::journal::{Journal, Unfinished, recipe_job_ids};
-use shoephone::runner::run::{Runner, TestPanic};
+use shoephone::runner::run::{OpenRecipeJobs, Runner, TestPanic};
 use shoephone::runner::state::ProjectPaths;
 use shoephone::runner_auth;
 use ssh_key::{LineEnding, PrivateKey};
@@ -2922,7 +2922,10 @@ async fn a_stop_takes_no_new_work_waits_for_running_recipes_and_sends_their_resu
     assert_eq!(runner.running_recipes(), 0);
     assert_eq!(
         runner.open_recipe_jobs(),
-        0,
+        OpenRecipeJobs {
+            open: 0,
+            unchecked: false
+        },
         "nothing is left open on disk, so the stop has nothing to warn of"
     );
     let st = fx.status(a).await;
@@ -3182,4 +3185,131 @@ async fn a_stop_between_the_claim_of_a_misnamed_approval_and_its_report_is_recov
         !fx.cfg.state_dir.join("projects/web/trusted").exists(),
         "nothing was installed"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_real_project_left_out_of_the_configuration_is_not_recovered_as_an_orphan() {
+    // Recheck finding N1. Startup reports what is open in the journal of a
+    // directory under `projects/` that is not a configured project, for the
+    // sake of a claim the orphan path left there. It must not do that to a
+    // real project's directory: recovering an apply marks the baseline
+    // uncertain and a pending trust is committed or undone, and only
+    // `recover`, with the project's configuration, does either. So such a
+    // directory is left exactly as it is, and when the project is back in
+    // the configuration it is recovered as it always was.
+    let fx = Fx::new("deconfigured", true, true).await;
+    let runner = fx.runner().await;
+    let runner = fx.trust_then_apply(runner).await;
+    drop(runner);
+    let web = ProjectPaths::new(&fx.cfg.state_dir, "web").unwrap();
+    let applied = || json_file(web.applied_json());
+    assert_eq!(applied()["status"], "applied");
+    let mut without = fx.cfg.clone();
+    without.projects.clear();
+    let start = |cfg: RunnerConfig| {
+        blocking(move || {
+            let mut r = Runner::new(cfg).unwrap();
+            r.startup().unwrap();
+            r
+        })
+    };
+    let ledger_lines = |ledger: &Value, id: u64| -> Vec<String> {
+        ledger
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["id"] == json!(id))
+            .map(|e| e["kind"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // An apply that had started when the runner stopped.
+    Journal::new(&web).claim(9_950, "apply").unwrap();
+    Journal::new(&web).begin(9_950).unwrap();
+    let before = snapshot(web.dir());
+    drop(start(without.clone()).await);
+    assert_eq!(snapshot(web.dir()), before, "not a byte of it changed");
+    let ledger = fx.get("/api/ledger?limit=500").await;
+    assert!(
+        ledger_lines(&ledger, 9_950).is_empty(),
+        "and nothing was reported"
+    );
+    // Configured again: recovered as before M7, baseline marked uncertain.
+    drop(start(fx.cfg.clone()).await);
+    assert_eq!(applied()["status"], "uncertain");
+    assert_eq!(Journal::new(&web).unfinished().unwrap(), None);
+    let ledger = fx.get("/api/ledger?limit=500").await;
+    assert_eq!(
+        ledger_lines(&ledger, 9_950),
+        ["outcome_unknown"],
+        "{ledger}"
+    );
+
+    // A trust installed and not yet recorded by the daemon when the runner
+    // stopped: its result is journaled and the install marker is there.
+    Journal::new(&web).claim(9_951, "trust").unwrap();
+    Journal::new(&web).report(9_951, "trusted", None).unwrap();
+    std::fs::write(web.dir().join("install.json"), br#"{"had_old":true}"#).unwrap();
+    let before = snapshot(web.dir());
+    drop(start(without).await);
+    assert_eq!(snapshot(web.dir()), before, "not a byte of it changed");
+    assert!(
+        web.dir().join("install.json").exists(),
+        "the install is still open"
+    );
+    // Configured again: the daemon does not know that job, so the trust it
+    // would have recorded is undone and the marker goes, as before M7.
+    drop(start(fx.cfg.clone()).await);
+    assert!(!web.dir().join("install.json").exists());
+    assert_eq!(Journal::new(&web).unfinished().unwrap(), None);
+    assert!(web.trusted_dir().is_dir(), "the earlier trust stands");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_look_for_open_records_counts_the_older_journal_and_says_what_it_could_not_read() {
+    // Recheck finding N2. What a stop's warning is made from.
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fx::new("openrecords", true, true).await;
+    let cfg = fx.cfg.clone();
+    let runner = blocking(move || Runner::new(cfg).unwrap()).await;
+    let found = |open, unchecked| OpenRecipeJobs { open, unchecked };
+    assert_eq!(
+        runner.open_recipe_jobs(),
+        found(0, false),
+        "no recipes/ yet"
+    );
+
+    // An open claim in the one journal per recipe that a runner from
+    // before M7 kept is an open record too.
+    let older = ProjectPaths::for_recipe(&fx.cfg.state_dir, RECIPE).unwrap();
+    Journal::new(&older).claim(9_940, "recipe").unwrap();
+    assert_eq!(runner.open_recipe_jobs(), found(1, false));
+    // And a job's own directory beside it.
+    Journal::new(&job_state(&fx, RECIPE, 9_941))
+        .claim(9_941, "recipe")
+        .unwrap();
+    assert_eq!(runner.open_recipe_jobs(), found(2, false));
+    // Closed, the older journal no longer counts.
+    Journal::new(&older).close(9_940).unwrap();
+    assert_eq!(runner.open_recipe_jobs(), found(1, false));
+
+    // An older journal that cannot be parsed, and a `jobs/` that cannot be
+    // listed, are said, not passed over.
+    std::fs::write(older.journal_json(), b"{").unwrap();
+    assert_eq!(runner.open_recipe_jobs(), found(1, true));
+    std::fs::remove_file(older.journal_json()).unwrap();
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root reads any directory; nothing to observe
+    }
+    let jobs = older.recipe_jobs_dir();
+    std::fs::set_permissions(&jobs, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable_jobs = runner.open_recipe_jobs();
+    std::fs::set_permissions(&jobs, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(unreadable_jobs, found(0, true));
+    let recipes = fx.cfg.state_dir.join("recipes");
+    std::fs::set_permissions(&recipes, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable_recipes = runner.open_recipe_jobs();
+    std::fs::set_permissions(&recipes, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(unreadable_recipes, found(0, true));
+    assert_eq!(runner.open_recipe_jobs(), found(1, false), "readable again");
 }

@@ -571,6 +571,71 @@ fn open_recipe_result(open: &Unfinished, category: &str) -> (&'static str, Optio
     }
 }
 
+/// True when `dir` holds `journal.json` (and at most the temporary file a
+/// write of it leaves behind) and nothing else. That is everything the
+/// runner writes under `state_dir/projects/<name>/` when it claims an
+/// approval for a name it does not serve as a project. A project that was
+/// ever trusted has at least `trusted/` and `trusted.json` beside its
+/// journal, and one that was applied has `applied.json`. A directory that
+/// cannot be listed is not taken for a journal-only one.
+fn holds_only_a_journal(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut journal = false;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        match entry.file_name().to_str() {
+            Some("journal.json") => journal = true,
+            Some("journal.json.tmp") => {}
+            _ => return false,
+        }
+    }
+    journal
+}
+
+/// What a look at the recipe job records on disk found (see
+/// [`Runner::open_recipe_jobs`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenRecipeJobs {
+    /// Records found open.
+    pub open: usize,
+    /// Something could not be read, so there may be more.
+    pub unchecked: bool,
+}
+
+/// The line a stop logs about recipe job records left on disk, if it has
+/// anything to say. Nothing only when every record could be read and none
+/// is open.
+fn open_records_warning(found: OpenRecipeJobs) -> Option<String> {
+    let advice = "This version reports open records at its next start. Do not start an older \
+                  runner on this state without looking at state_dir/recipes/ yourself: it would \
+                  never report them.";
+    match found {
+        OpenRecipeJobs {
+            open: 0,
+            unchecked: false,
+        } => None,
+        OpenRecipeJobs {
+            open,
+            unchecked: false,
+        } => Some(format!(
+            "shoephone-runner: WARNING: {open} recipe job record(s) are still open under \
+             state_dir/recipes/. {advice}"
+        )),
+        OpenRecipeJobs {
+            open,
+            unchecked: true,
+        } => Some(format!(
+            "shoephone-runner: WARNING: the recipe job records under state_dir/recipes/ could \
+             not all be read, so whether any is still open could not be checked ({open} found \
+             open in what could be read). {advice}"
+        )),
+    }
+}
+
 /// A failure cut down to its category. What a recipe job sends when nothing
 /// was started after the claim: the daemon takes no addresses and no free
 /// text there.
@@ -998,10 +1063,20 @@ impl Runner {
     /// project (see [`Runner::orphan`]): a name it knows nothing about, or
     /// one of its recipes. A stop between that claim and its result would
     /// otherwise leave the claim unreported and the entry open for good.
-    /// Only the journal is read and written; nothing else in such a
-    /// directory is touched, and nothing was ever run from it by this
-    /// configuration. The results are the ones a configured project's
-    /// journal gives: a claimed trust failed as `runner_restarted`, any
+    ///
+    /// It acts only on a directory that holds a journal and nothing else
+    /// ([`holds_only_a_journal`]), which is all that claim ever writes. A
+    /// directory with anything more in it was a real project's: a trusted
+    /// tree, an applied record, an install marker, saved plans. Recovering
+    /// one of those is [`Runner::recover`]'s work, with the project's
+    /// configuration (it marks the baseline uncertain, and commits or
+    /// undoes a pending trust), so such a directory is named in the log
+    /// when its journal is open and is otherwise left exactly as it is,
+    /// open journal included. If the project comes back into the
+    /// configuration, `recover` finds it as it would have.
+    ///
+    /// In a journal-only directory nothing was ever planned or applied, so
+    /// the results are: a claimed trust failed as `runner_restarted`, any
     /// other open claim an unknown outcome, a known result sent again.
     fn recover_stray_projects(&mut self) {
         let dir = self.cfg.state_dir.join("projects");
@@ -1039,6 +1114,16 @@ impl Runner {
                     continue;
                 }
             };
+            if open.is_some() && !holds_only_a_journal(paths.dir()) {
+                eprintln!(
+                    "shoephone-runner: {} has a job open in its journal and is not one of this \
+                     runner's projects. It holds a project's state, so it is left as it is: put \
+                     the project back in the configuration to have the job reported, or check \
+                     it by hand",
+                    paths.dir().display().to_string().escape_debug()
+                );
+                continue;
+            }
             let (job, result, f) = match open {
                 None => continue,
                 Some(Unfinished::Reporting {
@@ -1084,21 +1169,38 @@ impl Runner {
         }
     }
 
-    /// How many recipe jobs have a state directory now, across every
-    /// recipe: jobs submitted or claimed and not yet over. After a stop it
-    /// should be none. A runner from before several recipes ran at once
-    /// does not read these directories, so whatever is open in them would
-    /// never be reported by it.
-    pub fn open_recipe_jobs(&self) -> usize {
-        let Ok(names) = self.recipe_journals() else {
-            return 0;
+    /// Looks at the recipe job records on disk, across every recipe: a
+    /// job's own directory under `jobs/` (a job submitted or claimed and
+    /// not yet over), and the one journal per recipe that a runner from
+    /// before several recipes ran at once kept, when it is not `done`.
+    /// After a clean stop there should be none. Anything that cannot be
+    /// read (the `recipes/` directory, a recipe's `jobs/`, an older
+    /// journal) is said, not passed over: it may hide an open record.
+    pub fn open_recipe_jobs(&self) -> OpenRecipeJobs {
+        let mut found = OpenRecipeJobs {
+            open: 0,
+            unchecked: false,
         };
-        names
-            .iter()
-            .filter_map(|name| ProjectPaths::for_recipe(&self.cfg.state_dir, name).ok())
-            .filter_map(|recipe| recipe_job_ids(&recipe).ok())
-            .map(|(ids, _)| ids.len())
-            .sum()
+        let Ok(names) = self.recipe_journals() else {
+            found.unchecked = true;
+            return found;
+        };
+        for name in names {
+            let Ok(recipe) = ProjectPaths::for_recipe(&self.cfg.state_dir, &name) else {
+                found.unchecked = true;
+                continue;
+            };
+            match recipe_job_ids(&recipe) {
+                Ok((ids, _)) => found.open += ids.len(),
+                Err(_) => found.unchecked = true,
+            }
+            match Journal::new(&recipe).unfinished() {
+                Ok(Some(_)) => found.open += 1,
+                Ok(None) => {}
+                Err(_) => found.unchecked = true,
+            }
+        }
+        found
     }
 
     /// The names under `state_dir/recipes/`: every recipe that has ever
@@ -2089,6 +2191,20 @@ impl Runner {
         }
     }
 
+    /// True when a job this runner holds now is job `id` of recipe `name`
+    /// itself: submitted, running, or with a result to send. Its record is
+    /// the directory an orphan of that name and id was using.
+    fn has_taken_over(&self, name: &str, id: u64) -> bool {
+        self.pending
+            .get(&id)
+            .is_some_and(|p| matches!(p.work, Work::Recipe { .. }) && p.project == name)
+            || self.running.iter().any(|r| r.id == id && r.recipe == name)
+            || self
+                .unreported
+                .iter()
+                .any(|u| u.body.id == id && u.record == Record::RecipeJob && u.project == name)
+    }
+
     /// Settles each recipe claim whose answer was lost (see
     /// [`Runner::orphan_recipe`]) by asking the daemon what became of the
     /// job. Claimed: the claim arrived, so the job is reported failed with
@@ -2101,12 +2217,20 @@ impl Runner {
     fn settle_orphans(&mut self) -> Result<(), String> {
         let mut open = std::mem::take(&mut self.unsettled).into_iter();
         while let Some((name, id)) = open.next() {
-            // A job with a worker or an unsent result is not an orphan,
-            // whatever put it on this list, and neither is one this runner
-            // has since planned and submitted: its state directory holds
-            // the nonce its approval will need. Such an id is dropped from
-            // the list and its state is left alone.
+            // While this runner has a job of its own under the id
+            // (submitted, running, or with a result to send), nothing is
+            // asked and no state is touched. If that job is this very
+            // recipe's (the id was handed out again as new work under the
+            // same name, and planned), it has taken over the record, whose
+            // directory now holds the nonce its approval will need: the
+            // orphan is dropped from the list. If it is some other job that
+            // shares the id (another kind, another recipe), the orphan's
+            // own record is still open and still nobody's: it stays on the
+            // list and is settled once that job is out of the way.
             if self.busy(id) || self.pending.contains_key(&id) {
+                if !self.has_taken_over(&name, id) {
+                    self.unsettled.push((name, id));
+                }
                 continue;
             }
             let state = match self.client.job(id) {
@@ -2152,9 +2276,6 @@ impl Runner {
             );
             return self.refuse(&j, "plan_failed", failure("runner_busy"));
         }
-        // Handed out as new work: whatever an earlier approval under this
-        // id was waiting to have settled, the job is this one now.
-        self.unsettled.retain(|(_, id)| *id != j.id);
         let job_dir = match self.make_job_dir(j.id) {
             Ok(d) => d,
             Err(f) => return self.refuse(&j, "plan_failed", f),
@@ -3106,15 +3227,12 @@ fn pause(runner: &Runner, watch: bool, delay: Duration) {
 /// the daemon could not be given, a claim not yet reported, or a scope
 /// submitted and not claimed. This runner deals with each at its next
 /// start. A runner from before several recipes ran at once would not: it
-/// does not read `jobs/`. The exit status is not changed by it.
+/// does not read `jobs/`. Records that could not be read are said too. The
+/// exit status is not changed by it. No such line is not proof that
+/// nothing is open; the directories are.
 fn warn_of_open_recipe_jobs(runner: &Runner) {
-    let open = runner.open_recipe_jobs();
-    if open > 0 {
-        eprintln!(
-            "shoephone-runner: WARNING: {open} recipe job record(s) are still open under \
-             state_dir/recipes/*/jobs/. This version reports them at its next start. Do not \
-             start an older runner on this state: it would never report them."
-        );
+    if let Some(warning) = open_records_warning(runner.open_recipe_jobs()) {
+        eprintln!("{warning}");
     }
 }
 
@@ -3424,9 +3542,14 @@ mod tests {
     /// A job this runner has submitted and not claimed: a trust, or a
     /// recipe job of `rotate-logs`.
     fn waiting(id: u64, recipe: bool) -> Pending {
+        waiting_as(id, recipe, if recipe { "rotate-logs" } else { "web" })
+    }
+
+    /// [`waiting`], under the name `project`.
+    fn waiting_as(id: u64, recipe: bool, project: &str) -> Pending {
         Pending {
             id,
-            project: if recipe { "rotate-logs" } else { "web" }.into(),
+            project: project.into(),
             job_dir: PathBuf::from("/nonexistent/none"),
             scope: JobScopeWire::Recipe(RecipeScopeWire {
                 recipe: "rotate-logs".into(),
@@ -3567,16 +3690,10 @@ mod tests {
         record.spend(7, &"7".repeat(64)).unwrap();
         assert!(runner.pending.contains_key(&7));
 
-        // The other half: being handed an id as new work takes it off the
-        // list at once, whatever becomes of the planning (here the job is
-        // refused, this runner having no such recipe).
-        runner.unsettled.push(("rotate-logs".to_string(), 8));
-        runner.unsettled.push(("rotate-logs".to_string(), 9));
-        runner.on_work(handed_out(8, "recipe")).unwrap();
-        assert_eq!(runner.unsettled, [("rotate-logs".to_string(), 9)]);
         // An orphan nothing has planned again is still settled: the daemon
         // is asked, and a job it says is neither claimed nor approved has
         // its state removed.
+        runner.unsettled.push(("rotate-logs".to_string(), 9));
         let record = nonce_record(&state_dir, "rotate-logs", 9).unwrap();
         record.submit(9, &"9".repeat(64)).unwrap();
         runner.settle_orphans().unwrap();
@@ -3591,6 +3708,137 @@ mod tests {
             record.spend(9, &"9".repeat(64)).is_err(),
             "its state is gone"
         );
+    }
+
+    #[test]
+    fn an_orphan_is_dropped_only_when_settled_or_taken_over_by_its_own_job() {
+        // Recheck finding N3. The first fix for S-F2 took an id off the
+        // list as soon as it was handed out as new work, by id alone. If
+        // the id came back as another kind, or under another name, or the
+        // planning came to nothing, the orphan's own claimed entry was then
+        // settled by nobody until a restart. An orphan now stays on the
+        // list until it is settled, or until the job in `pending` is the
+        // same recipe's and so has taken over its record.
+        let (mut runner, seen, _dir) = runner_and_double("waiting");
+        let state_dir = runner.cfg.state_dir.clone();
+        let orphan = |id: u64| {
+            let paths = ProjectPaths::for_recipe_job(&state_dir, "rotate-logs", id).unwrap();
+            Journal::new(&paths).claim(id, "recipe").unwrap();
+            paths
+        };
+        let asked = |seen: &Seen, id: u64| {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .any(|(path, _)| *path == format!("/api/job/{id}"))
+        };
+        let listed =
+            |runner: &Runner, id: u64| runner.unsettled.contains(&("rotate-logs".to_string(), id));
+
+        // The same id handed out again as a trust, and submitted.
+        let as_trust = orphan(20);
+        runner.unsettled.push(("rotate-logs".to_string(), 20));
+        runner.pending.insert(20, waiting(20, false));
+        runner.settle_orphans().unwrap();
+        assert!(
+            listed(&runner, 20),
+            "kept: the trust is not this recipe's job"
+        );
+        assert!(
+            !asked(&seen, 20),
+            "and nothing asked while the trust is ours"
+        );
+        assert!(as_trust.journal_json().exists(), "its record untouched");
+        // The same id under another recipe's name.
+        let other_name = orphan(21);
+        runner.unsettled.push(("rotate-logs".to_string(), 21));
+        runner
+            .pending
+            .insert(21, waiting_as(21, true, "another-recipe"));
+        runner.settle_orphans().unwrap();
+        assert!(listed(&runner, 21), "kept: another recipe's job");
+        assert!(other_name.journal_json().exists());
+        // The same id handed out as new work whose planning comes to
+        // nothing (refused here: this runner has no such recipe).
+        let unplanned = orphan(22);
+        runner.unsettled.push(("rotate-logs".to_string(), 22));
+        runner.on_work(handed_out(22, "recipe")).unwrap();
+        assert!(
+            listed(&runner, 22),
+            "kept: being handed out settles nothing"
+        );
+        assert!(unplanned.journal_json().exists());
+        assert!(!runner.pending.contains_key(&22));
+
+        // Once those jobs are out of the way, each orphan is settled: the
+        // daemon is asked, says the job is neither claimed nor approved,
+        // and the orphan's entry is closed with its directory.
+        runner.pending.clear();
+        runner.settle_orphans().unwrap();
+        assert!(runner.unsettled.is_empty());
+        for (id, paths) in [(20, &as_trust), (21, &other_name), (22, &unplanned)] {
+            assert!(asked(&seen, id), "{id}");
+            assert!(!paths.dir().exists(), "{id}: closed");
+        }
+    }
+
+    #[test]
+    fn a_stop_warns_of_open_records_and_of_records_it_could_not_read() {
+        let found = |open, unchecked| OpenRecipeJobs { open, unchecked };
+        assert_eq!(open_records_warning(found(0, false)), None);
+        let some = open_records_warning(found(2, false)).unwrap();
+        assert!(
+            some.starts_with("shoephone-runner: WARNING: 2 recipe job record(s) are still open")
+        );
+        // Unreadable is never silence, even with nothing found open.
+        for open in [0, 3] {
+            let unread = open_records_warning(found(open, true)).unwrap();
+            assert!(
+                unread.starts_with("shoephone-runner: WARNING: "),
+                "{unread}"
+            );
+            assert!(unread.contains("could not be checked"), "{unread}");
+            assert!(unread.contains(&format!("({open} found open")), "{unread}");
+        }
+    }
+
+    #[test]
+    fn only_a_directory_with_a_journal_and_nothing_else_is_taken_for_an_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        assert!(!holds_only_a_journal(&d.join("missing")));
+        assert!(!holds_only_a_journal(d), "empty: no journal");
+        fs::write(d.join("journal.json"), b"{}").unwrap();
+        assert!(holds_only_a_journal(d));
+        fs::write(d.join("journal.json.tmp"), b"").unwrap();
+        assert!(
+            holds_only_a_journal(d),
+            "a write's leftover is the journal's"
+        );
+        // Anything a project ever had beside its journal.
+        for more in [
+            "applied.json",
+            "trusted.json",
+            "install.json",
+            "trusted.prev.json",
+            "notes.txt",
+        ] {
+            fs::write(d.join(more), b"x").unwrap();
+            assert!(!holds_only_a_journal(d), "{more}");
+            fs::remove_file(d.join(more)).unwrap();
+        }
+        for more in [
+            "trusted",
+            "trusted.prev",
+            "trusted.next",
+            "plans",
+            "incoming",
+        ] {
+            fs::create_dir(d.join(more)).unwrap();
+            assert!(!holds_only_a_journal(d), "{more}/");
+            fs::remove_dir(d.join(more)).unwrap();
+        }
+        assert!(holds_only_a_journal(d));
     }
 
     #[test]

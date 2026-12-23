@@ -473,3 +473,24 @@ plan's backlog, not here.
 - Fix belongs in: the agent's own practice; it is the same rule the
   temporary changes already follow for new tests.
 
+## 2026-12-22T18:09-08:00 — A review fix that reached further than the finding
+
+- Chapter: M7.
+- What happened: review finding S-F4 asked that a journal the orphan path
+  writes under `projects/` be recovered at startup, "for each recipe name
+  (or for every directory there, if that is simpler and safe)". The fix
+  took every directory, and so also took a real project that is out of
+  the configuration, closing its journal without that project's own
+  recovery. The notebook entry for the decision gave "only the journal is
+  touched" as the reason it was safe. The recheck found it (N1). This was
+  on the path rollout rule 5 exists to protect.
+- Cost: one recheck finding, one more fix, three more tests, and a row of
+  the Terraform-path table rewritten.
+- Would have prevented it: for a fix that adds a statement to the
+  Terraform path, list what else can be in the place it reads, and say
+  for each why acting on it is right, before choosing the wider of two
+  offered scopes.
+- Fix belongs in: the agent's own practice; and the plan's rollout rule 5
+  could say that a review fix on that path gets the same statement-by-
+  statement account as the milestone's own changes.
+
