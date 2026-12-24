@@ -502,7 +502,7 @@ already reviews trust archives.
 | "the names ... of the secrets" | Each secret is shown by its **reference** (what `secret_command` is given), not by its environment variable's name, because the reference says which secret a run will use. A reference is therefore not private: the unauthenticated pending view carries it while a request waits. **(orchestrator)**, open for the operator. | M4b (B24) |
 | The page shows the arguments. | In JSON string form, each one whole, every space kept as written. | M4b |
 | "The phone shows the commit id and its subject line." | It does, and neither is in the signed bytes: the signed `tree` is the runner's own digest of the exported files, not a git tree id, so nothing lets a device check that the tree is that commit's. The page labels both as the daemon's word. | M8 (B66) |
-| The approver is "the phone". | Until the approver app handles recipes, the web approve page is the approver for them. The app has not seen a recipe job, its push kinds or its ledger kinds. | M1, M4a (B1) |
+| The approver is "the phone". | Until the approver app handles recipes, the web approve page is the approver for them. The app has not seen a recipe job, its push kinds or its ledger kinds. **Since 2026-12-23** app version 0.5.0 handles all of them. | M1, M4a (B1) |
 
 ### The runner checks the approval itself
 
@@ -515,7 +515,7 @@ already reviews trust archives.
 | No time limit of the runner's own. | The runner refuses an approval older than `[approval] max_age_minutes` (default 15), measured from the submit on two clocks, its monotonic clock and its wall clock, either one refusing, so time spent suspended counts. A wall clock stepped backward while an approval is pending costs that approval. Without this a daemon could hold a real approval and release it later. **(review)** | M5 |
 | "It runs the command only if that passes." | Fail closed, with no switch. No approval with the claim (an older daemon, the test hook, a lost claim answer) runs nothing and ends `recipe_failed` / `approval_unverified`; with recipes configured and no approver listed, every recipe job ends `plan_failed` / `no_approver_keys` before anyone is asked. | M5 |
 | A lost claim answer was not discussed. | The approval travels in the claim's answer and the daemon hands it out once, so a recipe claim whose answer is lost runs nothing and must be requested and approved again. (A trust or an apply in the same position is still carried out.) Accepted **(orchestrator)**. | M5 (B30) |
-| "With this, a daemon under someone else's control can refuse work or lose results, and nothing more." | **Not true as built, and the sentence above must not be relied on.** The check proves which bytes a listed device signed. It does not prove what the person was shown: the web approve page is served by the daemon, so a daemon under someone else's control can show one request while the key signs another, and one tap then runs a configured recipe with parameters of its choosing. The claim holds only when the approver reads the request in something the daemon does not serve (the app, once it handles recipes). Until then recipes should not be configured on a runner whose daemon is trusted less than the runner, and a hosted daemon should not serve them. **(review, high)** | M5 (B32, in front of B4) |
+| "With this, a daemon under someone else's control can refuse work or lose results, and nothing more." | **Not true as built, and the sentence above must not be relied on.** The check proves which bytes a listed device signed. It does not prove what the person was shown: the web approve page is served by the daemon, so a daemon under someone else's control can show one request while the key signs another, and one tap then runs a configured recipe with parameters of its choosing. The claim holds only when the approver reads the request in something the daemon does not serve (the app, from version 0.5.0, 2026-12-23). While a runner lists a device that approves on the web page, its recipes should not be configured beside a daemon trusted less than the runner, and a hosted daemon should not serve them. **(review, high)** | M5 (B32, in front of B4) |
 
 ### Lifecycle, limits and the ledger
 
@@ -593,7 +593,7 @@ Written 2026-12-23; the build plan's M9 evidence file has the detail.
   one recipe; since B74 it holds for every runner.
 - Not shown: a real Terraform binary, a physical hardware key or a phone
   as the approver, the daemon and the runner on two hosts.
-- The approver app: the web approve page is the approver for recipes
-  until the app shows and signs a recipe scope (B1).
+- The approver app was not part of this build. It shows and signs a recipe
+  scope from version 0.5.0, 2026-12-23 (B1).
 - The same runner-side check for `trust` and `apply` is still under
   [Later](#later) (B2).
