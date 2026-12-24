@@ -46,4 +46,4 @@ Updated: 2026-12-23T15:40-08:00
 - **A placeholder that was a real key.** [M9](M9.md): the example's approver key was forgeable; the runner still loads such a key. Plan backlog B70.
 - **What only a Linux run can show: closed.** [M9](M9.md): rows L1 to L32 of its evidence file; B15, B52 and B64 resolved. What it found: no `/bin` in the sandbox. What it did not show is plan backlog B73.
 - **What a stop does under the service unit: decided.** [M9](M9.md): `KillMode=mixed`, 15 minutes (B51), for the operator's review.
-- **A stop on a Terraform-only runner.** [M9](M9.md): ended at once, the apply `outcome_unknown`, under the old unit and the new. Plan backlog B74, recommended next.
+- **A stop on a Terraform-only runner.** [M9](M9.md): ended at once, the apply `outcome_unknown`, under the old unit and the new. Resolved 2026-12-23, after M9: every runner waits. Plan backlog B74.

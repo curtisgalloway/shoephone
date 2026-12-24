@@ -67,7 +67,9 @@ every milestone, and each milestone's evidence file says how it met them.
    unreachable or refuse cleanly.
 2. **Recipes are inert until configured.** With no `[recipes]` table in the
    daemon's configuration and none in the runner's, the daemon and the runner
-   behave as they did before this plan. Each milestone from M4 on has a test
+   behave as they did before this plan. (One exception, by the operator's
+   decision of 2026-12-23: a Terraform-only runner also waits at a stop,
+   B74.) Each milestone from M4 on has a test
    that says so.
 3. **Mixed versions work.** The daemon and the runner are upgraded at
    different times, in either order. From M4 on, a milestone that changes
@@ -492,7 +494,8 @@ The current obligations list.
 | B71 | Five tests in `tests/jobs.rs` fail when the suite is run as root: `an_undone_trust_sends_no_push`, `finish_trusted_save_failure_leaves_job_claimed_and_retry_succeeds`, `finish_trusted_with_broken_ledger_is_refused`, `rollback_without_a_previous_record_removes_the_file_entry` and `finish_trusted_with_failing_ledger_rolls_the_trust_back`. Each simulates a write failure with `chmod` (a 0555 directory or a 0000 file), which root is not held by. They pass as an ordinary user, which is how CI runs them. Make them skip as root and say so, or fail the write another way. | M9, the suite as root (evidence row L2) | open, optional: test-only |
 | B72 | When a source tree is refused (`source_tree_refused`: a symbolic link, or a file name the unpacker does not take), the runner's own log says only `git archive: signal: 9 (SIGKILL)` and the category. It does not say which entry was refused or why, so an operator cannot tell what to change in the repository. Name the entry and the reason in the runner's log (never in what the daemon is told). | M9, the Linux run (evidence row L25) | open, optional |
 | B73 | What M9's verification did not show. Terraform ran as a stand-in program on the test deployment, so a real Terraform binary has not been through the sandbox as it is since the `/bin` fix, nor through a stop under the unit's new settings. The approver was a software security key, and separately a browser's virtual one: no physical hardware key and no phone approved a recipe in this milestone. The daemon and the runner were on one host, with the relying party's origin on loopback. The refusal of a recipe user that resolves to root was shown for a user whose primary group is root's, not for a second name of uid 0. Each of these is for the first real deployment to show; `contrib/runner/README.md`'s Linux checks are the place to run them. | M9 | open: to be shown at the first real deployment |
-| B74 | A runner with no recipe configured does not handle the stop signal: a `systemctl stop`, a restart or a reboot ends it at once and its Terraform command with it, and an apply that was running is reported `outcome_unknown`, which leaves real state to be checked by hand. Measured 2026-12-23 with a Terraform stand-in that traps `SIGTERM`: a runner from before recipes under the old unit, the M9 runner under the old unit and the M9 runner under the new unit (`KillMode=mixed`) all did the same (0 s, no chance for Terraform to act on a signal). Only a runner with at least one recipe installs the handler and waits. Make the first signal wait for the Terraform step in progress on every runner, recipes or not. That changes what a runner with no `[recipes]` table does, which rollout rule 2 says must stay as it was, so the decision is the operator's. Until then the documents say: do not stop, restart or reboot a Terraform-only runner while an apply is running. | M9 review (M-F2, high; M-F13) and the measurement that followed | open, **recommended next**: the operator decides |
+| B74 | A runner with no recipe configured did not handle the stop signal: a `systemctl stop`, a restart or a reboot ended it at once and its Terraform command with it, and an apply that was running was reported `outcome_unknown`. Measured 2026-12-23. Now the first signal is handled on every runner: an apply in progress finishes and its result is sent, nothing new is claimed, and a job that was being planned is refused `plan_failed` / `runner_stopping`. This is an exception to rollout rule 2, by the operator's decision of 2026-12-23 ("start on B74"). | M9 review (M-F2, high; M-F13) and the measurement that followed | **resolved** 2026-12-23. On Linux as root, with the real binary, the real sandbox and a stand-in Terraform program (`tests/linux_root.rs`): `a_stop_waits_for_the_apply_in_progress_on_a_runner_with_no_recipe`, `a_second_signal_cuts_an_apply_off_and_the_next_start_reports_outcome_unknown`, `a_stop_during_init_refuses_the_job_and_runs_no_plan`, `a_stop_during_the_last_planning_command_asks_nobody`. 22 root tests and 747 others passed at `d234d5f`; the three `a_stop_` tests fail with the old behavior put back. Not tested: a signal that arrives while a poll is in flight and the poll brings an approved job (by reading only), and this build under systemd itself. |
+| B75 | A stop while a claim's answer is lost: the daemon has the claim, the runner's journal says `claimed`, nothing has run, and the job waits in `pending` for the next pass to find out. A signal then ends the loop first, and the next start reports the job `outcome_unknown` and marks the project's baseline uncertain, although nothing was applied. True of a killed runner before B74 too. `drain` could ask what became of such a claim and settle it. | B74 review | optional |
 
 ## Next session
 
@@ -512,12 +515,11 @@ Rewritten by the implementing session on 2026-12-23, at M9's close.
 - **Deployment:** the daemon and the CLI may be deployed from `main`. A
   runner built from M9 or later may be deployed; one built from M3 to M8
   should not be deployed for recipes. Installing the new systemd unit
-  changes how a stop behaves on a runner with a recipe (B51); a
-  Terraform-only runner is still ended at once by a stop (B74).
+  changes how a stop behaves (B51). A Terraform-only runner built from
+  M9 is still ended at once by a stop; one built after B74 waits for the
+  apply in progress.
 - What comes next, none of it a milestone of this plan:
-  1. **B74**: make the first signal wait for the Terraform step on every
-     runner. Recommended next; the operator decides, because it changes
-     rollout rule 2.
+  1. **B74**: done 2026-12-23, after this plan's last milestone.
   2. **B1**: the approver app shows and signs a recipe scope. Until then
      the web approve page is the approver for recipes, and B32 holds.
   3. **B5**: the estate's own recipes, vault and service account, in the
@@ -528,10 +530,10 @@ Rewritten by the implementing session on 2026-12-23, at M9's close.
   (B70); the closing review's method (two reviewers across the
   milestones, not the full swarm).
 - Remaining decisions, all the operator's: B17, B19, B22, B23, B24, B30,
-  B34, B41, B50, B60, B61, B62, B65, B66, B68, B70, B74.
+  B34, B41, B50, B60, B61, B62, B65, B66, B68, B70.
 - Current obligations: the [backlog](#backlog). B32 stands in front of
-  B4; B21, B31, B35, B42, B53, B67, B68, B69, B70, B71 and B72 are
-  optional.
+  B4; B21, B31, B35, B42, B53, B67, B68, B69, B70, B71, B72 and
+  B75 are optional.
 - Read first for any later work on recipes: `AGENTS.md` ("Recipe jobs",
   "Recipe rollout"); the design's "Changes during the build"; the M9
   evidence file.
