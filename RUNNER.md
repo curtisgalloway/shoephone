@@ -184,7 +184,8 @@ so a crash before `finish` is sent is re-sent at the next start.
   After `init` and again after `plan` the runner reads the job's status, and
   if the job is no longer being planned (killed, or past the daemon's
   planning timeout) it stops there, removes the job directory and plan copy,
-  and reports nothing. The daemon's `plan_timeout_minutes` (default 10)
+  and reports nothing. If the runner was told to stop meanwhile, it
+  stops there too, and refuses the job `plan_failed` / `runner_stopping`. The daemon's `plan_timeout_minutes` (default 10)
   covers everything from the request to the submit, so it must exceed the
   expected `init` plus `plan` time; it is independent of
   `terraform_timeout_minutes`, which limits each Terraform command on its
@@ -500,25 +501,27 @@ several recipes run at once, and a recipe runs beside a trust or an apply.
   a job once. While a recipe is running, or its result is not delivered
   yet, an answer from the daemon that names that job again (as new work,
   as approved, under any kind) is logged and nothing is done with it.
-- **Stopping.** A runner with recipes takes the first `SIGTERM` or `SIGINT`
-  as "stop": it takes no new work, waits for the recipes that are running,
-  each within its own `timeout_minutes`, sends their results and exits 0.
-  A second signal ends it at once. Whatever was still running then is found
-  in its journal at the next start and reported `outcome_unknown`; a result
-  that could not be sent is sent at the next start. A job that was
-  submitted and not yet claimed is dropped, as at any restart: if it is
-  approved later, the next start claims it and reports it failed with
-  nothing run. A runner with no recipes does not handle the signal and is
-  ended by it, as before: **its Terraform command ends with it, at once,
-  and an apply that was running is reported `outcome_unknown`, so do not
-  stop, restart or reboot a Terraform-only runner while an apply is
-  running.** Under systemd the shipped unit sends the first
+- **Stopping.** Every runner, with or without recipes, takes the first
+  `SIGTERM` or `SIGINT` as "stop" and logs that it was told to. It finishes
+  the apply (or trust) in progress and sends its result, takes no new
+  work, waits for the recipes that are running, each within its own
+  `timeout_minutes`, sends their results and exits 0. A plan in progress is
+  not finished, since a plan does not outlive the process and changes
+  nothing: it stops after the Terraform command it is in, and the job is
+  refused `plan_failed`, category `runner_stopping`, with nobody asked. The
+  agent files it again once the runner is back. A second signal ends the
+  runner at once, and its commands with it. Whatever was still running then
+  is found in its journal at the next start and reported
+  `outcome_unknown`; a result that could not be sent is sent at the next
+  start. A job that was submitted and not yet claimed is dropped, as at any
+  restart: if it is approved later, the next start claims it and reports it
+  failed with nothing run. Under systemd the shipped unit sends the first
   signal to the runner alone (`KillMode=mixed`) and waits up to
   `TimeoutStopSec` (15 minutes as shipped); to stop at once, start the
   stop with `systemctl stop --no-block shoephone-runner` and then send
   the second signal with `systemctl kill --kill-whom=main
   shoephone-runner` (`--kill-who` before systemd 252).
-  See the note on stopping in
+  See the notes on stopping in
   [Upgrading](#upgrading-a-runner-that-has-recipe-tables).
 
 - **The catalog.** At start, and whenever the answer to a poll carries the
@@ -829,20 +832,22 @@ What changes for a runner that is upgraded to it:
 - **A recipe request that was waiting for its approval across the
   upgrade** ends `recipe_failed` / `plan_lost` when it is approved, as
   after any restart.
-- **Stopping.** With recipes configured the runner no longer dies on the
-  first `SIGTERM`; it waits for running recipes (see
-  [Recipe jobs](#recipe-jobs)). If a Terraform step is in progress on the
-  loop when the signal arrives, that step is finished first. The service
+- **Stopping.** The runner no longer dies on the first `SIGTERM`; it
+  finishes an apply in progress and waits for running recipes (see
+  [Recipe jobs](#recipe-jobs)). Since 2026-12-24 this holds for a runner
+  with no recipe too; before, only a runner with a recipe waited, and one
+  without was ended at once with its apply, whatever the unit said. So the
+  stop that replaces an older Terraform-only runner still cuts an apply
+  off: upgrade it when none is running. The service
   unit in `contrib/systemd/` is set for this: `KillMode=mixed`, so that
   systemd signals the runner alone and not the commands, and
   `TimeoutStopSec=15min`. Measured on Linux (2026-12-23): under the unit
   as it was before (the default `KillMode`, 30 s) a `systemctl stop` ended
   a running recipe `recipe_failed` / `signal` and cut off a running apply,
   which was reported `outcome_unknown`; with `KillMode=mixed` the recipe
-  and the apply both finished and the stop took about 10 s. **On a runner
-  with a recipe configured this changes how a Terraform command is
-  stopped too**: it no longer gets the signal, so a stop waits for the
-  step in progress. Keep `TimeoutStopSec` longer than the longest recipe
+  and the apply both finished and the stop took about 10 s. **This changes
+  how a Terraform command is stopped too**: it no longer gets the signal,
+  so a stop waits for the command in progress. Keep `TimeoutStopSec` longer than the longest recipe
   `timeout_minutes` and the longest apply you expect
   (`terraform_timeout_minutes` is a cap on one command, 60 in the
   example, so raise `TimeoutStopSec` if an apply can take longer than 15
@@ -855,13 +860,6 @@ What changes for a runner that is upgraded to it:
   shipped unit: the runner was gone about 3 s after the stop began, and
   the recipe that had been running was reported `outcome_unknown` at the
   next start.
-  **A runner with no recipe configured is not changed by any of this.**
-  It does not handle the signal, so a stop ends it and its Terraform
-  command at once. Measured with a Terraform stand-in that traps
-  `SIGTERM`: a runner from before recipes under the old unit, this runner
-  under the old unit and this runner under the new one all did the same
-  (0 s, no chance for Terraform to act on a signal, the job
-  `outcome_unknown`). Only a runner with at least one recipe waits.
   If you installed the unit before this version, it still has the old
   settings until you copy the new file and run `systemctl daemon-reload`.
 - **Recipes now overlap, with no change to the configuration.** A runner
