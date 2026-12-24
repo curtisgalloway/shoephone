@@ -18,7 +18,7 @@
 //! Same shape as [`crate::job`]: a pure state machine with no I/O and no
 //! clock of its own. An attest request holds the gate's one slot from filing
 //! until its verdict, so the approver is never asked two questions at once,
-//! and it counts against the hourly cap like any other request. A decline or
+//! and it counts against the rate cap like any other request. A decline or
 //! a timeout costs the usual cooldown.
 
 use std::collections::{BTreeMap, BTreeSet};

@@ -57,9 +57,11 @@ pub struct Policy {
     pub cert_ttl: Duration,
     /// How long a request waits for a verdict before it times out.
     pub pending_ttl: Duration,
-    /// Requests accepted per rolling hour, for this approver, across every
-    /// requester.
-    pub max_requests_per_hour: usize,
+    /// Requests accepted in any [`Policy::rate_window`], for this approver,
+    /// across every requester.
+    pub max_requests: usize,
+    /// The rolling period that [`Policy::max_requests`] is counted over.
+    pub rate_window: Duration,
     /// The first cooldown after a decline or timeout; it doubles on each
     /// consecutive strike. See [`Gate::strike_at`].
     pub base_cooldown: Duration,
@@ -89,7 +91,8 @@ impl Default for Policy {
             max_window: Duration::from_secs(4 * 60 * 60),
             cert_ttl: Duration::from_secs(15 * 60),
             pending_ttl: Duration::from_secs(5 * 60),
-            max_requests_per_hour: 6,
+            max_requests: 6,
+            rate_window: Duration::from_secs(60 * 60),
             base_cooldown: Duration::from_secs(5 * 60),
             max_cooldown: Duration::from_secs(60 * 60),
             plan_timeout: Duration::from_secs(10 * 60),
@@ -242,7 +245,7 @@ pub enum Refusal {
     Busy,
     /// A recent decline or timeout; try again at `until`.
     Cooldown { until: SystemTime },
-    /// The hourly cap is spent; try again at `until`.
+    /// The rate cap is spent; try again at `until`.
     RateCapped { until: SystemTime },
     /// No pending request has that id (it was decided, or timed out).
     NoSuchRequest,
@@ -294,7 +297,7 @@ impl fmt::Display for Refusal {
                 write!(f, "cooling down after a decline until {}", unix(*until))
             }
             Refusal::RateCapped { until } => {
-                write!(f, "hourly request cap reached until {}", unix(*until))
+                write!(f, "request cap reached until {}", unix(*until))
             }
             Refusal::NoSuchRequest => write!(f, "no pending request with that id"),
             Refusal::NonceMismatch => write!(f, "signature does not cover this request's nonce"),
@@ -519,7 +522,7 @@ impl Grants {
     ///   longer hands out.
     /// - The gate's slot is kept only for the pending request that came
     ///   back. A Terraform job does not survive a restart, so a slot one
-    ///   held is freed; its acceptance still counts against the hourly cap.
+    ///   held is freed; its acceptance still counts against the rate cap.
     ///
     /// Expiry needs no rule here: the next call ticks, which closes windows
     /// that ended and times out a request that waited too long, with the
@@ -898,7 +901,7 @@ impl Grants {
             self.gate.strike_at(expired_at, &self.policy);
         }
         self.windows.retain(|w| w.scope.ends_at > now);
-        self.gate.tick(now);
+        self.gate.tick(now, &self.policy);
         now
     }
 
@@ -959,7 +962,6 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gate::HOUR;
 
     const KEY: &str =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampl session";
@@ -977,6 +979,8 @@ mod tests {
             }
         }
     }
+
+    const HOUR: Duration = Duration::from_secs(60 * 60);
 
     fn t(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(1_800_000_000 + secs)
@@ -1649,7 +1653,7 @@ mod tests {
     }
 
     #[test]
-    fn the_hourly_cap_counts_every_requester_together() {
+    fn the_rate_cap_counts_every_requester_together() {
         let mut g = grants();
         for i in 0..6u64 {
             let now = t(i * 60);
@@ -2068,7 +2072,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_keeps_the_cooldown_and_the_hourly_count() {
+    fn restore_keeps_the_cooldown_and_the_request_count() {
         let mut facts = LedgerFacts::default();
         let mut before = grants();
         let p = pending_request(&mut before, t(0));
@@ -2116,7 +2120,7 @@ mod tests {
         assert_eq!(
             after.snapshot().gate.accepted.len(),
             1,
-            "the job's acceptance still counts against the hourly cap"
+            "the job's acceptance still counts against the rate cap"
         );
     }
 

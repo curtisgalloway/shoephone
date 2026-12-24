@@ -687,7 +687,7 @@ impl Jobs {
             return Err(Refusal::NoReason);
         }
         self.admission(class, policy, project)?;
-        gate.tick(now);
+        gate.tick(now, policy);
         gate.admit(now, policy, Occupant::Job(id))?;
         let job = Job {
             id,
@@ -2472,13 +2472,13 @@ mod tests {
     fn precheck_sees_the_rate_cap() {
         let mut r = Rig::new();
         let p = r.policy.clone();
-        for i in 0..p.max_requests_per_hour {
+        for i in 0..p.max_requests {
             let at = t(i as u64);
             r.request(at, i as u64 + 1, trust_kind()).unwrap();
             r.jobs.kill(at, &mut r.gate, &p, "web").unwrap();
             r.gate.cooldown_until = None;
         }
-        let now = t(p.max_requests_per_hour as u64);
+        let now = t(p.max_requests as u64);
         assert!(matches!(
             r.jobs.precheck(now, &r.gate, &p, "web"),
             Err(Refusal::RateCapped { .. })

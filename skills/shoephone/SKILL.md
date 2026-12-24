@@ -83,7 +83,7 @@ Do not relax these in code. Each closes a hole a review found.
   `allow_synced_credentials = true` is a stopgap; the daemon lists every such
   device at startup.
 - **Limits are enforced by the server and never keyed on anything the
-  requester chooses.** 6 accepted requests per rolling hour per approver; one
+  requester chooses.** 6 accepted requests per rolling hour per approver by default; one
   pending request at a time; a decline costs 5 minutes, doubling per repeat
   up to 60.
 
@@ -127,7 +127,7 @@ Five things that trip agents, in the order they come up:
    needs admin on that host, roughly what you will run. A request without one
    is refused before anyone is asked.
 2. **Exit 12 is a verdict, not a failure.** Declined or timed out; do not
-   retry. Exit 11: no window yet. Exit 23: cooldown or hourly cap. Exit 20:
+   retry. Exit 11: no window yet. Exit 23: cooldown or rate cap. Exit 20:
    another request is pending. Exit 22: outcome unknown, so run `status`
    first.
 3. **One host per request.** A window covers one host and one key.

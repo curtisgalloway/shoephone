@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Curtis Galloway
 // SPDX-License-Identifier: Apache-2.0
 //! The rules every kind of request shares: one request awaiting a verdict at
-//! a time, a rolling hourly cap, and a cooldown that grows with each request
+//! a time, a cap on requests per rolling period, and a cooldown that grows with each request
 //! that ends without approval.
 //!
 //! SSH grants and Terraform jobs both pass through one [`Gate`], so a job
@@ -10,13 +10,11 @@
 //! own: every method takes the time it should act as of.
 
 use std::collections::VecDeque;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
 use crate::grant::{Policy, Refusal};
-
-pub(crate) const HOUR: Duration = Duration::from_secs(60 * 60);
 
 /// What holds the gate's single slot: a request awaiting a verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,7 +31,8 @@ pub enum Occupant {
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Gate {
     occupant: Option<Occupant>,
-    /// Times of accepted requests in the last hour, oldest first.
+    /// Times of accepted requests in the last [`Policy::rate_window`],
+    /// oldest first.
     pub(crate) accepted: VecDeque<SystemTime>,
     pub(crate) cooldown_until: Option<SystemTime>,
     /// Consecutive requests that ended without approval.
@@ -46,7 +45,7 @@ impl Gate {
     }
 
     /// Let a request in, or say why not. Checks, in this order, that the slot
-    /// is free, that no cooldown is running, and that the hourly cap is not
+    /// is free, that no cooldown is running, and that the rate cap is not
     /// spent. On success the acceptance counts against the cap and
     /// `occupant` holds the slot until [`Gate::release`].
     pub fn admit(
@@ -61,10 +60,10 @@ impl Gate {
         if let Some(until) = self.cooldown_until.filter(|u| *u > now) {
             return Err(Refusal::Cooldown { until });
         }
-        if self.accepted.len() >= policy.max_requests_per_hour {
+        if self.accepted.len() >= policy.max_requests {
             let oldest = self.accepted.front().copied().unwrap_or(now);
             return Err(Refusal::RateCapped {
-                until: oldest + HOUR,
+                until: oldest + policy.rate_window,
             });
         }
         self.accepted.push_back(now);
@@ -81,11 +80,14 @@ impl Gate {
         if let Some(until) = self.cooldown_until.filter(|u| *u > now) {
             return Err(Refusal::Cooldown { until });
         }
-        let mut live = self.accepted.iter().filter(|t| **t + HOUR > now);
-        if live.clone().count() >= policy.max_requests_per_hour {
+        let mut live = self
+            .accepted
+            .iter()
+            .filter(|t| **t + policy.rate_window > now);
+        if live.clone().count() >= policy.max_requests {
             let oldest = live.next().copied().unwrap_or(now);
             return Err(Refusal::RateCapped {
-                until: oldest + HOUR,
+                until: oldest + policy.rate_window,
             });
         }
         Ok(())
@@ -138,9 +140,13 @@ impl Gate {
         self.cooldown_until = None;
     }
 
-    /// Forget accepted requests older than an hour.
-    pub fn tick(&mut self, now: SystemTime) {
-        while self.accepted.front().is_some_and(|t| *t + HOUR <= now) {
+    /// Forget accepted requests older than [`Policy::rate_window`].
+    pub fn tick(&mut self, now: SystemTime, policy: &Policy) {
+        while self
+            .accepted
+            .front()
+            .is_some_and(|t| *t + policy.rate_window <= now)
+        {
             self.accepted.pop_front();
         }
     }
@@ -149,7 +155,7 @@ impl Gate {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::time::UNIX_EPOCH;
+    use std::time::{Duration, UNIX_EPOCH};
 
     use super::*;
     use crate::grant::{Entropy, Grants};
@@ -230,7 +236,7 @@ mod tests {
     }
 
     #[test]
-    fn the_hourly_cap_counts_every_occupant_together() {
+    fn the_rate_cap_counts_every_occupant_together() {
         let p = Policy::default();
         let mut gate = Gate::new();
         for i in 0..6u64 {
@@ -246,8 +252,36 @@ mod tests {
             gate.admit(t(400), &p, Occupant::Job(7)),
             Err(Refusal::RateCapped { until: t(3600) })
         );
-        gate.tick(t(3600));
+        gate.tick(t(3600), &p);
         assert!(gate.admit(t(3600), &p, Occupant::Job(7)).is_ok());
+    }
+
+    #[test]
+    fn the_rate_cap_is_over_the_policys_own_period() {
+        let p = Policy {
+            rate_window: 30 * MIN,
+            ..Policy::default()
+        };
+        let mut gate = Gate::new();
+        for i in 0..6u64 {
+            gate.admit(t(i * 60), &p, Occupant::Ssh(i)).unwrap();
+            gate.release(Occupant::Ssh(i));
+        }
+        let capped = Err(Refusal::RateCapped { until: t(1800) });
+        for now in [400, 1799] {
+            gate.tick(t(now), &p);
+            assert_eq!(gate.check(t(now), &p), capped);
+            assert_eq!(gate.admit(t(now), &p, Occupant::Ssh(6)), capped);
+        }
+        // The first one is 30 minutes old: room for one, not for six.
+        assert_eq!(gate.check(t(1800), &p), Ok(()), "before the tick too");
+        gate.tick(t(1800), &p);
+        gate.admit(t(1800), &p, Occupant::Ssh(6)).unwrap();
+        gate.release(Occupant::Ssh(6));
+        assert_eq!(
+            gate.admit(t(1801), &p, Occupant::Ssh(7)),
+            Err(Refusal::RateCapped { until: t(1860) })
+        );
     }
 
     #[test]
