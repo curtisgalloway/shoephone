@@ -32,7 +32,8 @@
 //! which every one of those users must be able to reach, and one test also
 //! writes a directory of its own under `/usr/local/lib`. Both are removed.
 //!
-//! Terraform's path is not exercised here: no test host has a `terraform`.
+//! No test host has a `terraform`. The tests of a stop during a Terraform
+//! step use a stand-in script, through the real sandbox.
 #![cfg(target_os = "linux")]
 
 mod common;
@@ -48,7 +49,11 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
+use shoephone::api::{ApplyBody, TrustBody};
+use shoephone::client::Client;
 use shoephone::runner::approval::public_key_text;
 use shoephone::runner::config::{ApprovalConfig, ApproverConfig, RecipeConfig, RunnerConfig};
 use shoephone::runner::exec;
@@ -375,6 +380,17 @@ impl Fx {
         users: &Users,
         recipes: impl FnOnce(&Path) -> Vec<(&'static str, String)>,
     ) -> Fx {
+        Fx::with_projects(name, users, &[], recipes).await
+    }
+
+    /// [`Fx::new`], with a daemon that also has `projects`: names, each
+    /// with its runner.
+    async fn with_projects(
+        name: &str,
+        users: &Users,
+        projects: &[(&str, &str)],
+        recipes: impl FnOnce(&Path) -> Vec<(&'static str, String)>,
+    ) -> Fx {
         let (tmp, root) = scratch_root(name);
         let tables = recipes(&root);
         let key = runner_key();
@@ -385,7 +401,7 @@ impl Fx {
             .unwrap()
             .write_openssh_file(&ca_key)
             .unwrap();
-        let mut config = test_config(&daemon_dir, &ca_key, None, &[], &[("r1", &key)]);
+        let mut config = test_config(&daemon_dir, &ca_key, None, projects, &[("r1", &key)]);
         for (recipe, _) in &tables {
             config.recipes.insert(
                 recipe.to_string(),
@@ -1359,7 +1375,11 @@ struct Binary {
 
 impl Binary {
     fn start(config: &Path) -> Binary {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_shoephone-runner"))
+        Binary::start_from(Path::new(env!("CARGO_BIN_EXE_shoephone-runner")), config)
+    }
+
+    fn start_from(program: &Path, config: &Path) -> Binary {
+        let mut child = Command::new(program)
             .env("SHOEPHONE_RUNNER_ALLOW_TEST_HOOKS", "1")
             .args(["--config".as_ref(), config.as_os_str()])
             .arg("run")
@@ -1526,4 +1546,232 @@ async fn a_second_signal_exits_at_once_and_the_next_start_reports_outcome_unknow
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(st["result"], "outcome_unknown", "{st}: {}", again.said());
+}
+
+// ---------------------------------------------------------------------
+// Signals during a Terraform step, on a runner with no recipe
+
+/// A script that takes Terraform's place. In subcommand `hold` it makes the
+/// file `holding` in the job directory, waits for a file `release` there,
+/// and then makes `finished`.
+fn stand_in_terraform(root: &Path, hold: &str) -> PathBuf {
+    let body = format!(
+        "sub= out=\n\
+         for a in \"$@\"; do\n\
+         \x20 case \"$a\" in\n\
+         \x20   -out=*) out=${{a#-out=}} ;;\n\
+         \x20   init|plan|show|apply) sub=$a ;;\n\
+         \x20 esac\n\
+         done\n\
+         echo \"stand-in: $sub\" >&2\n\
+         if [ \"$sub\" = {hold} ]; then\n\
+         \x20 : > holding\n\
+         \x20 while [ ! -e release ]; do sleep 0.1; done\n\
+         \x20 : > finished\n\
+         fi\n\
+         case \"$sub\" in\n\
+         \x20 plan) echo plan > \"$out\" ;;\n\
+         \x20 show) echo '{{\"resource_changes\":[{{\"address\":\"null_resource.c\",\"change\":{{\"actions\":[\"create\"]}}}}]}}' ;;\n\
+         \x20 apply) echo '{{\"type\":\"apply_complete\"}}' ;;\n\
+         esac\n"
+    );
+    install_tool(root, "terraform", &body)
+}
+
+/// A gzip tar of a small module with a schema and no variables.
+fn module_archive() -> String {
+    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut tar = tar::Builder::new(gz);
+    for (path, text) in [
+        (
+            "infra/main.tf",
+            "variable \"region\" {}\nresource \"null_resource\" \"c\" {}\n",
+        ),
+        (
+            "infra/shoephone-schema.toml",
+            "[variables.region]\ntype = \"string\"\npattern = \"[a-z]+\"\n",
+        ),
+    ] {
+        let mut h = tar::Header::new_gnu();
+        h.set_size(text.len() as u64);
+        h.set_mode(0o644);
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_cksum();
+        tar.append_data(&mut h, path, text.as_bytes()).unwrap();
+    }
+    STANDARD.encode(tar.into_inner().unwrap().finish().unwrap())
+}
+
+/// A runner with one Terraform project and no recipe, under the real
+/// binary, whose apply job is being held in Terraform subcommand `hold`.
+struct HeldTerraform {
+    fx: Fx,
+    program: PathBuf,
+    config: PathBuf,
+    binary: Binary,
+    id: u64,
+}
+
+impl HeldTerraform {
+    async fn start(name: &str, hold: &str) -> HeldTerraform {
+        let users = require();
+        let fx = Fx::with_projects(name, &users, &[("web", "r1")], |_| Vec::new()).await;
+        let terraform = stand_in_terraform(&fx.root, hold);
+        make_dir(&fx.cfg.plugin_dir, 0o755);
+        // The runner starts itself again as the review user, who may not be
+        // able to reach the build directory.
+        let program = fx.root.join("shoephone-runner");
+        std::fs::copy(env!("CARGO_BIN_EXE_shoephone-runner"), &program).unwrap();
+        set_mode(&program, 0o755);
+        let quoted = |p: &Path| format!("{:?}", p.display().to_string());
+        let text = format!(
+            "name = \"r1\"\ndaemon = {:?}\nkey = {}\nstate_dir = {}\nlog_dir = {}\n\
+             terraform = {}\nplugin_dir = {}\nbwrap = \"/usr/bin/bwrap\"\n\
+             review_user = {:?}\nterraform_user = {:?}\nsecret_command = [\"/usr/bin/false\"]\n\
+             terraform_timeout_minutes = 1\n\
+             [projects.web]\npath = \"infra\"\nterraform_version = \"1.9.8\"\n\
+             schema_file = \"shoephone-schema.toml\"\n",
+            fx.base,
+            quoted(&fx.cfg.key),
+            quoted(&fx.cfg.state_dir),
+            quoted(&fx.cfg.log_dir),
+            quoted(&terraform),
+            quoted(&fx.cfg.plugin_dir),
+            users.review.name,
+            users.terraform.name,
+        );
+        let config = fx.root.join("runner.toml");
+        put(&config, text.as_bytes(), 0o600);
+        assert!(RunnerConfig::from_file(&config).unwrap().recipes.is_empty());
+        let binary = Binary::start_from(&program, &config);
+        let mut held = HeldTerraform {
+            fx,
+            program,
+            config,
+            binary,
+            id: 0,
+        };
+
+        let client = Client::new(&held.fx.base);
+        let trust = TrustBody {
+            project: "web".into(),
+            archive: module_archive(),
+            reason: "Linux signal test".into(),
+            requester: "test".into(),
+            context: None,
+        };
+        let trust = blocking(move || client.trust(&trust)).await.unwrap().id;
+        held.until(trust, "state", "waiting").await;
+        held.fx.approve(trust).await;
+        held.until(trust, "result", "trusted").await;
+
+        let client = Client::new(&held.fx.base);
+        let apply = ApplyBody {
+            project: "web".into(),
+            manifest: r#"{"region":"west"}"#.into(),
+            allow_destroy: false,
+            reason: "Linux signal test".into(),
+            requester: "test".into(),
+            context: None,
+        };
+        held.id = blocking(move || client.apply(&apply)).await.unwrap().id;
+        if hold == "apply" {
+            held.until(held.id, "state", "waiting").await;
+            held.fx.approve(held.id).await;
+        }
+        let holding = held.file("holding");
+        wait_for("Terraform to be held", Duration::from_secs(20), || {
+            holding.exists()
+        })
+        .await;
+        held
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.fx.job_dir(self.id).join(name)
+    }
+
+    /// Waits until job `id`'s status has `value` at `field`.
+    async fn until(&self, id: u64, field: &str, value: &str) -> Value {
+        let mut st = Value::Null;
+        for _ in 0..200 {
+            st = self.fx.status(id).await;
+            if st[field] == value {
+                return st;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!(
+            "job {id} never had {field} {value:?}: {st}\n{}",
+            self.binary.said()
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root on Linux with bwrap, git, and the test users"]
+async fn a_stop_waits_for_the_apply_in_progress_on_a_runner_with_no_recipe() {
+    let mut held = HeldTerraform::start("tf-first", "apply").await;
+    // Said while the apply is still running, not after it.
+    held.binary.terminate_and_hear("told to stop").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(held.binary.child.try_wait().unwrap().is_none(), "it waits");
+    assert!(!held.file("finished").exists());
+    put(&held.file("release"), b"", 0o644);
+    let code = held.binary.ended(Duration::from_secs(20)).await;
+    assert_eq!(code, Some(0), "{}", held.binary.said());
+    // Delivered by the process that was stopped: no other has started.
+    let st = held.fx.status(held.id).await;
+    assert_eq!(st["result"], "applied", "{st}: {}", held.binary.said());
+    held.fx.assert_no_job_dirs();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root on Linux with bwrap, git, and the test users"]
+async fn a_second_signal_cuts_an_apply_off_and_the_next_start_reports_outcome_unknown() {
+    let mut held = HeldTerraform::start("tf-second", "apply").await;
+    held.binary.terminate_and_hear("told to stop").await;
+    held.binary
+        .terminate_and_hear("a second signal: exiting now")
+        .await;
+    let code = held.binary.ended(Duration::from_secs(10)).await;
+    assert_eq!(code, Some(128 + libc::SIGTERM), "{}", held.binary.said());
+    // Terraform died with the runner: released, it does not go on.
+    put(&held.file("release"), b"", 0o644);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!held.file("finished").exists());
+    assert_ne!(held.fx.status(held.id).await["state"], "done");
+    held.binary = Binary::start_from(&held.program, &held.config);
+    held.until(held.id, "result", "outcome_unknown").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root on Linux with bwrap, git, and the test users"]
+async fn a_stop_during_init_refuses_the_job_and_runs_no_plan() {
+    let log = stopped_while_planning("init").await;
+    assert!(log.contains("stand-in: init"), "{log}");
+    assert!(!log.contains("stand-in: plan"), "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root on Linux with bwrap, git, and the test users"]
+async fn a_stop_during_the_last_planning_command_asks_nobody() {
+    let log = stopped_while_planning("show").await;
+    assert!(log.contains("stand-in: show"), "{log}");
+}
+
+/// Stops a runner whose job is held in Terraform subcommand `hold`, before
+/// anyone was asked: the job must be refused, with nothing left behind.
+/// Returns the job's log.
+async fn stopped_while_planning(hold: &str) -> String {
+    let mut held = HeldTerraform::start(&format!("tf-{hold}"), hold).await;
+    held.binary.terminate_and_hear("told to stop").await;
+    put(&held.file("release"), b"", 0o644);
+    let code = held.binary.ended(Duration::from_secs(20)).await;
+    assert_eq!(code, Some(0), "{}", held.binary.said());
+    let st = held.fx.status(held.id).await;
+    assert_eq!(st["result"], "plan_failed", "{st}");
+    assert_eq!(st["failure"]["category"], "runner_stopping", "{st}");
+    held.fx.assert_no_job_dirs();
+    held.fx.log("web", held.id)
 }

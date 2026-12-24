@@ -2,16 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `shoephone-runner run` and a termination signal, with the real binary.
 //!
-//! A runner with recipes takes the first `SIGTERM` as "stop": it finishes
-//! and exits 0. A runner with no recipes installs no handler and is ended
-//! by the signal, as it always was. The daemon these runners are pointed at
-//! does not exist, so each is in its poll loop, backing off.
+//! Every runner takes the first `SIGTERM` as "stop": it finishes and exits
+//! 0, whether or not it has a recipe. The daemon these runners are pointed
+//! at does not exist, so each is in its poll loop, backing off.
 //!
-//! Not run here: a second signal while a recipe is running. That needs a
-//! recipe running under the real binary, which needs the sandbox.
+//! Not run here: a signal while an apply or a recipe is running. That needs
+//! one running under the real binary, which needs the sandbox:
+//! `tests/linux_root.rs`.
 
 use std::io::{BufRead, BufReader};
-use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -156,12 +155,17 @@ fn a_planted_recipe_name_cannot_start_a_log_line_and_open_records_are_said_at_a_
 }
 
 #[test]
-fn a_runner_with_no_recipes_is_ended_by_the_signal_as_before() {
-    // Rollout rule 2: no handler is installed, so the system's own action
-    // for the signal is what happens, as before this change.
+fn a_runner_with_no_recipes_stops_cleanly_on_the_first_signal_too() {
     let dir = tempfile::tempdir().unwrap();
     let (status, said) = run_then_terminate(&config(dir.path(), ""));
-    assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}: {said}");
-    assert_eq!(status.code(), None);
-    assert!(!said.contains("stopping"), "{said}");
+    assert_eq!(status.code(), Some(0), "{status:?}: {said}");
+    // Said by the handler itself, before the loop gets to its own line.
+    let told = said.find("told to stop: the job step in progress is finished first");
+    let stopping = said.find("stopping on a signal");
+    assert!(told.is_some() && told < stopping, "{said}");
+    assert!(
+        said.trim_end().ends_with("shoephone-runner: stopped"),
+        "{said}"
+    );
+    assert!(!said.contains("WARNING"), "{said}");
 }

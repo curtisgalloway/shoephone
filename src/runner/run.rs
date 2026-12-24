@@ -1845,6 +1845,11 @@ impl Runner {
         self.collect();
         self.deliver()?;
         self.settle_orphans()?;
+        // A request can take a while, and a termination signal can arrive
+        // during any of them. Nothing is claimed or asked for after it.
+        if signal::seen() {
+            return Ok(());
+        }
         self.claim_deferred()?;
         let job = self.client.poll().map_err(|e| format!("poll: {e}"))?;
         if self.client.take_catalog_wanted() {
@@ -1860,6 +1865,17 @@ impl Runner {
         // every other job this runner submitted is asked, not assumed.
         let others = self.check_pending(job.as_ref().map(|j| j.id));
         let acted = match job {
+            Some(j) if j.state == "approved" && signal::seen() => {
+                // Not claimed, so nothing starts that the stop would have
+                // to wait for. The next start claims it and fails it
+                // `plan_lost`, like any approval it has no plan for.
+                eprintln!(
+                    "shoephone-runner: job {} is approved, but this runner was told to stop; not \
+                     claimed",
+                    j.id
+                );
+                Ok(())
+            }
             Some(j) if j.state == "approved" => self.on_approved(j),
             Some(j) => {
                 // Handed out as new work again: what was planned for it
@@ -2288,6 +2304,9 @@ impl Runner {
         if self.busy(j.id) {
             return Ok(());
         }
+        if signal::seen() {
+            return self.refuse(&j, "plan_failed", failure("runner_stopping"));
+        }
         if self.pending.len() >= MAX_PENDING {
             // More submitted jobs than a daemon that keeps its own rules can have open.
             eprintln!(
@@ -2306,6 +2325,15 @@ impl Runner {
             "apply" => self.plan_apply(&j, &job_dir),
             "recipe" => self.plan_recipe(&j, &job_dir),
             _ => Err(refused("unknown_kind")),
+        };
+        // A plan does not outlive this process. Told to stop, the runner
+        // says so now, rather than have a person asked to approve a job
+        // that could only end `plan_lost`.
+        let planned = match planned {
+            Ok(_) | Err(Stop::Cancelled) if signal::seen() => {
+                Err(plan_failed(failure("runner_stopping")))
+            }
+            other => other,
         };
         let (work, scope, display) = match planned {
             Ok(x) => x,
@@ -2634,6 +2662,9 @@ impl Runner {
         exec::hand_over(job_dir, owner).map_err(plan_failed)?;
         let context = exec::context_digest(&self.cfg, pcfg).map_err(plan_failed)?;
         let resolved = exec::resolve(&self.cfg, pcfg).map_err(plan_failed)?;
+        if signal::seen() {
+            return Err(Stop::Cancelled);
+        }
         let job = exec::Job {
             project: &j.project,
             id: j.id,
@@ -2645,11 +2676,15 @@ impl Runner {
         // status is read again, so a kill or the daemon's planning timeout
         // stops the plan instead of running it to the end. A status that
         // cannot be read lets planning go on; the submit is refused anyway
-        // if the job is over.
-        let mut still_wanted = || match self.client.job(j.id) {
-            Ok(Some(st)) => st.state == "working",
-            Ok(None) => false,
-            Err(_) => true,
+        // if the job is over. A termination signal stops it too: a plan
+        // changes nothing, so there is no need to wait for the rest of it.
+        let mut still_wanted = || {
+            !signal::seen()
+                && match self.client.job(j.id) {
+                    Ok(Some(st)) => st.state == "working",
+                    Ok(None) => false,
+                    Err(_) => true,
+                }
         };
         let planned = exec::plan_checked(&self.cfg, &job, &canonical, &resolved, &mut still_wanted);
         drop(resolved);
@@ -3316,15 +3351,10 @@ impl RecipeCtx {
     }
 }
 
-/// Waits `delay` between passes. On a runner with recipes (`watch`) the
-/// wait ends early when a termination signal has arrived or a worker has
-/// ended, so a result is sent without waiting out the interval; a runner
-/// without recipes sleeps the whole time, as it always did.
-fn pause(runner: &Runner, watch: bool, delay: Duration) {
-    if !watch {
-        std::thread::sleep(delay);
-        return;
-    }
+/// Waits `delay` between passes. The wait ends early when a termination
+/// signal has arrived, or when a recipe's worker has ended, so that its
+/// result is sent without waiting out the interval.
+fn pause(runner: &Runner, delay: Duration) {
     let until = Instant::now() + delay;
     loop {
         let left = until.saturating_duration_since(Instant::now());
@@ -3349,17 +3379,14 @@ fn warn_of_open_recipe_jobs(runner: &Runner) {
     }
 }
 
-/// `shoephone-runner run`. A runner with no recipes returns only when it
-/// cannot start. A runner with recipes also returns after a termination
-/// signal (`SIGTERM` or `SIGINT`): it stops taking work, waits for the
-/// recipes that are running, each within its own timeout, sends their
-/// results and exits 0. A second signal ends the process at once (see
-/// [`signal`]); whatever was still running is reported as an unknown outcome
-/// at the next start, from its journal.
+/// `shoephone-runner run`. Returns when it cannot start, or after a
+/// termination signal (`SIGTERM` or `SIGINT`): it finishes the job step the
+/// loop is in (a Terraform apply runs to its end, and its result is sent),
+/// stops taking work, waits for the recipes that are running, each within
+/// its own timeout, sends their results and exits 0. A second signal ends
+/// the process at once (see [`signal`]); whatever was still running is
+/// reported as an unknown outcome at the next start, from its journal.
 pub fn run(cfg: RunnerConfig) -> ExitCode {
-    // Only a runner with recipes has worker threads to wait for. One
-    // without keeps the system's own action for a signal.
-    let watch = !cfg.recipes.is_empty();
     let mut runner = match Runner::new(cfg) {
         Ok(r) => r,
         Err(e) => {
@@ -3367,10 +3394,7 @@ pub fn run(cfg: RunnerConfig) -> ExitCode {
             return Status::Precondition.into();
         }
     };
-    if watch {
-        signal::install();
-    }
-    let stopping = || watch && signal::seen();
+    signal::install();
     let mut delay = POLL_INTERVAL;
     loop {
         match runner.startup() {
@@ -3381,8 +3405,8 @@ pub fn run(cfg: RunnerConfig) -> ExitCode {
             }
             Err(StartupError::Retry(e)) => {
                 eprintln!("shoephone-runner: {e}; retrying in {}s", delay.as_secs());
-                pause(&runner, watch, delay);
-                if stopping() {
+                pause(&runner, delay);
+                if signal::seen() {
                     // Nothing is running yet; what is unreported stays in
                     // its journal for the next start.
                     warn_of_open_recipe_jobs(&runner);
@@ -3394,7 +3418,7 @@ pub fn run(cfg: RunnerConfig) -> ExitCode {
         }
     }
     delay = POLL_INTERVAL;
-    while !stopping() {
+    while !signal::seen() {
         match runner.step() {
             Ok(()) => delay = POLL_INTERVAL,
             Err(e) => {
@@ -3402,7 +3426,7 @@ pub fn run(cfg: RunnerConfig) -> ExitCode {
                 eprintln!("shoephone-runner: {e}; next poll in {}s", delay.as_secs());
             }
         }
-        pause(&runner, watch, delay);
+        pause(&runner, delay);
     }
     eprintln!(
         "shoephone-runner: stopping on a signal: no new work is taken; waiting for {} running \

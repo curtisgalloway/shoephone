@@ -206,35 +206,35 @@ journalctl -u shoephone-runner -f
 Startup prints sandbox warnings on stderr; fix every one. Keep
 `ReadWritePaths=` in the unit equal to `state_dir` and `log_dir`.
 
-Read the unit's comment on stopping. It depends on whether the runner
-has any recipe configured.
+Read the unit's comment on stopping. As shipped (`KillMode=mixed`,
+`TimeoutStopSec=15min`) a stop signals the runner alone, which finishes the
+apply in progress and any running recipes before it exits, so
+`systemctl stop`, `restart` and a reboot can take up to that long. A plan
+is not waited for: it stops after the Terraform command it is in, and the
+job is refused `plan_failed` / `runner_stopping`. Keep `TimeoutStopSec`
+longer than your longest recipe `timeout_minutes` and the longest apply you
+expect; `terraform_timeout_minutes` (60 in the example) is only a cap on
+one Terraform command, so raise `TimeoutStopSec` if an apply here can take
+longer than 15 minutes. If the runner host is a virtual machine, its
+hypervisor has a shutdown limit of its own, often a minute or two, after
+which it cuts the power: stop the service first when an apply is running.
 
-- **No recipe configured (Terraform only):** the runner does not handle
-  the stop signal. A stop ends it at once and its Terraform command with
-  it, whatever the unit's `KillMode` says, and an apply that was running
-  is reported `outcome_unknown`. This is how the runner behaved before
-  recipes, and the shipped unit does not change it (measured: 0 s, the
-  same with the old unit and the new). **Do not stop, restart or reboot
-  such a runner while an apply is running.**
-- **At least one recipe configured:** as shipped (`KillMode=mixed`,
-  `TimeoutStopSec=15min`) a stop signals the runner alone, which finishes
-  the Terraform step in progress and any running recipes before it
-  exits, so `systemctl stop`, `restart` and a reboot can take up to that
-  long. Keep `TimeoutStopSec` longer than your longest recipe
-  `timeout_minutes` and the longest apply you expect;
-  `terraform_timeout_minutes` (60 in the example) is only a cap on one
-  Terraform command, so raise `TimeoutStopSec` if an apply here can take
-  longer than 15 minutes. To stop at once, start the stop without
-  waiting and then send the runner its second signal:
+To stop at once, start the stop without waiting and then send the runner
+its second signal:
 
-  ```bash
-  systemctl stop --no-block shoephone-runner
-  systemctl kill --kill-whom=main shoephone-runner
-  ```
+```bash
+systemctl stop --no-block shoephone-runner
+systemctl kill --kill-whom=main shoephone-runner
+```
 
-  The first command is the first signal; the second alone would only
-  begin the wait. systemd before 252 spells the option `--kill-who`.
-  What was running is reported `outcome_unknown` at the next start.
+The first command is the first signal; the second alone would only begin
+the wait. systemd before 252 spells the option `--kill-who`. What was
+running is reported `outcome_unknown` at the next start.
+
+**A runner built before 2026-12-24 with no recipe configured does not
+wait.** A stop ends it and its Terraform command at once, so do not stop,
+restart or reboot it while an apply is running, the stop that upgrades it
+included.
 
 ## 10. First trust of a project
 

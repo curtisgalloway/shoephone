@@ -530,7 +530,7 @@ already reviews trust archives.
 | "The runner therefore runs each claimed job in its own worker." | A claimed recipe runs on a thread of its own; a trust and an apply stay on the loop's thread, one at a time. Only the loop's thread talks to the daemon. A worker that panics fails its own job only. | M7 |
 | "Its journal already records every claim." | A project's journal is unchanged. A recipe job's journal and nonce record are a directory of its own, `state_dir/recipes/<name>/jobs/<job>/`, removed when the job is over. (M4b first kept one journal per recipe; a runner still reads that older file at start.) | M4b, M7 |
 | Nothing about what the runner assumes of the daemon. | The loop assumes nothing about what a poll answers: every submitted job is kept until the daemon says it is over (at most 16), a job that is running or whose result is undelivered is never acted on again whatever the daemon names, and an approval whose kind does not fit its name is claimed and failed at once. | M7 (B8) |
-| Nothing about stopping the runner. | A runner with recipes takes the first `SIGTERM` or `SIGINT` as "take no new work and wait for running recipes", and warns at the stop when recipe job records are still open; a second signal ends it, and what was running is reported `outcome_unknown` at the next start. The shipped systemd unit was changed in M9 to signal the runner alone (`KillMode=mixed`, 15 minutes), so the wait happens under it, for a Terraform step as well. A runner with no recipe configured still does not handle the signal and is ended at once, mid-apply (the plan's backlog B74). **(orchestrator)** | M7, M9 (B51) |
+| Nothing about stopping the runner. | A runner with recipes takes the first `SIGTERM` or `SIGINT` as "take no new work and wait for running recipes", and warns at the stop when recipe job records are still open; a second signal ends it, and what was running is reported `outcome_unknown` at the next start. The shipped systemd unit was changed in M9 to signal the runner alone (`KillMode=mixed`, 15 minutes), so the wait happens under it, for a Terraform step as well. A runner with no recipe configured did not handle the signal and was ended at once, mid-apply, until B74: now every runner waits, and one told to stop while it plans refuses the job `runner_stopping`. **(orchestrator; the operator for B74, 2026-12-23)** | M7, M9 (B51), B74 |
 | Nothing about directories left by a project that is no longer configured. | At start the runner recovers a stray directory under `state_dir/projects/` only when it holds a journal and nothing else (what the runner itself makes for a misnamed approval); a directory with anything else in it is a project's own state and is never touched. **(review)** | M7 |
 
 ### What comes back to the agent
@@ -589,9 +589,8 @@ Written 2026-12-23; the build plan's M9 evidence file has the detail.
 - The shipped systemd unit now signals the runner alone at a stop
   (`KillMode=mixed`) and waits 15 minutes, so that running recipes and a
   Terraform step finish. **(orchestrator)**, on measurements, for the
-  operator's review (B51). This holds only for a runner with at least one
-  recipe: a Terraform-only runner is ended at once by a stop, as it
-  always was (B74).
+  operator's review (B51). In M9 this held only for a runner with at least
+  one recipe; since B74 it holds for every runner.
 - Not shown: a real Terraform binary, a physical hardware key or a phone
   as the approver, the daemon and the runner on two hosts.
 - The approver app: the web approve page is the approver for recipes
