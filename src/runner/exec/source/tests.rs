@@ -468,12 +468,12 @@ fn the_tree_bounds_are_the_trust_archives_and_they_hold() {
 fn a_pack_over_the_size_limit_ends_the_fetch() {
     let fx = Fx::new();
     // The limit is on every file git writes. On macOS the system's `git`
-    // is a launcher that writes a cache of its own of between 1 and 2 MiB,
-    // so the test's limit is above that.
+    // is a launcher that writes a cache of its own, which grows with use (4
+    // MiB seen), so the test's limit is well above that.
     fx.write("big", &noise(16 * 1024 * 1024), false);
     fx.commit("a large file");
     let mut limits = Fx::limits();
-    limits.pack_bytes = 4 * 1024 * 1024;
+    limits.pack_bytes = 12 * 1024 * 1024;
     let (job, pinned) = fx.fetch_with(&limits);
     assert_eq!(pinned.unwrap_err().category, "source_fetch_failed");
     assert!(!job.join("tree").exists(), "nothing was exported");
