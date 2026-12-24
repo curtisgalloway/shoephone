@@ -507,10 +507,10 @@ several recipes run at once, and a recipe runs beside a trust or an apply.
   work, waits for the recipes that are running, each within its own
   `timeout_minutes`, sends their results and exits 0. A plan in progress is
   not finished, since a plan does not outlive the process and changes
-  nothing: it stops after the Terraform command it is in, and the job is
-  refused `plan_failed`, category `runner_stopping`, with nobody asked. The
+  nothing: it stops after the Terraform command (for a trust the review,
+  for a recipe the fetch) it is in, and the job is refused `plan_failed`, category `runner_stopping`, with nobody asked. The
   agent files it again once the runner is back. A second signal ends the
-  runner at once, and its commands with it. Whatever was still running then
+  runner at once, and everything in the sandbox with it. Whatever was still running then
   is found in its journal at the next start and reported
   `outcome_unknown`; a result that could not be sent is sent at the next
   start. A job that was submitted and not yet claimed is dropped, as at any

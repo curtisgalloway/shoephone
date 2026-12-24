@@ -200,6 +200,12 @@ pub(super) fn review_command(program: &Path, job_dir: &Path, uid: u32, gid: u32)
         .process_group(0)
         .uid(uid)
         .gid(gid);
+    // A build with test hooks refuses to start, the worker included, unless
+    // this is set. A deployed build has neither the hooks nor this.
+    #[cfg(feature = "test-hooks")]
+    if let Some(allowed) = std::env::var_os("SHOEPHONE_RUNNER_ALLOW_TEST_HOOKS") {
+        cmd.env("SHOEPHONE_RUNNER_ALLOW_TEST_HOOKS", allowed);
+    }
     // SAFETY: the closure calls only async-signal-safe functions and does
     // not allocate.
     unsafe {

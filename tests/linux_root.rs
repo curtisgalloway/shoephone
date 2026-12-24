@@ -1747,8 +1747,24 @@ async fn a_second_signal_cuts_an_apply_off_and_the_next_start_reports_outcome_un
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs root on Linux with bwrap, git, and the test users"]
-async fn a_stop_during_planning_refuses_the_job_and_asks_nobody() {
-    let mut held = HeldTerraform::start("tf-plan", "init").await;
+async fn a_stop_during_init_refuses_the_job_and_runs_no_plan() {
+    let log = stopped_while_planning("init").await;
+    assert!(log.contains("stand-in: init"), "{log}");
+    assert!(!log.contains("stand-in: plan"), "{log}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root on Linux with bwrap, git, and the test users"]
+async fn a_stop_during_the_last_planning_command_asks_nobody() {
+    let log = stopped_while_planning("show").await;
+    assert!(log.contains("stand-in: show"), "{log}");
+}
+
+/// Stops a runner whose job is held in Terraform subcommand `hold`, before
+/// anyone was asked: the job must be refused, with nothing left behind.
+/// Returns the job's log.
+async fn stopped_while_planning(hold: &str) -> String {
+    let mut held = HeldTerraform::start(&format!("tf-{hold}"), hold).await;
     held.binary.terminate_and_hear("told to stop").await;
     put(&held.file("release"), b"", 0o644);
     let code = held.binary.ended(Duration::from_secs(20)).await;
@@ -1756,8 +1772,6 @@ async fn a_stop_during_planning_refuses_the_job_and_asks_nobody() {
     let st = held.fx.status(held.id).await;
     assert_eq!(st["result"], "plan_failed", "{st}");
     assert_eq!(st["failure"]["category"], "runner_stopping", "{st}");
-    let log = held.fx.log("web", held.id);
-    assert!(log.contains("stand-in: init"), "{log}");
-    assert!(!log.contains("stand-in: plan"), "{log}");
     held.fx.assert_no_job_dirs();
+    held.fx.log("web", held.id)
 }

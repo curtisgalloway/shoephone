@@ -1392,6 +1392,12 @@ fn report_recipe(opts: &Opts, job: &JobStatus) -> Status {
             );
             Status::Permanent
         }
+        "plan_failed" if category.as_deref() == Some("runner_stopping") => {
+            eprintln!(
+                "shoephone: the runner was being restarted; nobody was asked and nothing ran. File it again in a few minutes"
+            );
+            Status::PlanFailed
+        }
         "plan_failed" => {
             eprintln!(
                 "shoephone: the runner could not prepare the run; nobody was asked and nothing ran. This is the operator's to fix"

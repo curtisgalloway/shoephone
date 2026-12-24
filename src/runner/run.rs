@@ -1845,6 +1845,11 @@ impl Runner {
         self.collect();
         self.deliver()?;
         self.settle_orphans()?;
+        // A request can take a while, and a termination signal can arrive
+        // during any of them. Nothing is claimed or asked for after it.
+        if signal::seen() {
+            return Ok(());
+        }
         self.claim_deferred()?;
         let job = self.client.poll().map_err(|e| format!("poll: {e}"))?;
         if self.client.take_catalog_wanted() {
@@ -1860,6 +1865,17 @@ impl Runner {
         // every other job this runner submitted is asked, not assumed.
         let others = self.check_pending(job.as_ref().map(|j| j.id));
         let acted = match job {
+            Some(j) if j.state == "approved" && signal::seen() => {
+                // Not claimed, so nothing starts that the stop would have
+                // to wait for. The next start claims it and fails it
+                // `plan_lost`, like any approval it has no plan for.
+                eprintln!(
+                    "shoephone-runner: job {} is approved, but this runner was told to stop; not \
+                     claimed",
+                    j.id
+                );
+                Ok(())
+            }
             Some(j) if j.state == "approved" => self.on_approved(j),
             Some(j) => {
                 // Handed out as new work again: what was planned for it
@@ -2288,6 +2304,9 @@ impl Runner {
         if self.busy(j.id) {
             return Ok(());
         }
+        if signal::seen() {
+            return self.refuse(&j, "plan_failed", failure("runner_stopping"));
+        }
         if self.pending.len() >= MAX_PENDING {
             // More submitted jobs than a daemon that keeps its own rules can have open.
             eprintln!(
@@ -2643,6 +2662,9 @@ impl Runner {
         exec::hand_over(job_dir, owner).map_err(plan_failed)?;
         let context = exec::context_digest(&self.cfg, pcfg).map_err(plan_failed)?;
         let resolved = exec::resolve(&self.cfg, pcfg).map_err(plan_failed)?;
+        if signal::seen() {
+            return Err(Stop::Cancelled);
+        }
         let job = exec::Job {
             project: &j.project,
             id: j.id,
