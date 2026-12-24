@@ -817,11 +817,14 @@ milestone (M9) or later may be deployed. One built from M3 to M8 has that
 fault and should not be deployed for recipes.** The daemon may be upgraded
 at any time.
 
-What that verification did not show, so that nobody reads more into it:
-Terraform ran as a stand-in program, not a real Terraform binary; the
-approver was a software security key (and, separately, a browser's
-virtual one), not a physical hardware key or a phone; the daemon and the
-runner were on one host. The phone app does not handle recipes yet.
+That verification used a stand-in program for Terraform, a software
+security key as the approver, and one host for the daemon and the runner.
+A real deployment, also on 2026-12-23, then showed the rest: a real
+Terraform binary applied a plan with no changes, and recipes approved in
+the iPhone app (0.5.0, the first version that handles them) ran with the
+daemon and the runner on separate hosts. Still not shown: a physical
+hardware key as the approver of a recipe, and a stop during a real
+Terraform apply.
 
 What changes for a runner that is upgraded to it:
 
