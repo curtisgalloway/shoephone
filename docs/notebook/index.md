@@ -28,11 +28,11 @@ Updated: 2026-12-23T15:40-08:00
 - **The runner assumes one job at a time, again.** [M3](M3.md) found the log directory race; binds M7 (plan backlog B13).
 - **A recipe's output has no size cap.** Found by the review of [M3](M3.md) in code Terraform shares; binds M4 (plan backlog B16).
 - **Tests that fail now and then.** Found in [M4a](M4a.md) in M3's executor tests; binds M4b (plan backlog B18; an earlier version of this line said B17). Cause found and fixed in [M4b](M4b.md).
-- **What the approver app has not seen.** [M4a](M4a.md) added a job kind, four push kinds and five ledger kinds the app may meet; plan backlog B1.
+- **What the approver app has not seen.** [M4a](M4a.md) added a job kind, four push kinds and five ledger kinds the app may meet; plan backlog B1, resolved 2026-12-23 in app version 0.5.0.
 - **What the signature does not cover.** [M4b](M4b.md): a recipe's description and secret names reach the approver unchecked; the page labels them. Plan backlog B22, the operator's decision.
 - **A second test that fails now and then.** Found in [M4b](M4b.md) while measuring the first: a notify test's stand-in server. Plan backlog B21.
 - **The orphan path's gap.** Fixed for recipes in [M4b](M4b.md); the Terraform copy is plan backlog B23, the operator's decision.
-- **What the runner's check does not prove.** [M5](M5.md): the web approve page is the daemon's own, so the person can be shown something other than what the key signs. Plan backlog B32; it stands in front of a hosted daemon (B4).
+- **What the runner's check does not prove.** [M5](M5.md): the web approve page is the daemon's own, so the person can be shown something other than what the key signs. Plan backlog B32; it stands in front of a hosted daemon (B4). Narrowed 2026-12-23: closed for a runner that lists only devices running the app.
 - **One job per recipe on disk.** [M4b](M4b.md) gave a recipe one journal; [M5](M5.md) gave it one nonce record. Both must be keyed by job in M7 (plan backlog B8, B33).
 - **One row, two milestones.** [M6](M6.md) left `AGENTS.md`'s "Recipe jobs" row alone because M5 edits it at the same time; the review found it stale and it was fixed in M6 after all (plan backlog B40, closed). The "Build status" row is M9's.
 - **Exit codes for the operator to look at.** [M6](M6.md) chose 3 for a recipe nothing can run and kept one code for a failed command and a run that never started; plan backlog B41, decided by the orchestrating session and open for the operator.

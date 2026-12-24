@@ -18,10 +18,11 @@
 //! file a request of its own, let the runner build a true scope for it, and
 //! show the approver one request while the key signs another. One tap then
 //! yields an approval that passes every check here. What narrows this is an
-//! approver with its own display code that the daemon does not serve (the
-//! app, once it handles recipes), which recomputes the challenge from what
-//! it shows. Until then, "a daemon under someone else's control can refuse
-//! work or lose results, and nothing more" does not hold for recipes.
+//! approver with its own display code that the daemon does not serve: the
+//! app, from version 0.5.0, recomputes the challenge from the name and
+//! arguments it shows. While a device that approves on the web page is
+//! listed, "a daemon under someone else's control can refuse work or lose
+//! results, and nothing more" does not hold for recipes.
 //!
 //! The check is done directly with one ES256 verification from `ring`,
 //! which every binary already carries for TLS, and not through

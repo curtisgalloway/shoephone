@@ -363,8 +363,11 @@ else's control can file a request of its own, let the runner build a true
 scope for it, and show the approver one request while the key signs
 another. One tap then yields an approval that passes every check below, and
 the recipe runs with its secrets. What narrows this is an approver with its
-own display code that the daemon does not serve: the app, once it shows
-recipes, recomputes what is signed from what it displays. Until then, treat
+own display code that the daemon does not serve: the iPhone app, from
+version 0.5.0, recomputes what is signed from the name and arguments it
+displays. (The description, the secret names and a source commit are still
+the daemon's word there, and the app says so.) So list only devices that run
+the app if you can. If you list a hardware key used on the web page, treat
 the daemon's host as able to get a configured recipe run with parameters of
 its choosing if the approver taps, and do not configure recipes on a runner
 whose daemon is trusted less than the runner itself.
