@@ -157,7 +157,10 @@ pub struct PolicyConfig {
     pub max_window_minutes: Option<u64>,
     pub cert_ttl_minutes: Option<u64>,
     pub pending_ttl_minutes: Option<u64>,
-    pub max_requests_per_hour: Option<usize>,
+    /// `max_requests_per_hour` is its name from before the period could be set.
+    #[serde(alias = "max_requests_per_hour")]
+    pub max_requests: Option<usize>,
+    pub rate_window_minutes: Option<u64>,
     pub base_cooldown_minutes: Option<u64>,
     pub max_cooldown_minutes: Option<u64>,
     pub plan_timeout_minutes: Option<u64>,
@@ -222,6 +225,10 @@ impl Config {
                 "rp_origin {:?} must be https (WebAuthn requires a secure context)",
                 self.rp_origin
             ));
+        }
+        // Counted over no time at all, no number of requests is too many.
+        if self.policy.rate_window_minutes == Some(0) {
+            return Err("[policy] rate_window_minutes must be at least 1".into());
         }
         if self.policy.max_running_recipes == Some(0) {
             return Err("[policy] max_running_recipes must be at least 1".into());
@@ -334,7 +341,8 @@ impl Config {
             max_window: mins(p.max_window_minutes, d.max_window),
             cert_ttl: mins(p.cert_ttl_minutes, d.cert_ttl),
             pending_ttl: mins(p.pending_ttl_minutes, d.pending_ttl),
-            max_requests_per_hour: p.max_requests_per_hour.unwrap_or(d.max_requests_per_hour),
+            max_requests: p.max_requests.unwrap_or(d.max_requests),
+            rate_window: mins(p.rate_window_minutes, d.rate_window),
             base_cooldown: mins(p.base_cooldown_minutes, d.base_cooldown),
             max_cooldown: mins(p.max_cooldown_minutes, d.max_cooldown),
             plan_timeout: mins(p.plan_timeout_minutes, d.plan_timeout),
@@ -349,6 +357,26 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_rate_cap_and_its_period_can_be_set_and_the_period_is_not_zero() {
+        let policy = |more: &str| {
+            let text = format!("{MINIMAL}\n[policy]\n{more}\n");
+            let c: Config = toml::from_str(&text).map_err(|e| e.to_string())?;
+            c.validate()?;
+            let p = c.policy();
+            Ok::<_, String>((p.max_requests, p.rate_window.as_secs() / 60))
+        };
+        assert_eq!(policy(""), Ok((6, 60)));
+        assert_eq!(policy("rate_window_minutes = 30"), Ok((6, 30)));
+        assert_eq!(
+            policy("max_requests = 4\nrate_window_minutes = 10"),
+            Ok((4, 10))
+        );
+        assert_eq!(policy("max_requests_per_hour = 3"), Ok((3, 60)), "old name");
+        assert!(policy("rate_window_minutes = 0").is_err());
+        assert!(policy("max_requests = 4\nmax_requests_per_hour = 3").is_err());
+    }
 
     const MINIMAL: &str = r#"
 state_dir = "/var/lib/shoephone"

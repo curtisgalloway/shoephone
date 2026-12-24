@@ -267,7 +267,8 @@ on the failsafe host, requested per session and approved on the phone:
 - **Limits live on the server.** The daemon enforces the maximum window, the
   per-host principals and a rate cap whatever the request says. The cap is
   per CA and per approver, never keyed on anything the requester picks (a
-  per-session cap was bypassed by opening sessions). Declines cost a growing
+  per-session cap was bypassed by opening sessions). The operator sets the
+  number and the period in the daemon's config. Declines cost a growing
   cooldown. Without a cap, an agent can keep asking until habit approves it.
   The scope the approver signs is the daemon's own, never the request's text,
   which the agent wrote.
@@ -463,7 +464,7 @@ Three rules carry over from the rest of this design, and one is new.
 - **The daemon holds no credential.** Recipe secrets live in a vault only
   the runner's own identity reads.
 - **Asking is one at a time.** Recipe requests share the gate with SSH
-  requests and Terraform jobs: one question on the phone, the hourly cap,
+  requests and Terraform jobs: one question on the phone, the rate cap,
   the cooldown. Only running is concurrent.
 - **New: the runner does not take the daemon's word.** For a recipe the
   runner verifies the approver's WebAuthn assertion itself, against device

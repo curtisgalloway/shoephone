@@ -252,7 +252,8 @@ a stopgap, and the daemon lists each such device at startup.
 | `pending_ttl_minutes` | 5 | how long a request waits for the phone |
 | `base_cooldown_minutes` | 5 | wait after a decline or timeout; doubles on each repeat |
 | `max_cooldown_minutes` | 60 | the cap on that doubling |
-| `max_requests_per_hour` | 6 | accepted requests per rolling hour, across all requesters |
+| `max_requests` | 6 | accepted requests in any `rate_window_minutes`, across all requesters (`max_requests_per_hour` until 2026-12-24; still read) |
+| `rate_window_minutes` | 60 | the rolling period `max_requests` is counted over; at least 1 |
 | `plan_timeout_minutes` | 10 | how long a Terraform job may sit queued or planning |
 | `approval_ttl_minutes` | 5 | how long a planned job waits for the phone |
 | `max_plan_age_minutes` | 15 | the oldest a plan may be when it is approved or claimed |

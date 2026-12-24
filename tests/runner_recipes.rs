@@ -864,7 +864,7 @@ async fn a_bad_parameter_ends_refused_with_no_strike() {
     // Each is refused by the runner before anyone is asked, names the
     // parameter and never the value, and costs nothing: the next request
     // is filed at once.
-    // Four requests, and a fifth below: the hourly cap is six.
+    // Four requests, and a fifth below: the rate cap is six.
     let cases = [
         (
             "name=NOT_ALLOWED\ntype=A\n",

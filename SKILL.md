@@ -219,7 +219,7 @@ others are a finished job's `outcome` and `category`.
 | filing | `recipe_timeout_too_long` | 3 | the recipe's time limit is longer than the daemon will wait | tell the person; the operator must change it |
 | filing | 404 with no error document | 3 | the daemon is older than recipes, or the path is hidden | recipes cannot be used there; the other commands work |
 | filing | `busy` | 20 | another request is waiting for a verdict | wait for it; a retry is free |
-| filing | `cooldown`, `rate_capped` | 23 | the shared cooldown or hourly cap; stderr says until when | come back after that time |
+| filing | `cooldown`, `rate_capped` | 23 | the shared cooldown or rate cap; stderr says until when | come back after that time |
 | filing | `reason_required`, `bad_request` | 30 | the daemon refused the body | fix the request |
 | done | `refused`: `param_missing`, `param_unknown`, `param_duplicate`, `param_type`, `param_constraint`, `param_leading_dash`, `param_not_ascii` | 30 | a parameter does not fit the recipe; `parameters` and stderr name it. Nobody was asked; no cooldown | fix that parameter and file again |
 | done | `refused`: `params_malformed`, `params_too_large`, `unknown_recipe`, `recipe_source_unsupported` | 30 | the runner cannot take the request as filed, or does not have that recipe | change the request, or tell the person |
@@ -253,7 +253,7 @@ approval, `--json` prints:
 Pass `nonce` and `assertion` to the service; it verifies them against the
 approver key it pinned. Nothing else happens on approval. Declined or timed
 out exits 12, as for `request`. The request shares the one-at-a-time slot,
-the hourly cap and the cooldown with SSH requests and jobs.
+the rate cap and the cooldown with SSH requests and jobs.
 
 ## Exit status
 
@@ -269,7 +269,7 @@ the hourly cap and the cooldown with SSH requests and jobs.
 | 12 | denied: declined, timed out, or the key does not match the window; for `trust`/`apply`/`run` also `killed` | do not retry; the person saw the request and chose |
 | 20 | another request is pending | wait for it; a retry is free |
 | 22 | the daemon answered with an error or nonsense, or the connection failed after the request may have been sent; outcome unknown; for `trust`/`apply`/`run` also an unknown result, no result after the CLI's 8 hour backstop, or the daemon forgot the job before it was ever approved (nothing ran) | run `shoephone status` before retrying |
-| 23 | cooldown or hourly cap; stderr says until when | come back after that time |
+| 23 | cooldown or rate cap; stderr says until when | come back after that time |
 | 30 | permanent: unknown host, project or recipe, a malformed key, a manifest, archive or recipe parameter the runner or daemon refused | the request itself must change; stderr names the category |
 | 100 | `plan_failed`: the Terraform plan failed; nothing was applied. For `run`: the runner could not prepare the run; nobody was asked and nothing ran | read the category and the `error:` lines on stderr, fix the code or manifest, then file again (`runner_stopping`: the runner was being restarted; nothing is wrong with the job, file it again in a few minutes); for `run`, tell the person |
 | 101 | `apply_failed`: the apply started and failed; infrastructure may be partly changed. For `trust`, the runner could not install the change and the previous trust stands | check the real state; do not blindly file the same apply again |
@@ -296,7 +296,7 @@ return:
 ## Notes for an agent
 
 - **Exit 12 is a verdict.** Do not retry a declined or timed-out request.
-  Each one adds to a growing cooldown, and the hourly cap is shared by every
+  Each one adds to a growing cooldown, and the rate cap is shared by every
   requester.
 - **Exit 102 means check before anything else.** An apply that may or may not
   have happened must be read back from the infrastructure itself. Do not file
