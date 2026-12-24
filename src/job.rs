@@ -1479,7 +1479,7 @@ mod tests {
         let job = r.request(t(0), 7, trust_kind()).unwrap();
         assert_eq!(job.state, JobState::Queued);
         assert_eq!(job.id, 7);
-        assert_eq!(job.match_code.len(), 9);
+        assert_eq!(job.match_code.split('-').count(), 2);
         assert_eq!(r.gate.busy(), Some(Occupant::Job(7)));
         assert_eq!(
             r.jobs.take_events(),

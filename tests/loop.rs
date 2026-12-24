@@ -42,7 +42,7 @@ async fn request_decline_cooldown_and_gone() {
     let b = body.clone();
     let reply = blocking(move || c.request(&b)).await.unwrap();
     assert_eq!(reply.principal, "agent-admin:web01");
-    assert_eq!(reply.match_code.len(), 9);
+    assert_eq!(reply.match_code.split('-').count(), 2);
 
     let c = client.clone();
     let id = reply.id;

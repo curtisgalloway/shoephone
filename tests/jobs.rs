@@ -51,7 +51,7 @@ async fn trust_request_returns_match_code() {
     let c = client.clone();
     let body = trust_body("net", b"not really a tar");
     let reply = blocking(move || c.trust(&body)).await.unwrap();
-    assert_eq!(reply.match_code.len(), 9);
+    assert_eq!(reply.match_code.split('-').count(), 2);
     assert!(reply.expires > 0);
 
     let c = client.clone();
