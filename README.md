@@ -37,7 +37,7 @@ A decline or a timeout issues nothing.
   own, which is how a certificate is limited to one host.
 - **Window:** the span of time the person approved. Certificates are issued
   inside it and never outlive it.
-- **Match code:** a short code shown on both the terminal and the phone, so
+- **Match code:** two words, such as `copper-turtle`, shown on both the terminal and the phone, so
   the person knows which request they are approving.
 - **WebAuthn:** the web standard for signing a server's challenge with a key
   held on a device.

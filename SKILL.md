@@ -58,7 +58,7 @@ environment. `--context URL` overrides it (https only).
    host has its own unencrypted key in
    `~/.local/state/shoephone/hosts/<host>/`, created on first use. It is
    useless without a certificate.
-2. Prints a **match code**. The person compares it with the code on their
+2. Prints a **match code**, two words such as `copper-turtle`. The person compares it with the code on their
    phone. It is not an input and not a secret; do not act on it.
 3. Waits for the verdict, up to the daemon's pending timeout (default
    5 minutes).

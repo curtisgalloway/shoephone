@@ -249,7 +249,12 @@ on the failsafe host, requested per session and approved on the phone:
   on the agent's machine can file a request at a plausible moment, and host
   plus window cannot tell the operator's session from a rogue one. The code,
   borrowed from the OAuth device flow, is the one control a prompt-injected
-  agent cannot influence from the inside.
+  agent cannot influence from the inside. It is two common words
+  (`copper-turtle`), because a code only helps when the person compares it, and
+  words are read once where eight characters are checked one by one. It is
+  compared and never typed in, so its 18 bits are enough: the daemon picks it,
+  and each request another process files, under the rate cap, has one chance in
+  262,144 of the code the person expects.
 - **Pushes carry no content and no authority.** The device fetches pending
   requests from the daemon. A forged push at worst opens an empty list.
   The app badge counts only what waits on the person (a pending request, a

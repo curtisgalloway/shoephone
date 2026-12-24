@@ -29,6 +29,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::gate::{Gate, Occupant};
+use crate::words::WORDS;
 
 /// A source of random bytes. The daemon supplies the operating system's;
 /// tests supply a counter.
@@ -927,20 +928,17 @@ pub(crate) fn hex_nonce(entropy: &mut dyn Entropy) -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Eight characters from an alphabet without look-alikes, as `XXXX-XXXX`.
-/// The alphabet has 32 symbols so one masked byte maps uniformly.
+/// Two words, as `copper-otter`, for a person to compare at a glance.
+///
+/// Eighteen bits is enough for a code that is compared and never typed in:
+/// the daemon picks it, so another process can only file requests and hope for
+/// the code the person expects, one chance in 262,144 each, under the rate
+/// cap. It is not a secret and authorizes nothing.
 pub(crate) fn match_code(entropy: &mut dyn Entropy) -> String {
-    const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let mut buf = [0u8; 8];
+    let mut buf = [0u8; 4];
     entropy.fill(&mut buf);
-    let mut code = String::with_capacity(9);
-    for (i, b) in buf.iter().enumerate() {
-        if i == 4 {
-            code.push('-');
-        }
-        code.push(ALPHABET[(b & 31) as usize] as char);
-    }
-    code
+    let word = |hi: u8, lo: u8| WORDS[usize::from(u16::from_be_bytes([hi, lo])) % WORDS.len()];
+    format!("{}-{}", word(buf[0], buf[1]), word(buf[2], buf[3]))
 }
 
 pub(crate) fn printable(s: &str, max: usize) -> String {
@@ -1033,7 +1031,10 @@ mod tests {
         assert_eq!(p.scope.principal, "agent-admin:web01");
         assert_eq!(p.scope.ends_at, t(3600));
         assert_eq!(p.nonce.len(), 64);
-        assert_eq!(p.match_code, "ABCD-EFGH");
+        assert_eq!(
+            p.match_code,
+            format!("{}-{}", WORDS[0x2021 % 512], WORDS[0x2223 % 512])
+        );
         g.decline(t(0), p.id).unwrap();
 
         let later = t(3600);
@@ -1771,14 +1772,40 @@ mod tests {
         assert!(g.take_events().is_empty(), "drained");
     }
 
-    #[test]
-    fn match_code_avoids_lookalikes_and_nonce_is_hex() {
-        let mut all = Counter(0);
-        let code = match_code(&mut all);
-        assert_eq!(code.len(), 9);
-        for c in code.chars().filter(|c| *c != '-') {
-            assert!(!"0O1IL".contains(c), "{code}");
+    /// Hands out exactly these bytes.
+    struct Fixed(Vec<u8>);
+
+    impl Entropy for Fixed {
+        fn fill(&mut self, buf: &mut [u8]) {
+            for (to, from) in buf.iter_mut().zip(self.0.drain(..)) {
+                *to = from;
+            }
         }
+    }
+
+    #[test]
+    fn a_match_code_is_two_words_and_every_word_can_be_either() {
+        let mut first = std::collections::HashSet::new();
+        let mut second = std::collections::HashSet::new();
+        for n in 0..512u16 {
+            let [hi, lo] = n.to_be_bytes();
+            let code = match_code(&mut Fixed(vec![hi, lo, 0, 3]));
+            let (a, b) = code.split_once('-').unwrap();
+            assert_eq!(b, WORDS[3]);
+            first.insert(a.to_string());
+            let code = match_code(&mut Fixed(vec![0, 3, hi, lo]));
+            let (a, b) = code.split_once('-').unwrap();
+            assert_eq!(a, WORDS[3]);
+            second.insert(b.to_string());
+        }
+        assert_eq!((first.len(), second.len()), (512, 512));
+        // The bits above the ninth do not run past the end of the list.
+        let last = match_code(&mut Fixed(vec![0xff; 4]));
+        assert_eq!(last, format!("{0}-{0}", WORDS[511]));
+    }
+
+    #[test]
+    fn a_nonce_is_hex() {
         let nonce = hex_nonce(&mut Counter(250));
         assert!(nonce.starts_with("fafbfcfdfeff0001"));
     }

@@ -247,7 +247,7 @@ async fn file_run(base: &str, recipe: &str, params: &str) -> u64 {
     let reply = call(base, "POST", "/api/run", Some(run_body(recipe, params))).await;
     assert_eq!(reply.http, 200, "{}", reply.text);
     let v = reply.json();
-    assert_eq!(v["match_code"].as_str().unwrap().len(), 9);
+    assert_eq!(v["match_code"].as_str().unwrap().split('-').count(), 2);
     v["id"].as_u64().unwrap()
 }
 
