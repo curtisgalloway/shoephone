@@ -121,7 +121,10 @@ Last, a runner with a `[recipes]` table uploads its **catalog** (see
 The loop polls every 2 s, backing off to 30 s while the daemon cannot be
 reached. It does a trust or an apply itself, one at a time; a claimed
 recipe runs on a thread of its own while the loop goes on polling (see
-[Recipe jobs](#recipe-jobs)). Every request is signed with the
+[Recipe jobs](#recipe-jobs)). It never polls while it prepares a job, so when
+it polls with a job still `working`, the daemon knows that the job was lost on
+the way (a dropped reply, or a restart) and hands it out again; the job's
+planning limit still counts from the request. Every request is signed with the
 runner key over a fresh nonce and the current time; a `stale_signature`
 refusal is retried with a new signature. The daemon URL must be `https://`
 (rustls with the platform verifier, so a private CA in the system trust

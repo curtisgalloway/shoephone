@@ -429,7 +429,9 @@ async fn poll_hands_queued_job_to_its_runner_only() {
     assert_eq!(job["allow_destroy"], false);
     assert!(job["trusted"].is_null());
     assert_eq!(status_of(&client, id).await.state, "working");
-    assert!(r1.poll().await.is_null());
+    // The runner polls again without having submitted: the answer was lost.
+    assert!(r2.poll().await.is_null());
+    assert_eq!(r1.poll().await, job);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

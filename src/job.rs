@@ -720,8 +720,9 @@ impl Jobs {
 
     /// The runner asks for work, on any project or recipe it serves. An
     /// `Approved` job is returned as it is, until claimed, ahead of anything
-    /// queued; otherwise a `Queued` job moves to `Working`. A job past its
-    /// limit is expired here instead of handed out.
+    /// else; then a job this runner took and has not submitted; otherwise a
+    /// `Queued` job moves to `Working`. A job past its limit is expired here
+    /// instead of handed out.
     pub fn poll(&mut self, now: SystemTime, gate: &mut Gate, runner: &str) -> Option<Job> {
         let now = self.clamp(now);
         let mine: Vec<usize> = (0..self.entries.len())
@@ -747,6 +748,19 @@ impl Jobs {
             .find(|e| matches!(e.job.state, JobState::Approved { .. }))
         {
             return Some(approved.job.clone());
+        }
+        // A runner plans on the thread that polls, so it polls only when it is
+        // planning nothing. A poll while its job is `Working` therefore means
+        // that it does not have the job: the answer that handed it out was
+        // lost, or the submit was, or the runner restarted. It is handed out
+        // again rather than left to run into `plan_timeout`, which still
+        // counts from when the job was filed.
+        if let Some(lost) = mine
+            .iter()
+            .map(|&i| &self.entries[i])
+            .find(|e| matches!(&e.job.state, JobState::Working { runner: r } if r == runner))
+        {
+            return Some(lost.job.clone());
         }
         for &i in &mine {
             let entry = &mut self.entries[i];
@@ -1538,10 +1552,7 @@ mod tests {
                 runner: "runner-a".into()
             }
         );
-        assert!(
-            r.jobs.poll(t(3), &mut r.gate, "runner-a").is_none(),
-            "taken once"
-        );
+        assert!(r.jobs.poll(t(3), &mut r.gate, "runner-b").is_none());
         assert_eq!(
             r.jobs.take_events(),
             vec![JobEvent::Started {
@@ -3015,10 +3026,46 @@ mod tests {
         let polled = r.jobs.poll(t(13), &mut r.gate, "runner-a").unwrap();
         assert_eq!(polled.id, 2, "the queued job is not starved");
         assert!(matches!(polled.state, JobState::Working { .. }));
+        r.submit(t(14), 2, trust_scope()).unwrap();
         assert!(
-            r.jobs.poll(t(14), &mut r.gate, "runner-a").is_none(),
+            r.jobs.poll(t(15), &mut r.gate, "runner-a").is_none(),
             "nothing else to hand out"
         );
+    }
+
+    /// The answer to a poll, or the submit after it, can be lost on the way.
+    /// A runner polls only when it is not planning, so a poll while its job is
+    /// `Working` says that it does not have the job.
+    #[test]
+    fn a_job_whose_runner_polls_again_before_it_submits_is_handed_out_again() {
+        let mut r = Rig::new();
+        r.request(t(0), 1, trust_kind()).unwrap();
+        let first = r.jobs.poll(t(1), &mut r.gate, "runner-a").unwrap();
+        r.jobs.take_events();
+        assert!(r.jobs.poll(t(2), &mut r.gate, "runner-b").is_none());
+        let again = r.jobs.poll(t(3), &mut r.gate, "runner-a").unwrap();
+        assert_eq!((again.id, &again.state), (1, &first.state));
+        assert_eq!(r.jobs.take_events(), vec![], "it started once");
+        r.submit(t(4), 1, trust_scope()).unwrap();
+        assert!(
+            r.jobs.poll(t(5), &mut r.gate, "runner-a").is_none(),
+            "not once the approver is asked"
+        );
+    }
+
+    #[test]
+    fn handing_a_job_out_again_does_not_extend_its_time_limit() {
+        let mut r = Rig::new();
+        r.request(t(0), 1, trust_kind()).unwrap();
+        for at in [1, 5 * 60, 10 * 60 - 1] {
+            assert!(r.jobs.poll(t(at), &mut r.gate, "runner-a").is_some());
+        }
+        assert!(r.jobs.poll(t(10 * 60), &mut r.gate, "runner-a").is_none());
+        assert_eq!(
+            r.state(1),
+            JobState::Done(JobResult::PlanFailed(failure("plan_timeout")))
+        );
+        assert_eq!(r.gate.busy(), None);
     }
 
     #[test]

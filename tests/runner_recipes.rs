@@ -990,6 +990,73 @@ async fn a_command_that_fails_reports_its_status_and_no_field() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_whose_poll_reply_or_submit_is_lost_is_asked_about_on_the_next_pass() {
+    // Seen on a real deployment, 2026-12-24: the daemon said `working`, the
+    // runner had nothing to show for it, and nobody was asked for 10 minutes.
+    for (name, path, fault) in [
+        ("lostpoll", "/api/runner/poll", Fault::LoseReply),
+        ("lostsubmit", "/api/runner/submit", Fault::Unreachable),
+    ] {
+        let fx = Fx::new(name, true, true).await;
+        let runner = fx.runner().await;
+        let id = fx.filed(PARAMS).await;
+        runner.test_hooks_fault(path, fault);
+        let (runner, r) = try_step(runner).await;
+        assert!(r.is_err(), "{name}: an error to back off on");
+        assert_eq!(fx.status(id).await["state"], "working", "{name}");
+        let runner = step(runner).await;
+        assert_eq!(fx.status(id).await["state"], "waiting", "{name}: asked now");
+        fx.approve(id).await;
+        let _runner = step(runner).await;
+        assert_eq!(fx.status(id).await["result"], "ran", "{name}");
+        assert_eq!(
+            fx.ledger_kinds(id).await,
+            [
+                "recipe_requested",
+                "recipe_started",
+                "recipe_waiting",
+                "job_approved",
+                "recipe_ran"
+            ],
+            "{name}: started once"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_whose_submit_reply_is_lost_is_not_planned_again() {
+    // The submit arrived, so the approver is asked about the plan the runner
+    // kept, under the same nonce.
+    let fx = Fx::new("lostsubmitreply", true, true).await;
+    let runner = fx.runner().await;
+    let id = fx.filed(PARAMS).await;
+    runner.test_hooks_fault("/api/runner/submit", Fault::LoseReply);
+    let (runner, r) = try_step(runner).await;
+    assert!(r.is_err(), "the lost reply is an error to back off on");
+    let nonce = waiting_scope(&fx).await.1;
+    let runner = step(runner).await;
+    assert_eq!(waiting_scope(&fx).await.1, nonce, "the same request");
+    fx.approve(id).await;
+    let _runner = step(runner).await;
+    assert_eq!(fx.status(id).await["result"], "ran");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_whose_runner_restarts_before_it_submits_is_planned_again() {
+    let fx = Fx::new("lostrunner", true, true).await;
+    let runner = fx.runner().await;
+    let id = fx.filed(PARAMS).await;
+    runner.test_hooks_fault("/api/runner/poll", Fault::LoseReply);
+    let (runner, r) = try_step(runner).await;
+    assert!(r.is_err());
+    drop(runner);
+    let runner = step(fx.runner().await).await;
+    fx.approve(id).await;
+    let _runner = step(runner).await;
+    assert_eq!(fx.status(id).await["result"], "ran");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lost_claim_reply_runs_nothing_because_the_approval_went_with_it() {
     // Before the runner checked approvals, a claim whose answer was lost
     // still ran the recipe once the daemon showed the job claimed. The
