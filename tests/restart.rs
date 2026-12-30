@@ -7,7 +7,7 @@ mod common;
 
 use std::path::Path;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -16,8 +16,12 @@ use shoephone::api::{ApplyBody, RequestBody, TrustBody};
 use shoephone::ca::UserCaFiles as _;
 use shoephone::client::{Client, Error};
 use shoephone::config::{AttestServiceConfig, Config, RecipeConfig};
+use shoephone::file_storage::FileStorage;
+use shoephone::host::{Duration, Host, Instant, Secrets, SystemTime};
+use shoephone::notify::{NotifyConfig, PushRequest};
 use shoephone::runner_auth::{RUNNER_HEADER, SIGNATURE_HEADER, canonical, sign};
 use shoephone::scope::args_digest;
+use shoephone::server::Daemon;
 use shoephone::store::EnrollCode;
 use shoephone::store::sha256_hex;
 use ssh_key::PrivateKey;
@@ -371,8 +375,8 @@ async fn a_recipe_catalog_survives_a_restart_and_a_short_one_is_asked_for_again(
         blocking(move || runner_post(&base, &k, "r1", "/api/runner/recipes", &body, None)).await;
     assert_eq!(reply.http, 200, "{}", String::from_utf8_lossy(&reply.body));
 
-    // The listed recipe stays listed. Whether the runner is asked again
-    // depends on whether the configuration names more than it sent.
+    // The listed recipe stays listed. The runner is asked again only if the
+    // configuration has given it a recipe since it sent the catalog.
     for (names, asked) in [(&["sweep"][..], false), (&["sweep", "mop"][..], true)] {
         let (client, _d) = start_config(config(names)).await;
         let listed: Vec<String> = {
@@ -576,9 +580,13 @@ async fn http(method: &str, url: String, body: Option<Value>) -> (u16, Value) {
 }
 
 fn write_enroll_code(dir: &Path, name: &str) {
+    write_code(dir, ENROLL_CODE, name);
+}
+
+fn write_code(dir: &Path, code: &str, name: &str) {
     shoephone::store::Store::new(dir)
         .save_enroll_code(&EnrollCode {
-            sha256: sha256_hex(ENROLL_CODE),
+            sha256: sha256_hex(code),
             device_name: name.to_owned(),
             expires_at: unix_now() + 600,
             failures: 0,
@@ -909,7 +917,7 @@ async fn an_unsigned_call_writes_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_expired_ceremony_is_not_restored() {
+async fn an_expired_ceremony_cannot_be_finished_after_a_restart() {
     let mut rig = Forgetful::new("restart-ceremony").await;
     let path = rig.dir.join("state.json");
     let age = |what: &str| {
@@ -960,10 +968,12 @@ async fn an_enrollment_for_a_replaced_code_is_not_restored() {
     let options = rig
         .post("/api/enroll/start", json!({ "code": ENROLL_CODE }))
         .await;
-    write_enroll_code(&rig.dir, "tablet");
+    // The same device, another code.
+    let replaced = "RQPNMLKJHGFEDCBA";
+    write_code(&rig.dir, replaced, "phone");
     let challenge = options["publicKey"]["challenge"].as_str().unwrap();
     let credential = rig.key.register(challenge, 0x45);
-    let body = json!({ "code": ENROLL_CODE, "credential": credential });
+    let body = json!({ "code": replaced, "credential": credential });
     let (_, reply) = http(
         "POST",
         format!("{}/api/enroll/finish", rig.base),
@@ -1002,6 +1012,299 @@ async fn an_edited_ceremony_cannot_be_answered() {
     )
     .await;
     assert_ne!(status, 200);
+}
+
+// ---------------------------------------------------------------------
+// A daemon whose clock the test sets.
+// ---------------------------------------------------------------------
+
+/// A host whose wall clock stands where it is put, and which keeps its log
+/// and counts the pushes it is asked to send.
+#[derive(Clone)]
+struct Clock {
+    now: Arc<Mutex<SystemTime>>,
+    log: Arc<Mutex<Vec<String>>>,
+    pushed: Arc<Mutex<usize>>,
+}
+
+impl Clock {
+    fn new() -> Clock {
+        Clock {
+            now: Arc::new(Mutex::new(SystemTime::now())),
+            log: Default::default(),
+            pushed: Default::default(),
+        }
+    }
+
+    fn pass(&self, seconds: u64) {
+        *self.now.lock().unwrap() += Duration::from_secs(seconds);
+    }
+
+    fn pushed(&self) -> usize {
+        *self.pushed.lock().unwrap()
+    }
+
+    fn logged(&self, part: &str) -> bool {
+        self.log.lock().unwrap().iter().any(|l| l.contains(part))
+    }
+
+    /// A daemon on `config`, serving on a port of its own.
+    async fn start(&self, mut config: Config) -> (String, Arc<Daemon>) {
+        // So that there is something for a push to be sent to.
+        config.notify = Some(NotifyConfig {
+            url: "http://127.0.0.1:1/unused".into(),
+            token: None,
+            click: None,
+        });
+        let secrets = Secrets {
+            ca_key: std::fs::read_to_string(&config.ca_key).unwrap(),
+            apns_key: None,
+        };
+        let storage = Box::new(FileStorage::new(&config.state_dir));
+        let host = Arc::new(self.clone());
+        let daemon = Arc::new(Daemon::new(config, secrets, storage, host).unwrap());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = daemon.clone().router();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (base, daemon)
+    }
+}
+
+impl Host for Clock {
+    fn now(&self) -> SystemTime {
+        *self.now.lock().unwrap()
+    }
+    fn monotonic(&self) -> Instant {
+        Instant::now()
+    }
+    fn log(&self, line: &str) {
+        self.log.lock().unwrap().push(line.to_owned());
+    }
+    fn deliver(&self, batch: Vec<PushRequest>) {
+        *self.pushed.lock().unwrap() += batch.len();
+    }
+}
+
+fn timed_out_lines(dir: &Path) -> usize {
+    std::fs::read_to_string(dir.join("ledger.jsonl"))
+        .unwrap()
+        .lines()
+        .filter(|l| serde_json::from_str::<Value>(l).unwrap()["kind"] == "timed_out")
+        .count()
+}
+
+/// A request that expires with nothing but the reaper's timer running is
+/// ledgered and pushed before it leaves the saved state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_the_timer_expires_is_ledgered_before_it_is_forgotten() {
+    let mut f = Forgetful::new("restart-timer-expiry").await;
+    let clock = Clock::new();
+    let (base, daemon) = clock.start(everything(&f.dir, &f.runner)).await;
+    f.base = base;
+    f.ssh_request().await;
+    let pushed = clock.pushed();
+    clock.pass(6 * 60);
+    daemon.reap_expired();
+    assert_eq!(timed_out_lines(&f.dir), 1);
+    assert_eq!(clock.pushed(), pushed + 1);
+    // The process stops here; the next one has nothing more to say.
+    let (_, next) = clock.start(everything(&f.dir, &f.runner)).await;
+    next.reap_expired();
+    assert_eq!(timed_out_lines(&f.dir), 1);
+    assert!(read_json(&f.dir.join("state.json"))["grants"]["pending"].is_null());
+}
+
+/// The same for a request that expires while no daemon runs. Its push waits
+/// for the first call, since a daemon is made before anything can be sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_expires_while_the_daemon_is_down_is_ledgered_at_start() {
+    let mut f = Forgetful::new("restart-down-expiry").await;
+    let clock = Clock::new();
+    let (base, _daemon) = clock.start(everything(&f.dir, &f.runner)).await;
+    f.base = base;
+    f.ssh_request().await;
+    let pushed = clock.pushed();
+    clock.pass(6 * 60);
+    let (_, daemon) = clock.start(everything(&f.dir, &f.runner)).await;
+    assert_eq!(timed_out_lines(&f.dir), 1);
+    assert_eq!(clock.pushed(), pushed, "not sent from the constructor");
+    daemon.reap_expired();
+    assert_eq!(clock.pushed(), pushed + 1);
+    daemon.reap_expired();
+    assert_eq!(clock.pushed(), pushed + 1, "sent once");
+    let (_, next) = clock.start(everything(&f.dir, &f.runner)).await;
+    next.reap_expired();
+    assert_eq!(timed_out_lines(&f.dir), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_start_drops_of_ceremonies_and_nonces_is_logged() {
+    let mut f = Forgetful::new("restart-logged").await;
+    let clock = Clock::new();
+    let (base, _daemon) = clock.start(everything(&f.dir, &f.runner)).await;
+    f.base = base;
+    write_enroll_code(&f.dir, "phone");
+    f.post("/api/enroll/start", json!({ "code": ENROLL_CODE }))
+        .await;
+    f.runner("/api/runner/recipes", json!({ "recipes": [] }), None)
+        .await;
+    clock.pass(3 * 60);
+    clock.start(everything(&f.dir, &f.runner)).await;
+    assert!(clock.logged("not restoring the enrollment in progress: it has expired"));
+    assert!(clock.logged("not restoring 1 saved runner nonce(s)"));
+}
+
+/// Calls that take no credential do not make the daemon write: starting an
+/// approval again, and finishing one with something that does not verify.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeating_or_failing_an_approval_writes_the_state_once() {
+    use std::os::unix::fs::MetadataExt as _;
+    let mut f = Forgetful::new("restart-ceremony-writes").await;
+    f.enroll().await;
+    let clock = Clock::new();
+    let (base, _daemon) = clock.start(everything(&f.dir, &f.runner)).await;
+    f.base = base;
+    let id = f.ssh_request().await;
+    let path = f.dir.join("state.json");
+    // Each write is a new file renamed into place.
+    let file = || std::fs::metadata(&path).unwrap().ino();
+    let finish = format!("{}/api/approve/finish", f.base);
+
+    let before = file();
+    let options = f.post("/api/approve/start", json!({ "id": id })).await;
+    let started = file();
+    assert_ne!(before, started, "the first start is saved");
+    let challenge = options["publicKey"]["challenge"].as_str().unwrap();
+
+    let bad = f.key.assert(&hex('0'), 0x05, &f.user);
+    for wrong in [id, id + 1] {
+        clock.pass(1);
+        f.post("/api/approve/start", json!({ "id": id })).await;
+        assert_eq!(file(), started, "a repeated start");
+        let body = json!({ "id": wrong, "credential": bad });
+        let (status, _) = http("POST", finish.clone(), Some(body)).await;
+        assert_ne!(status, 200);
+        assert_eq!(file(), started, "a finish for {wrong} that fails");
+    }
+    // Past half its time, a start begins again, so that there is always time
+    // to answer.
+    clock.pass(60);
+    f.post("/api/approve/start", json!({ "id": id })).await;
+    assert_ne!(file(), started);
+
+    // The failures used nothing up: the first challenge is still answered.
+    let assertion = f.key.assert(challenge, 0x05, &f.user);
+    f.post(
+        "/api/approve/finish",
+        json!({ "id": id, "credential": assertion }),
+    )
+    .await;
+}
+
+/// A recipe taken out of the configuration and given back is one the runner
+/// has not listed since, so it is asked again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recipe_given_back_is_asked_for_again() {
+    let dir = scratch("restart-given-back");
+    let key = runner_key();
+    let ca_key = dir.join("user_ca");
+    shoephone::ca::UserCa::generate("test CA")
+        .unwrap()
+        .write_openssh_file(&ca_key)
+        .unwrap();
+    let config = |names: &[&str]| {
+        let mut config = test_config(&dir, &ca_key, None, &[], &[("r1", &key)]);
+        for name in names {
+            config.recipes.insert(
+                (*name).to_owned(),
+                RecipeConfig {
+                    runner: "r1".into(),
+                    parallel: false,
+                },
+            );
+        }
+        config
+    };
+    let entry = |name: &str| {
+        json!({
+            "name": name, "description": "Sweep the floor",
+            "definition": "d".repeat(64), "timeout_minutes": 2, "params": [],
+        })
+    };
+    let (client, _d) = start_config(config(&["sweep", "mop"])).await;
+    let (base, k) = (client.base().to_owned(), key.clone());
+    let body = json!({ "recipes": [entry("sweep"), entry("mop")] });
+    let reply =
+        blocking(move || runner_post(&base, &k, "r1", "/api/runner/recipes", &body, None)).await;
+    assert_eq!(reply.http, 200, "{}", String::from_utf8_lossy(&reply.body));
+    let (_client, _d) = start_config(config(&["sweep"])).await;
+    let (client, _d) = start_config(config(&["sweep", "mop"])).await;
+    assert!(wants_catalog(client.base(), &key).await);
+}
+
+// ---------------------------------------------------------------------
+// One daemon to a state directory.
+// ---------------------------------------------------------------------
+
+/// A second daemon on a state directory does not start, and changes nothing:
+/// one with other configuration would drop the first one's jobs and remove
+/// their blobs.
+#[test]
+fn a_second_daemon_on_one_state_directory_does_not_start() {
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let program = Path::new(env!("CARGO_BIN_EXE_shoephoned"));
+    let (dir, base) = upgrade_dir("two-daemons");
+    let first = Program::start(program, &dir, &base);
+    let job = first.file_trust();
+    let state = dir.join("state/state.json");
+    let blob = dir.join(format!("state/blobs/archive-{job}"));
+    let leftover = dir.join("state/state.tmp.999");
+    std::fs::write(&leftover, "half written").unwrap();
+    let before = std::fs::metadata(&state).unwrap().ino();
+
+    let config = std::fs::read_to_string(dir.join("config.toml")).unwrap();
+    let without_projects = config.split("[projects.net]").next().unwrap();
+    let other = without_projects.replace(base.trim_start_matches("http://"), "127.0.0.1:0");
+    std::fs::write(dir.join("other.toml"), other).unwrap();
+    let mut second = Command::new(program)
+        .arg("--config")
+        .arg(dir.join("other.toml"))
+        .arg("serve")
+        .env("SHOEPHONED_ALLOW_TEST_HOOKS", "1")
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut status = None;
+    for _ in 0..200 {
+        status = second.try_wait().unwrap();
+        if status.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    if status.is_none() {
+        second.kill().unwrap();
+        second.wait().unwrap();
+    }
+    let mut said = String::new();
+    second
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut said)
+        .unwrap();
+    assert_eq!(status.and_then(|s| s.code()), Some(3), "{said}");
+    assert!(said.contains("another daemon holds"), "{said}");
+    assert_eq!(std::fs::metadata(&state).unwrap().ino(), before);
+    assert!(blob.exists());
+    assert!(leftover.exists());
+
+    // The lock goes with the process, and the next one clears up.
+    drop(first);
+    let _next = Program::start(program, &dir, &base);
+    assert!(!leftover.exists());
 }
 
 // ---------------------------------------------------------------------

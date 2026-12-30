@@ -236,17 +236,23 @@ fn windows(base: &str) -> usize {
         .len()
 }
 
-/// Which operations are to fail the next time they are asked.
+/// Which operations are to fail the next time they are asked, and how many
+/// times each.
 #[derive(Clone, Default)]
-struct Failing(Arc<Mutex<BTreeSet<&'static str>>>);
+struct Failing(Arc<Mutex<BTreeMap<&'static str, usize>>>);
 
 impl Failing {
     fn fail_next(&self, op: &'static str) {
-        self.0.lock().unwrap().insert(op);
+        *self.0.lock().unwrap().entry(op).or_default() += 1;
     }
 
     fn take(&self, op: &'static str) -> Result<(), String> {
-        if self.0.lock().unwrap().remove(op) {
+        let mut pending = self.0.lock().unwrap();
+        if let Some(left) = pending.get_mut(op) {
+            *left -= 1;
+            if *left == 0 {
+                pending.remove(op);
+            }
             return Err(format!("{op}: injected failure"));
         }
         Ok(())
@@ -255,6 +261,93 @@ impl Failing {
     fn all_taken(&self) -> bool {
         self.0.lock().unwrap().is_empty()
     }
+
+    fn pending(&self) -> Vec<&'static str> {
+        self.0.lock().unwrap().keys().copied().collect()
+    }
+}
+
+/// A daemon over files in `dir` whose writes can be made to fail, with one
+/// project, `net`. `before` sets up the failures of the start itself.
+fn faulty_daemon(
+    dir: &Path,
+    before: &[&'static str],
+) -> (tokio::runtime::Runtime, String, Failing) {
+    let ca_key = dir.join("user_ca");
+    UserCa::generate("test CA")
+        .unwrap()
+        .write_openssh_file(&ca_key)
+        .unwrap();
+    let key = common::runner_key();
+    let config = common::test_config(dir, &ca_key, None, &[("net", "r1")], &[("r1", &key)]);
+    let secrets = Secrets {
+        ca_key: std::fs::read_to_string(&ca_key).unwrap(),
+        apns_key: None,
+    };
+    let failing = Failing::default();
+    for op in before {
+        failing.fail_next(op);
+    }
+    let storage = Box::new(Faulty {
+        inner: Box::new(FileStorage::new(dir)),
+        failing: failing.clone(),
+    });
+    let host = Arc::new(NativeHost::new(&config).unwrap());
+    let daemon = Arc::new(Daemon::new(config, secrets, storage, host).unwrap());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = daemon.router();
+    runtime.spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (runtime, base, failing)
+}
+
+/// `b"archive"` in base64.
+const ARCHIVE_BASE64: &str = "YXJjaGl2ZQ==";
+
+/// A trust with a blank reason is refused before its archive is written.
+#[test]
+fn a_refused_trust_writes_no_archive() {
+    let dir = common::scratch("storage-refused-trust");
+    let (_runtime, base, failing) = faulty_daemon(&dir, &[]);
+    failing.fail_next("save_blob");
+    failing.fail_next("remove_blob");
+    let body = serde_json::json!({ "project": "net", "archive": ARCHIVE_BASE64, "reason": "  " });
+    let (http, refused) = post(&base, "/api/trust", body);
+    assert_eq!(http, 400, "{refused}");
+    assert_eq!(failing.pending(), ["remove_blob", "save_blob"]);
+    assert!(!dir.join("blobs").exists());
+}
+
+/// A blob left behind by a stop, and not yet removed, has the name the next
+/// job's archive gets. Writing that archive takes it off the list to remove.
+#[test]
+fn a_blob_written_again_is_not_removed_as_a_dead_one() {
+    let dir = common::scratch("storage-live-blob");
+    FileStorage::new(&dir)
+        .save_blob("archive-1", b"left behind")
+        .unwrap();
+    // The start and the check before the archive is decoded each try the
+    // removal.
+    let (_runtime, base, failing) = faulty_daemon(&dir, &["remove_blob", "remove_blob"]);
+    let body =
+        serde_json::json!({ "project": "net", "archive": ARCHIVE_BASE64, "reason": "deploy" });
+    let (http, filed) = post(&base, "/api/trust", body);
+    assert_eq!(
+        (http, &filed["id"]),
+        (200, &serde_json::json!(1)),
+        "{filed}"
+    );
+    assert!(failing.all_taken(), "both removals were tried");
+    assert_eq!(
+        FileStorage::new(&dir)
+            .load_blob("archive-1")
+            .unwrap()
+            .as_deref(),
+        Some(&b"archive"[..])
+    );
 }
 
 /// A storage whose writes can be made to fail.

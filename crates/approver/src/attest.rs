@@ -21,7 +21,7 @@
 //! and it counts against the rate cap like any other request. A decline or
 //! a timeout costs the usual cooldown.
 
-use crate::host::{Duration, SystemTime};
+use crate::host::{Duration, SystemTime, UNIX_EPOCH};
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -202,13 +202,35 @@ pub enum AttestEvent {
 /// Every attest request in the form that outlives the process, each as a
 /// value of its own, so that one that cannot be read is dropped without the
 /// others.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AttestsSnapshot {
     #[serde(default)]
     pub attests: Vec<Value>,
+    /// The latest time the instance had seen.
+    #[serde(default = "epoch")]
+    pub high_water: SystemTime,
+}
+
+fn epoch() -> SystemTime {
+    UNIX_EPOCH
+}
+
+impl Default for AttestsSnapshot {
+    fn default() -> Self {
+        AttestsSnapshot {
+            attests: Vec::new(),
+            high_water: UNIX_EPOCH,
+        }
+    }
 }
 
 impl AttestsSnapshot {
+    /// Whether `other` holds the same requests. The high-water mark moves on
+    /// every call and is not by itself a reason to write.
+    pub fn same_state(&self, other: &AttestsSnapshot) -> bool {
+        self.attests == other.attests
+    }
+
     /// The ids [`Attests::restore`] asks the ledger about.
     pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
         self.attests.iter().filter_map(|a| a.get("id")?.as_u64())
@@ -228,10 +250,24 @@ fn backed(a: &Attest, ledger: &LedgerFacts) -> bool {
 
 /// Every attest request the daemon remembers: at most one waiting, and the
 /// finished ones for [`RESULT_TTL`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Attests {
     all: BTreeMap<u64, Attest>,
     events: Vec<AttestEvent>,
+    /// The latest time seen. Every `now` is raised to it, as
+    /// [`crate::job::Jobs`] does, so a clock that steps backward cannot
+    /// lengthen a request's life.
+    high_water: SystemTime,
+}
+
+impl Default for Attests {
+    fn default() -> Self {
+        Attests {
+            all: BTreeMap::new(),
+            events: Vec::new(),
+            high_water: UNIX_EPOCH,
+        }
+    }
 }
 
 impl Attests {
@@ -249,6 +285,7 @@ impl Attests {
                 // dropped at the next start.
                 .map(|a| serde_json::to_value(a).unwrap_or_default())
                 .collect(),
+            high_water: self.high_water,
         }
     }
 
@@ -258,6 +295,7 @@ impl Attests {
     /// out one hands out nothing and needs no line. Call it once, on a fresh
     /// instance. It returns what it left out.
     pub fn restore(&mut self, snapshot: AttestsSnapshot, ledger: &LedgerFacts) -> Vec<Dropped> {
+        self.high_water = self.high_water.max(snapshot.high_water);
         let mut dropped = Vec::new();
         for value in snapshot.attests {
             let id = value.get("id").and_then(Value::as_u64);
@@ -341,7 +379,7 @@ impl Attests {
         reason: &str,
         context: Option<String>,
     ) -> Result<Attest, Refusal> {
-        self.tick(now, gate, policy);
+        let now = self.tick(now, gate, policy);
         if !services.contains(&scope.service) {
             return Err(Refusal::UnknownService);
         }
@@ -414,7 +452,7 @@ impl Attests {
         assertion: serde_json::Value,
         device: &str,
     ) -> Result<(), Refusal> {
-        self.tick(now, gate, policy);
+        let now = self.tick(now, gate, policy);
         let a = self
             .all
             .get_mut(&id)
@@ -449,7 +487,7 @@ impl Attests {
         policy: &Policy,
         id: u64,
     ) -> Result<(), Refusal> {
-        self.tick(now, gate, policy);
+        let now = self.tick(now, gate, policy);
         let a = self
             .all
             .get_mut(&id)
@@ -490,7 +528,11 @@ impl Attests {
     /// Time out a waiting request past `pending_ttl` (counted as a decline,
     /// as of the moment it expired) and forget finished ones past
     /// [`RESULT_TTL`] or beyond [`MAX_FINISHED`].
-    pub fn tick(&mut self, now: SystemTime, gate: &mut Gate, policy: &Policy) {
+    /// Returns the time it acted as of, which is never earlier than one it
+    /// has seen.
+    pub fn tick(&mut self, now: SystemTime, gate: &mut Gate, policy: &Policy) -> SystemTime {
+        let now = now.max(self.high_water);
+        self.high_water = now;
         for a in self.all.values_mut() {
             let expiry = a.created + policy.pending_ttl;
             if a.state == AttestState::Waiting && expiry <= now {
@@ -518,6 +560,7 @@ impl Attests {
                 self.all.remove(id);
             }
         }
+        now
     }
 
     /// The events since the last call, oldest first.
@@ -842,6 +885,30 @@ mod tests {
 
         fn held(a: &Attests) -> Option<&Attest> {
             a.all.get(&7)
+        }
+
+        /// A clock set back across a restart reads as the latest time seen.
+        #[test]
+        fn a_clock_set_back_reads_as_the_latest_time_seen() {
+            let (mut before, events) = filed(false);
+            let (mut gate, policy) = (Gate::new(), Policy::default());
+            before.tick(t(200), &mut gate, &policy);
+            let (mut after, _) = restored(&before, &facts(&events));
+            let nonce = held(&after).unwrap().nonce.clone();
+            let scope = held(&after).unwrap().scope.clone();
+            after
+                .approve(
+                    t(10),
+                    &mut gate,
+                    &policy,
+                    7,
+                    &nonce,
+                    &scope,
+                    serde_json::json!({ "id": "x" }),
+                    "phone",
+                )
+                .unwrap();
+            assert_eq!(held(&after).unwrap().ended, Some(t(200)));
         }
 
         #[test]

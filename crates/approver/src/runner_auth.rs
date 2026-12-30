@@ -100,6 +100,8 @@ pub enum Keep {
 pub struct SavedNonce {
     pub runner: String,
     pub nonce: String,
+    /// The wall time it was recorded.
+    pub at: SystemTime,
 }
 
 /// Checks runner signatures and remembers recent nonces.
@@ -126,25 +128,45 @@ impl Verifier {
         self.seen
             .iter()
             .filter(|(_, _, _, keep)| *keep == Keep::Saved)
-            .filter_map(|(_, _, tag, _)| {
+            .filter_map(|(_, wall, tag, _)| {
                 let (runner, nonce) = tag.split_once('\n')?;
                 Some(SavedNonce {
                     runner: runner.to_owned(),
                     nonce: nonce.to_owned(),
+                    at: *wall,
                 })
             })
             .collect()
     }
 
-    /// Take up saved nonces. When each was recorded is not saved, so each is
-    /// kept a further [`NONCE_TTL`] from now, which is no shorter than it
-    /// had left. Call it once, on a fresh instance.
-    pub fn restore(&mut self, now: SystemTime, now_mono: Instant, nonces: Vec<SavedNonce>) {
-        self.seen
-            .extend(nonces.into_iter().take(MAX_NONCES).map(|n| {
-                let tag = format!("{}\n{}", n.runner, n.nonce);
-                (now_mono, now, tag, Keep::Saved)
-            }));
+    /// Take up saved nonces, but for those recorded more than [`NONCE_TTL`]
+    /// ago, whose requests are too old to be accepted whatever this
+    /// remembers; without that a daemon restarted often would never forget
+    /// one. The rest keep the wall time they were recorded at, and one from
+    /// the future counts as recorded now. The monotonic clock starts over,
+    /// so within this process each is held at least [`NONCE_TTL`] more.
+    /// Returns how many were left out. Call it once, on a fresh instance.
+    pub fn restore(
+        &mut self,
+        now: SystemTime,
+        now_mono: Instant,
+        nonces: Vec<SavedNonce>,
+    ) -> usize {
+        let saved = nonces.len();
+        self.seen.extend(
+            nonces
+                .into_iter()
+                .filter(|n| {
+                    now.duration_since(n.at)
+                        .map_or(true, |age| age <= NONCE_TTL)
+                })
+                .take(MAX_NONCES)
+                .map(|n| {
+                    let tag = format!("{}\n{}", n.runner, n.nonce);
+                    (now_mono, n.at.min(now), tag, Keep::Saved)
+                }),
+        );
+        saved - self.seen.len()
     }
 
     /// Verifies one request. `WrongRunner` for an unknown runner, a
@@ -721,6 +743,68 @@ mod tests {
         };
         assert_eq!(again(&mut next, "n1"), Err(Refusal::StaleSignature));
         assert_eq!(again(&mut next, "n2"), Ok(()));
+    }
+
+    /// One saved call by `v` at `now`.
+    fn call(v: &mut Verifier, k: &PrivateKey, now: u64, nonce: &str) -> Result<(), Refusal> {
+        let sig = signed(k, b"{}", now, nonce);
+        v.verify(
+            at(now),
+            mono(now),
+            "r1",
+            &sig,
+            parts(b"{}", now, nonce),
+            Keep::Saved,
+        )
+    }
+
+    /// A daemon that restarts more often than the nonce lifetime still
+    /// forgets old nonces, and still refuses a replay of a recent one.
+    #[test]
+    fn saved_nonces_age_across_restarts() {
+        let k = key();
+        let mut saved = Vec::new();
+        for life in 0..10 {
+            let now = NOW + life * 60;
+            let mut v = verifier(&[("r1", &k)]);
+            v.restore(at(now), mono(now), saved);
+            if life > 0 {
+                let last = format!("n{}", life - 1);
+                let sig = signed(&k, b"{}", now - 60, &last);
+                let replay = v.verify(
+                    at(now),
+                    mono(now),
+                    "r1",
+                    &sig,
+                    parts(b"{}", now - 60, &last),
+                    Keep::Saved,
+                );
+                assert_eq!(replay, Err(Refusal::StaleSignature), "life {life}");
+            }
+            call(&mut v, &k, now, &format!("n{life}")).unwrap();
+            saved = v.saved();
+            assert!(saved.len() <= 3, "life {life}: {}", saved.len());
+        }
+    }
+
+    #[test]
+    fn a_saved_nonce_from_the_future_counts_as_recorded_now() {
+        let k = key();
+        let mut v = verifier(&[("r1", &k)]);
+        let ahead = SavedNonce {
+            runner: "r1".into(),
+            nonce: "n1".into(),
+            at: at(NOW + 1000),
+        };
+        let old = SavedNonce {
+            nonce: "n2".into(),
+            at: at(NOW - 131),
+            ..ahead.clone()
+        };
+        assert_eq!(v.restore(at(NOW), mono(NOW), vec![ahead, old]), 1);
+        let saved = v.saved();
+        assert_eq!(saved.len(), 1);
+        assert_eq!((saved[0].nonce.as_str(), saved[0].at), ("n1", at(NOW)));
     }
 
     #[test]

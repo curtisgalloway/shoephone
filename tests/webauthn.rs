@@ -648,7 +648,7 @@ async fn an_assertion_over_the_wrong_origin_is_rejected() {
         "a failed ceremony must not consume the request"
     );
 
-    // A fresh ceremony (the failed finish already consumed the first one)
+    // A ceremony started again (the failed finish left the first one open)
     // with a correctly signed assertion succeeds.
     let resp = agent
         .post(format!("{base}/api/approve/start"))
@@ -735,7 +735,7 @@ async fn an_assertion_cannot_be_replayed() {
     assert_eq!(body["approved"], reply.id);
 
     // Replaying the identical finish body: the ceremony state was consumed
-    // by the first call, win or lose.
+    // by the call whose assertion verified.
     let resp = agent
         .post(format!("{base}/api/approve/finish"))
         .send_json(finish_body)
@@ -869,7 +869,7 @@ async fn a_regressing_counter_is_rejected() {
         .unwrap();
     expect_error(resp, 403, "assertion_rejected");
 
-    // The failed finish consumed that ceremony; start a fresh one and sign
+    // Start again (the failed finish used nothing up) and sign
     // with a counter that moves forward from the stored high-water mark.
     let resp = agent
         .post(format!("{base}/api/approve/start"))
@@ -1712,6 +1712,17 @@ async fn collectable_after_forget(kind: Approved, forgotten: Forgotten) -> bool 
             }
         };
         found.push(held);
+        // Dropped from the file too, and not only from what was answered.
+        // An attest request is under `attests`, a job under `jobs`.
+        if found == [false] {
+            let state = std::fs::read_to_string(dir.join("state.json")).unwrap();
+            let state: serde_json::Value = serde_json::from_str(&state).unwrap();
+            let (list, held) = match kind {
+                Approved::Attest => ("attests", &state["attests"]["attests"]),
+                _ => ("jobs", &state["jobs"]["jobs"]),
+            };
+            assert_eq!(held, &serde_json::json!([]), "{list}");
+        }
     }
     let kept = found == [true, true];
     assert!(kept || found == [false, false], "{found:?}");

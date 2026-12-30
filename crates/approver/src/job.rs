@@ -507,6 +507,16 @@ enum Class {
     Recipe,
 }
 
+impl Class {
+    fn of(kind: &JobKind) -> Class {
+        if kind.is_recipe() {
+            Class::Recipe
+        } else {
+            Class::Terraform
+        }
+    }
+}
+
 /// Every job, in the form that outlives the process: what [`Jobs::snapshot`]
 /// gives and [`Jobs::restore`] takes. Each job is kept as a value of its own,
 /// so that one that cannot be read is dropped without the others.
@@ -862,6 +872,31 @@ impl Jobs {
         Ok(())
     }
 
+    /// Everything [`Jobs::request`] can refuse, in its order, changing
+    /// nothing. Returns the reason as the job would keep it. A caller that
+    /// writes something for the job asks this first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_request(
+        &self,
+        now: SystemTime,
+        gate: &Gate,
+        policy: &Policy,
+        project: &str,
+        kind: &JobKind,
+        reason: &str,
+    ) -> Result<String, Refusal> {
+        let now = now.max(self.high_water);
+        let class = Class::of(kind);
+        self.known(class, project)?;
+        let reason = printable(reason.trim(), 200);
+        if reason.is_empty() {
+            return Err(Refusal::NoReason);
+        }
+        self.admission(class, policy, project)?;
+        gate.check(now, policy)?;
+        Ok(reason)
+    }
+
     /// What [`Jobs::request`] would refuse for a `trust` or `apply` of
     /// `project` at `now`, in the same order, without changing anything. A
     /// cheap check to run before the agent's payload is decoded or hashed;
@@ -917,17 +952,7 @@ impl Jobs {
     ) -> Result<Job, Refusal> {
         let now = self.clamp(now);
         self.prune(now);
-        let class = if kind.is_recipe() {
-            Class::Recipe
-        } else {
-            Class::Terraform
-        };
-        self.known(class, project)?;
-        let reason = printable(reason.trim(), 200);
-        if reason.is_empty() {
-            return Err(Refusal::NoReason);
-        }
-        self.admission(class, policy, project)?;
+        let reason = self.check_request(now, gate, policy, project, &kind, reason)?;
         gate.tick(now, policy);
         gate.admit(now, policy, Occupant::Job(id))?;
         let job = Job {

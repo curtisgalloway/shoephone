@@ -95,6 +95,8 @@ struct Inner {
     /// `drain_and_append` only writes again when `grants.next_id()` has
     /// actually moved past it.
     persisted_next_id: u64,
+    /// Pushes for what a start ledgered, sent with the next call's.
+    held: Vec<Push>,
     /// Signed certificates already handed out, keyed by window id, so a
     /// window's silent re-request that `Grants::issue` says to reuse gets
     /// back the identical certificate string. See the `issue` handler.
@@ -172,6 +174,7 @@ impl Inner {
             enroll: None,
             ledger_failed: None,
             persisted_next_id: 0,
+            held: Vec::new(),
             issued: HashMap::new(),
             activities: HashMap::new(),
             jobs: Jobs::new(BTreeMap::new()),
@@ -318,7 +321,7 @@ impl SavedState {
         self.grants.same_state(&other.grants)
             && self.activities == other.activities
             && self.jobs.same_state(&other.jobs)
-            && self.attests == other.attests
+            && self.attests.same_state(&other.attests)
             && self.meta == other.meta
             && self.summaries == other.summaries
             && self.claimed == other.claimed
@@ -372,7 +375,7 @@ struct ActivityToken {
 
 /// What an approval ceremony is over: the SSH request, job or attest request
 /// that was waiting when it started. At most one of them exists.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 enum CeremonyScope {
     Ssh(Scope),
     Job(JobScope),
@@ -631,6 +634,7 @@ impl Daemon {
                 enroll: None,
                 ledger_failed: None,
                 persisted_next_id: next_id,
+                held: Vec::new(),
                 issued: HashMap::new(),
                 activities: HashMap::new(),
                 jobs,
@@ -659,9 +663,10 @@ impl Daemon {
     /// job needs.
     ///
     /// These are writes made outside [`Storage::atomic`], and a stop between
-    /// any two is safe: the state is written whole, so a next start either
-    /// reads the old one and decides the same again or reads the new one,
-    /// and a blob it did not get to is still unneeded then.
+    /// any two is safe: the ledger is written first and the state is written
+    /// whole, so a next start either reads the old one and decides the same
+    /// again or reads the new one, and a blob it did not get to is still
+    /// unneeded then.
     fn settle_start(&self, saved: Option<SavedState>) -> Result<(), String> {
         let mut inner = self.inner.lock().expect("daemon lock");
         let restored = saved.is_some();
@@ -680,6 +685,13 @@ impl Daemon {
                 .extend(names.into_iter().filter(|n| !needed.contains(n))),
             Err(e) => self.host.log(&format!("shoephoned: blobs: {e}")),
         }
+        // The ledger first, as after any call: restoring can time a request
+        // out, and the state saved below no longer holds it. The pushes wait
+        // for the next call, because a daemon is made before there is
+        // anything to send them with.
+        let now = self.host.now();
+        let pushes = self.drain_and_append(&mut inner, now);
+        inner.held = pushes;
         if restored || !inner.dead_blobs.is_empty() {
             self.persist_state(&mut inner);
         }
@@ -743,12 +755,19 @@ impl Daemon {
         self.restore_catalogs(inner, state.catalogs);
         self.restore_certificates(inner, state.certificates);
         self.restore_ceremonies(inner, state.approve, state.enroll);
-        let nonces = state
+        let saved = state.nonces.len();
+        let nonces: Vec<_> = state
             .nonces
             .into_iter()
             .filter_map(|n| serde_json::from_value(n).ok())
             .collect();
-        inner.verifier.restore(now, self.host.monotonic(), nonces);
+        let unreadable = saved - nonces.len();
+        let gone = unreadable + inner.verifier.restore(now, self.host.monotonic(), nonces);
+        if gone > 0 {
+            self.host.log(&format!(
+                "shoephoned: not restoring {gone} saved runner nonce(s): too old or unreadable"
+            ));
+        }
         // Drops what is kept beside a job that is no longer there.
         prune_jobs(inner, now);
 
@@ -886,10 +905,27 @@ impl Daemon {
     fn restore_ceremonies(&self, inner: &mut Inner, approve: Option<Value>, enroll: Option<Value>) {
         let now = self.host.now();
         let open = |started: SystemTime| started <= now && started + CEREMONY_TTL > now;
-        if let Some(over) = approve
-            .and_then(|v| serde_json::from_value::<ApprovalOver>(v).ok())
-            .filter(|over| open(over.started) && !inner.devices.is_empty())
-        {
+        let dropped = |what: &str, why: &str| {
+            self.host.log(&format!(
+                "shoephoned: not restoring the {what} in progress: {why}"
+            ));
+        };
+        let approve = approve.and_then(|v| match serde_json::from_value::<ApprovalOver>(v) {
+            Ok(over) if !open(over.started) => {
+                dropped("approval", "it has expired");
+                None
+            }
+            Ok(_) if inner.devices.is_empty() => {
+                dropped("approval", "no device is enrolled");
+                None
+            }
+            Ok(over) => Some(over),
+            Err(_) => {
+                dropped("approval", "it cannot be read");
+                None
+            }
+        });
+        if let Some(over) = approve {
             let started = over
                 .scope
                 .challenge(&over.nonce)
@@ -897,22 +933,33 @@ impl Daemon {
                 .and_then(|bound| self.start_authentication(&inner.devices, &bound));
             match started {
                 Ok((_, auth)) => inner.approve = Some(ApproveCeremony { over, auth }),
-                Err(e) => self.host.log(&format!(
-                    "shoephoned: not restoring the approval in progress: {e}"
-                )),
+                Err(e) => dropped("approval", &e),
             }
         }
-        inner.enroll = enroll
-            .and_then(|v| serde_json::from_value::<EnrollCeremony>(v).ok())
-            .filter(|c| open(c.started))
-            .filter(|c| {
-                matches!(
+        inner.enroll = enroll.and_then(|v| match serde_json::from_value::<EnrollCeremony>(v) {
+            Ok(c) if !open(c.started) => {
+                dropped("enrollment", "it has expired");
+                None
+            }
+            Ok(c)
+                if matches!(
                     self.storage.load_enroll_code(),
                     Ok(Some(code)) if code.sha256 == c.code_sha256
                         && code.device_name == c.device_name
                         && code.expires_at > store::unix(now)
-                )
-            });
+                ) =>
+            {
+                Some(c)
+            }
+            Ok(_) => {
+                dropped("enrollment", "its console code is not the open one");
+                None
+            }
+            Err(_) => {
+                dropped("enrollment", "it cannot be read");
+                None
+            }
+        });
     }
 
     /// Start the library's side of an approval: any enrolled device may
@@ -953,7 +1000,7 @@ impl Daemon {
                 .ok()
                 .map(|c| (CatalogBody { recipes: c.recipes }, c.asked))
                 .filter(|(catalog, _)| check_catalog(catalog).is_ok());
-            let Some((mut catalog, asked)) = saved else {
+            let Some((mut catalog, mut asked)) = saved else {
                 self.host.log(&format!(
                     "shoephoned: the saved recipe catalog of runner {runner:?} cannot be used; asking again"
                 ));
@@ -962,6 +1009,9 @@ impl Daemon {
             catalog
                 .recipes
                 .retain(|r| configured().any(|name| *name == r.name));
+            // Cut the same way, so that a recipe given back later counts as
+            // added since the runner last sent its catalog.
+            asked.retain(|a| configured().any(|name| name == a));
             inner.catalog_asked.insert(runner.clone(), asked);
             inner.catalogs.insert(runner, catalog.recipes);
         }
@@ -988,10 +1038,14 @@ impl Daemon {
         }
     }
 
-    fn save_blob(&self, name: &str, bytes: &[u8]) -> Result<(), Fail> {
+    fn save_blob(&self, inner: &mut Inner, name: &str, bytes: &[u8]) -> Result<(), Fail> {
         self.storage
             .save_blob(name, bytes)
-            .map_err(|e| self.commit_failed(&e))
+            .map_err(|e| self.commit_failed(&e))?;
+        // A blob a stop left behind can have this name, and still be waiting
+        // to be removed. It is live now.
+        inner.dead_blobs.remove(name);
+        Ok(())
     }
 
     /// Job `id`'s display text, or `None`, with a log line, when it cannot
@@ -1062,11 +1116,13 @@ impl Daemon {
             .atomic(&mut || {
                 let f = f.take().ok_or("the storage ran a call twice")?;
                 let out = f(&mut inner);
-                let pushes = self.drain_and_append(&mut inner);
+                let now = self.host.now();
+                let mut pushes = std::mem::take(&mut inner.held);
+                pushes.extend(self.drain_and_append(&mut inner, now));
                 let targets = push_targets(&inner);
-                let badge = badge_count(&mut inner, self.host.now());
-                let reaped = reap_activities(&mut inner, self.host.now());
-                prune_jobs(&mut inner, self.host.now());
+                let badge = badge_count(&mut inner, now);
+                let reaped = reap_activities(&mut inner, now);
+                prune_jobs(&mut inner, now);
                 self.persist_state(&mut inner);
                 done = Some((out, pushes, targets, badge, reaped));
                 Ok(())
@@ -1148,27 +1204,14 @@ impl Daemon {
         }
     }
 
-    /// End the Live Activities of windows that have expired. A kill is
-    /// caught by [`Daemon::with`]; expiry sends no request, so the server
-    /// calls this on a timer.
+    /// Expire what is due and end the Live Activities of windows that have
+    /// gone. Expiry sends no request, so the server calls this on a timer.
+    /// It is a call that does nothing of its own, so that what it expires is
+    /// ledgered, pushed and saved as after any other, and a write that failed
+    /// earlier is tried again.
     pub fn reap_expired(&self) {
-        let mut inner = self.inner.lock().expect("daemon lock");
-        let mut reaped = Vec::new();
-        let committed = self.storage.atomic(&mut || {
-            reaped = reap_activities(&mut inner, self.host.now());
-            prune_jobs(&mut inner, self.host.now());
-            // Also the retry for a write that failed earlier; it is a no-op
-            // when nothing changed since the last successful one.
-            self.persist_state(&mut inner);
-            Ok(())
-        });
-        drop(inner);
-        match committed {
-            Ok(()) => self.dispatch_activity_ends(reaped),
-            Err(e) => {
-                self.commit_failed(&e);
-            }
-        }
+        // A failed commit is logged where it fails.
+        let _ = self.with(|_| ());
     }
 
     /// Like [`Daemon::with`], but for calls that must refuse rather than
@@ -1221,7 +1264,8 @@ impl Daemon {
             .atomic(&mut || {
                 let f = f.take().ok_or("the storage ran a call twice")?;
                 let out = f(&mut inner);
-                let mut pushes = self.drain_and_append(&mut inner);
+                let now = self.host.now();
+                let mut pushes = self.drain_and_append(&mut inner, now);
                 let append_failed = inner.ledger_failed.is_some();
                 let (mut out, mut taken) = match out {
                     Ok((_, taken)) if append_failed => {
@@ -1237,10 +1281,11 @@ impl Daemon {
                     Ok((value, taken)) => (Ok(value), Some(taken)),
                     Err(e) => (Err(e), None),
                 };
+                pushes.splice(0..0, std::mem::take(&mut inner.held));
                 let targets = push_targets(&inner);
-                let badge = badge_count(&mut inner, self.host.now());
-                let reaped = reap_activities(&mut inner, self.host.now());
-                prune_jobs(&mut inner, self.host.now());
+                let badge = badge_count(&mut inner, now);
+                let reaped = reap_activities(&mut inner, now);
+                prune_jobs(&mut inner, now);
                 if !self.persist_state(&mut inner)
                     && must_save
                     && let (Some(taken), Some(undo)) = (taken.take(), undo.take())
@@ -1295,7 +1340,11 @@ impl Daemon {
     /// `issue` each push one when they call `take_id`), so this never does
     /// avoidable work, but it also never assumes that pairing rather than
     /// re-deriving it, which is one fewer thing to keep in sync by hand.
-    fn drain_and_append(&self, inner: &mut Inner) -> Vec<Push> {
+    fn drain_and_append(&self, inner: &mut Inner, now: SystemTime) -> Vec<Push> {
+        // Expire what is due at `now` first. The caller does the rest of its
+        // work as of the same moment, so nothing after this queues an event
+        // that the saved state would get ahead of.
+        inner.grants.windows(now);
         let events = inner.grants.take_events();
         let job_events = inner.jobs.take_events();
         let attest_events = inner.attests.take_events();
@@ -1879,9 +1928,9 @@ fn window_id_for(
 }
 
 /// Drop cached certificates for windows that have since closed, so the
-/// cache does not grow across a long-running daemon's lifetime. Run once
-/// per `issue` call instead of on a timer: it costs nothing when the window
-/// count is small, and needs no extra background task.
+/// cache does not grow across a long-running daemon's lifetime. Run on each
+/// `issue` call and as part of [`prune_jobs`], so also from the reaper's
+/// timer: it costs nothing when the window count is small.
 fn prune_issued_cache(inner: &mut Inner, now: SystemTime) {
     let live: HashSet<u64> = inner.grants.windows(now).iter().map(|w| w.id).collect();
     inner.issued.retain(|id, _| live.contains(id));
@@ -1963,29 +2012,31 @@ fn file_job(
         check(inner, &policy)?;
         settle_lapsed(inner, now, &policy);
         prune_jobs(inner, now);
+        // Nothing is written for a request that is going to be refused.
+        inner.jobs.check_request(
+            now,
+            inner.grants.gate_mut(),
+            &policy,
+            project,
+            &kind,
+            reason,
+        )?;
         let id = inner.grants.next_id();
         // The archive is on disk before the job that needs it exists.
         if let Some(bytes) = &archive {
-            d.save_blob(&archive_blob(id), bytes)?;
+            d.save_blob(inner, &archive_blob(id), bytes)?;
         }
         let mut entropy = ca::OsEntropy;
-        let job = inner
-            .jobs
-            .request(
-                now,
-                inner.grants.gate_mut(),
-                &policy,
-                &mut entropy,
-                id,
-                project,
-                kind,
-                reason,
-            )
-            .inspect_err(|_| {
-                if archive.is_some() {
-                    d.discard_blob(&archive_blob(id));
-                }
-            })?;
+        let job = inner.jobs.request(
+            now,
+            inner.grants.gate_mut(),
+            &policy,
+            &mut entropy,
+            id,
+            project,
+            kind,
+            reason,
+        )?;
         let taken = inner.grants.allocate_id();
         debug_assert_eq!(taken, id, "the id peeked is the id taken");
         if archive.is_some() {
@@ -2621,11 +2672,21 @@ async fn approve_start(State(d): App, Json(body): Json<ById>) -> Reply<RequestCh
                 },
             },
         };
+        // A ceremony already open over the same thing keeps its start while
+        // at least half its time is left. This call takes no credential, and
+        // without that every one of them would write the state.
+        let started = inner
+            .approve
+            .as_ref()
+            .map(|c| &c.over)
+            .filter(|o| o.id == body.id && o.nonce == nonce && o.scope == scope)
+            .filter(|o| now + CEREMONY_TTL / 2 <= o.started + CEREMONY_TTL)
+            .map_or(now, |o| o.started);
         let over = ApprovalOver {
             id: body.id,
             nonce,
             scope,
-            started: now,
+            started,
         };
         let bound = over.scope.challenge(&over.nonce).ok_or_else(|| {
             Fail::new(
@@ -2648,9 +2709,11 @@ async fn approve_finish(
 ) -> Reply<serde_json::Value> {
     let (now, policy) = (d.host.now(), d.config.policy());
     d.audited(|inner| {
+        // Used up only once the assertion verifies: an unauthenticated call
+        // with a wrong id or a bad assertion changes nothing.
         let ceremony = inner
             .approve
-            .take()
+            .as_ref()
             .filter(|c| c.over.id == body.id && c.over.started + CEREMONY_TTL > now)
             .ok_or_else(|| {
                 Fail::new(
@@ -2663,6 +2726,8 @@ async fn approve_finish(
             .webauthn
             .finish_securitykey_authentication(&body.credential, &ceremony.auth)
             .map_err(|e| Fail::new(StatusCode::FORBIDDEN, "assertion_rejected", e.to_string()))?;
+        let over = ceremony.over.clone();
+        inner.approve = None;
         // The flags are re-read on every assertion: a credential can turn
         // backup-eligible after enrollment (never the reverse), and a device
         // enrolled while the stopgap was on must stop working once it is off.
@@ -2694,7 +2759,7 @@ async fn approve_finish(
         }
         let ApprovalOver {
             id, nonce, scope, ..
-        } = ceremony.over;
+        } = over;
         match scope {
             CeremonyScope::Ssh(scope) => {
                 let approval = Approval { id, nonce, scope };
@@ -4048,7 +4113,7 @@ async fn runner_submit(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<
         if working {
             let text =
                 serde_json::to_vec(&req.display).map_err(|e| Fail::internal(e.to_string()))?;
-            d.save_blob(&name, &text)?;
+            d.save_blob(inner, &name, &text)?;
         }
         let mut entropy = ca::OsEntropy;
         inner
@@ -4125,10 +4190,11 @@ async fn runner_claim(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<C
     let now = d.host.now();
     // The claim is saved before it is answered, so that a restart never
     // hands the job out again. A claim writes no ledger line, so one that
-    // cannot be saved is taken back with nothing to contradict it, and a
-    // restart then finds the job approved and never yet handed out. A stop
-    // after the save and before the reply leaves it claimed and never
-    // handed out: that is the side to fail on.
+    // cannot be saved is taken back with nothing to contradict it: the job
+    // stays approved in this process and a later write saves it. A restart
+    // before then finds the state file removed, as after any failed write,
+    // and the job gone. A stop after the save and before the reply leaves it
+    // claimed and never handed out: that is the side to fail on.
     d.audited_and_saved(
         |inner| {
             refresh_trusted(&d, inner)?;
