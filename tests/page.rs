@@ -129,6 +129,17 @@ const withChallenge = async (job, bytes) => {
       assert.equal(c.delete + c.replace > 0, v.scope.destructive, v.name);
     }
   }
+  // The second trust text, from the app's own vectors: built and accepted.
+  assert.ok(V2.vectors.length >= 3);
+  for (const v of V2.vectors) {
+    const bytes = trustBytes(v.scope, v.nonce);
+    assert.equal(bytes, v.bytes_to_sign, v.name);
+    assert.equal(await sha(bytes), v.challenge_sha256_hex, v.name);
+    const scope = {kind: 'trust', ...v.scope};
+    assert.equal(scopeWellFormed(scope), true, v.name);
+    assert.equal(scopeWellFormed({...scope, runner_nonce: 'e'.repeat(63)}), false, v.name);
+    assert.equal(scopeWellFormed({...scope, runner_nonce: 'e'.repeat(56) + '\nnonce=x'}), false, v.name);
+  }
   assert.equal(parseAddressText('create a\nbogus b\n'), null);
   assert.equal(parseAddressText('create a\nupdate x'), null);
   assert.equal(parseAddressText('create a\u2028update x\n'), null);
@@ -400,7 +411,10 @@ const withChallenge = async (job, bytes) => {
 fn page_rebuilds_trust_and_apply_bytes() {
     let script = inline_script(PAGE);
     let vectors = include_str!("fixtures/job-scope-vectors.json");
-    let program = format!("{NODE_PRELUDE}\n{script}\nconst V = {vectors};\n{NODE_HARNESS}\n");
+    let v2 = include_str!("fixtures/trust-v2-vectors.json");
+    let program = format!(
+        "{NODE_PRELUDE}\n{script}\nconst V = {vectors};\nconst V2 = {v2};\n{NODE_HARNESS}\n"
+    );
     let mut child = match Command::new("node")
         .arg("-")
         .stdin(Stdio::piped())

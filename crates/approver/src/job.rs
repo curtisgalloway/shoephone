@@ -1619,6 +1619,7 @@ mod tests {
 
     fn trust_scope() -> JobScope {
         JobScope::Trust(TrustScope {
+            runner_nonce: None,
             project: "web".into(),
             baseline: None,
             candidate: "a".repeat(64),

@@ -59,7 +59,7 @@ use crate::job::{
 };
 use crate::notify::{Apns, Notifier, Push};
 use crate::request_auth::{Keep, Verifier};
-use crate::scope::{self, Action, ApplyScope, BaselineStatus, Counts, RecipeScope, TrustScope};
+use crate::scope::{self, Action, BaselineStatus, RecipeScope, TrustScope};
 use crate::signin::{self, SealKey, Session, UsedSignin, ct_eq};
 use crate::storage::Storage;
 use crate::store::{self, Announcement, Device, EnrollCode, LedgerEntry, TrustRecord};
@@ -3927,40 +3927,10 @@ fn baseline_name(b: BaselineStatus) -> &'static str {
 
 fn scope_from_wire(w: JobScopeWire) -> Result<JobScope, Fail> {
     Ok(match w {
-        JobScopeWire::Trust(t) => JobScope::Trust(TrustScope {
-            project: t.project,
-            baseline: t.baseline,
-            candidate: t.candidate,
-            diff: t.diff,
-            schema: t.schema,
-            policy_version: t.policy_version,
-            files_changed: t.files_changed,
-            lines_added: t.lines_added,
-            lines_removed: t.lines_removed,
-            schema_changed: t.schema_changed,
-        }),
-        JobScopeWire::Apply(a) => JobScope::Apply(ApplyScope {
-            project: a.project,
-            revision: a.revision,
-            schema: a.schema,
-            manifest: a.manifest,
-            baseline_manifest: a.baseline_manifest,
-            baseline_status: match a.baseline_status.as_str() {
-                "none" => BaselineStatus::None,
-                "applied" => BaselineStatus::Applied,
-                "uncertain" => BaselineStatus::Uncertain,
-                other => return Err(bad_request(format!("unknown baseline_status {other:?}"))),
-            },
-            plan: a.plan,
-            destructive: a.destructive,
-            counts: Counts {
-                create: a.counts.create,
-                update: a.counts.update,
-                replace: a.counts.replace,
-                delete: a.counts.delete,
-            },
-            addresses: a.addresses,
-        }),
+        JobScopeWire::Trust(t) => JobScope::Trust(t.to_scope()),
+        JobScopeWire::Apply(a) => JobScope::Apply(a.to_scope().ok_or_else(|| {
+            bad_request(format!("unknown baseline_status {:?}", a.baseline_status))
+        })?),
         JobScopeWire::Recipe(r) => JobScope::Recipe(RecipeScope {
             recipe: r.recipe,
             definition: r.definition,
@@ -3985,6 +3955,7 @@ fn scope_to_wire(s: &JobScope) -> JobScopeWire {
             lines_added: t.lines_added,
             lines_removed: t.lines_removed,
             schema_changed: t.schema_changed,
+            runner_nonce: t.runner_nonce.clone(),
         }),
         JobScope::Apply(a) => JobScopeWire::Apply(ApplyScopeWire {
             project: a.project.clone(),
@@ -5753,6 +5724,7 @@ mod tests {
             lines_added: 1,
             lines_removed: 0,
             schema_changed: false,
+            runner_nonce: None,
         });
         let display = DisplayWire {
             diff: Some(diff.into()),
@@ -5802,6 +5774,7 @@ mod tests {
             lines_added: 1,
             lines_removed: 0,
             schema_changed: false,
+            runner_nonce: None,
         });
         assert!(recipe_needs_es256(&recipe, true).is_ok());
         let refused = recipe_needs_es256(&recipe, false).unwrap_err();
@@ -5853,6 +5826,7 @@ mod tests {
             lines_added: 1,
             lines_removed: 0,
             schema_changed: false,
+            runner_nonce: None,
         });
         // With no approval the answer is, byte for byte, the scope alone:
         // what a trust's and an apply's claim has always been.

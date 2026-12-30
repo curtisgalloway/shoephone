@@ -563,6 +563,7 @@ pub fn review(
         lines_added: rendered.added,
         lines_removed: rendered.removed,
         schema_changed,
+        runner_nonce: None,
     };
     if !scope.is_well_formed() {
         return Err(fail("review_malformed", "the review scope is malformed"));
@@ -713,6 +714,7 @@ pub fn review_worker(job_dir: &Path) -> Result<(), WorkerError> {
                         lines_added: s.lines_added,
                         lines_removed: s.lines_removed,
                         schema_changed: s.schema_changed,
+                        runner_nonce: None,
                     }),
                     diff: r.diff,
                     verify_command: Some(r.verify_command).filter(|c| !c.is_empty()),
