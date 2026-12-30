@@ -287,8 +287,7 @@ fn write_new_key(path: &Path, key: &str) -> std::io::Result<()> {
     written
 }
 
-/// `keygen`: make the key this machine signs with, and print the daemon's
-/// table for it. The private half goes to the file and nowhere else.
+/// What `keygen` without a usable `--name` says.
 fn keygen_usage() -> Status {
     eprintln!(
         "shoephone: keygen needs --name, 1 to 64 letters, digits, dots, underscores or hyphens; try --skill"
@@ -296,6 +295,8 @@ fn keygen_usage() -> Status {
     Status::Usage
 }
 
+/// `keygen`: make the key this machine signs with, and print the daemon's
+/// table for it. The private half goes to the file and nowhere else.
 fn keygen(opts: &Opts) -> Status {
     let Some(name) = opts.name.as_deref().filter(|n| slug(n)) else {
         return keygen_usage();

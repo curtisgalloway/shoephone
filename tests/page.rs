@@ -863,6 +863,7 @@ const assert = require('node:assert/strict');
   document.createElement = () => ({style: {}, classList: {toggle() {}, add() {}, remove() {}},
     append() {}, replaceChildren() {}, setAttribute() {}});
   let signedInNow = false;
+  let synced = null;
   const sent = [];
   const state = {pending: {id: 1, host: 'web01', principal: 'p', public_key: 'k', ends_at: 0,
     match_code: 'M', nonce: 'n', requester: 'box', reason: 'r', fingerprint: 'f', created: 0, expires: 0},
@@ -872,6 +873,7 @@ const assert = require('node:assert/strict');
     sent.push([path, options]);
     if (path === '/api/signin/start') return reply(200, {sealed: 'S', options: {publicKey: {challenge: 'AAAA', allowCredentials: [{id: 'AAAA'}]}}});
     if (path === '/api/signin/finish') { signedInNow = true; return reply(200, {ends_at: 1}); }
+    if (synced && ((options || {}).method || 'GET') === synced) return reply(403, {code: 'synced_credential', error: 'syncs'});
     if (!signedInNow) return reply(401, {code: 'signin_required', error: 'sign in to use this'});
     return reply(200, path === '/api/ledger' ? [] : state);
   };
@@ -894,6 +896,18 @@ const assert = require('node:assert/strict');
   assert.equal(JSON.parse(finish.body).sealed, 'S');
   assert.equal(hidden.signin, true);
   assert.equal(current.id, 1);
+
+  synced = 'POST';
+  await assert.rejects(api('/api/approve/finish', {}), /syncs/);
+  assert.equal(hidden.signin, true, 'a refused key ends no session');
+  assert.equal(current.id, 1);
+  synced = 'GET';
+  await refresh();
+  assert.equal(hidden.signin, false, 'a session whose device is refused has ended');
+  assert.equal(current, null);
+  synced = null;
+  await refresh();
+  assert.equal(hidden.signin, true);
 
   signedInNow = false;
   await refresh();

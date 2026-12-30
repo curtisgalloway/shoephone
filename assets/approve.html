@@ -129,7 +129,9 @@ async function api(path, body) {
   const r = await fetch(path, body === undefined ? {} : {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body)});
   const j = await r.json().catch(() => ({}));
   if (!r.ok) {
-    if (r.status === 401 || j.code === 'synced_credential') signedOut();
+    // A read is refused as synced only for the session's own device. A post
+    // can be refused for the key just tapped, which ends no session.
+    if (r.status === 401 || (body === undefined && j.code === 'synced_credential')) signedOut();
     throw new Error(j.error || `${r.status}`);
   }
   return j;
