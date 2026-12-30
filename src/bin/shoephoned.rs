@@ -34,14 +34,15 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use shoephone::ca::{OsEntropy, UserCa, UserCaFiles as _};
+use shoephone::admin::{self, Enrollment, Forgotten};
+use shoephone::ca::{UserCa, UserCaFiles as _};
 use shoephone::config::Config;
+use shoephone::console;
 use shoephone::exit::{Status, VERSION};
 use shoephone::file_storage::{FileStorage, LockError};
-use shoephone::grant::Entropy;
 use shoephone::native;
 use shoephone::server;
-use shoephone::store::{self, EnrollCode, Store};
+use shoephone::store::Store;
 
 /// Set only by this repository's tests.
 const ALLOW_TEST_HOOKS: &str = "SHOEPHONED_ALLOW_TEST_HOOKS";
@@ -179,8 +180,7 @@ fn run(args: &[String]) -> Status {
         (Some("serve"), None, None) => serve(config),
         (Some("init-ca"), None, None) => init_ca(&config.ca_key),
         (Some("enroll"), Some(name), None) => enroll(&config, &name),
-        (Some("devices"), None, None) if parsed.export_keys => export_keys(&config),
-        (Some("devices"), None, None) => devices(&config),
+        (Some("devices"), None, None) => devices(&config, parsed.export_keys),
         (Some("forget"), Some(target), None) | (Some("forget"), None, Some(target)) => {
             forget(&config, &target)
         }
@@ -269,79 +269,24 @@ fn daemon_is_listening(listen: &str) -> bool {
         .any(|a| TcpStream::connect_timeout(&a, Duration::from_millis(500)).is_ok())
 }
 
-fn devices(config: &Config) -> Status {
-    let store = Store::new(&config.state_dir);
-    let devices = match store.load_devices() {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("shoephoned: {e}");
-            return Status::Precondition;
-        }
-    };
-    if devices.is_empty() {
-        eprintln!("shoephoned: no enrolled devices; `shoephoned enroll --name <device>`");
-        return Status::Empty;
+fn devices(config: &Config, export_keys: bool) -> Status {
+    match admin::devices(&Store::new(&config.state_dir), export_keys) {
+        Ok(reply) => console::devices("shoephoned", &reply),
+        Err(e) => failed(&e),
     }
-    for d in &devices {
-        // Say which devices cannot be pushed to, because that is the
-        // difference an operator is usually looking for: a device enrolled
-        // before per-device push secrets existed is refused at
-        // push/register and silently receives nothing.
-        let push = match (&d.push_token, &d.push_secret_sha256) {
-            (Some(_), Some(_)) => "push ok",
-            (Some(_), None) => "push token but no secret: re-enroll for notifications",
-            (None, _) => "no push token registered",
-        };
-        // Epoch seconds, as the daemon stores them, plus an age: which
-        // enrollment is the stale one is the question this list answers.
-        let age = store::unix(SystemTime::now()).saturating_sub(d.enrolled_at) / 86_400;
-        // The handle first: it is the only field guaranteed to identify one
-        // device, and it is what `forget --id` takes.
-        println!(
-            "{}\t{}\t{}\t{age}d ago\t{}",
-            d.handle(),
-            d.name,
-            d.enrolled_at,
-            push
-        );
-    }
-    Status::Ok
 }
 
-/// `devices --export-keys`: the enrolled devices' public keys on stdout, as
-/// the tables a runner's configuration takes. Stdout holds only those
-/// tables; anything said about a device goes to stderr.
-fn export_keys(config: &Config) -> Status {
-    let devices = match Store::new(&config.state_dir).load_devices() {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("shoephoned: {e}");
-            return Status::Precondition;
-        }
-    };
-    if devices.is_empty() {
-        eprintln!("shoephoned: no enrolled devices; `shoephoned enroll --name <device>`");
-        return Status::Empty;
-    }
-    let (text, skipped) = store::export_approver_keys(&devices);
-    for handle in &skipped {
-        eprintln!(
-            "shoephoned: device {handle} is left out: its key is not ES256, which is the only \
-             kind a runner checks"
-        );
-    }
-    if text.is_empty() {
-        return Status::Empty;
-    }
-    print!("{text}");
-    Status::Ok
+fn failed(why: &str) -> Status {
+    eprintln!("shoephoned: {why}");
+    Status::Precondition
 }
 
 /// Remove an enrolled approver.
 ///
-/// There is no remote form of this and there should not be: the approver is
-/// the root of the whole model, so the ability to remove one must not be
-/// reachable by anything the approver authorizes. Same custody as `enroll`.
+/// The approver is the root of the whole model, so the ability to remove one
+/// must not be reachable by anything the approver authorizes: the console, or
+/// the Worker's `ADMIN_TOKEN`, which only the operator holds. Same custody as
+/// `enroll`.
 fn forget(config: &Config, target: &str) -> Status {
     if daemon_is_listening(&config.listen) {
         eprintln!(
@@ -355,233 +300,55 @@ fn forget(config: &Config, target: &str) -> Status {
         return Status::Precondition;
     }
     let store = Store::new(&config.state_dir);
-    let matches = match store.match_devices(target) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("shoephoned: {e}");
-            return Status::Precondition;
-        }
+    let reply = match admin::forget(&store, target, SystemTime::now()) {
+        Ok(reply) => reply,
+        Err(e) => return failed(&e),
     };
-    // Names are not unique and the ambiguous case is the common one: a
-    // replacement enrolled under the name it replaces. Resolving it by
-    // picking one, or by removing both, would take the working device at the
-    // moment this tool is reached for. So it refuses and shows the handles.
-    if matches.len() > 1 {
-        eprintln!(
-            "shoephoned: {target:?} matches {} devices; name it by handle instead:",
-            matches.len()
-        );
-        for d in &matches {
-            let age = (store::unix(SystemTime::now()).saturating_sub(d.enrolled_at)) / 86_400;
-            eprintln!(
-                "shoephoned:     --id {}   ({}, enrolled {age}d ago)",
-                d.handle(),
-                d.name
-            );
+    let status = console::forgotten("shoephoned", target, &reply);
+    if let Forgotten::Removed { remaining, .. } = reply {
+        if remaining > 0 {
+            eprintln!("shoephoned: the other devices are told when the daemon starts.");
         }
-        return Status::Usage;
+        eprintln!("shoephoned: start the daemon again: systemctl start shoephoned");
     }
-    let Some(found) = matches.first() else {
-        eprintln!("shoephoned: no enrolled device matching {target:?}");
-        if let Ok(d) = store.load_devices() {
-            for x in &d {
-                eprintln!("shoephoned:     {} {}", x.handle(), x.name);
-            }
-        }
-        return Status::Usage;
-    };
-    let name = found.name.clone();
-    let remaining = match store.forget_device(&found.handle()) {
-        Ok(Some(n)) => n,
-        Ok(None) => {
-            eprintln!("shoephoned: {target:?} vanished between the lookup and the removal");
-            return Status::Precondition;
-        }
-        Err(e) => {
-            eprintln!("shoephoned: {e}");
-            return Status::Precondition;
-        }
-    };
-    eprintln!(
-        "shoephoned: removed {name:?}; {remaining} device(s) remain. Its key can no longer approve anything."
-    );
-    eprintln!(
-        "shoephoned: windows the device already opened stay open until they end or are killed."
-    );
-    if remaining > 0 {
-        eprintln!("shoephoned: the other devices are told when the daemon starts.");
-    }
-    if remaining == 0 {
-        // Recoverable, but only from this console, so say so plainly rather
-        // than refusing: an operator removing a lost phone may have no other
-        // device to keep.
-        eprintln!(
-            "shoephoned: NO APPROVERS REMAIN. Nothing can be approved until you run `shoephoned enroll --name <device>` here."
-        );
-    }
-    eprintln!("shoephoned: start the daemon again: systemctl start shoephoned");
-    Status::Ok
+    status
 }
 
 /// Drop a project's trusted candidate.
 ///
-/// Console-only, like `forget`, but safe with the daemon running: the write
-/// takes the same lock the daemon takes, and the daemon reads `trusted.json`
-/// again on its next runner poll and trust approval.
+/// Console-only for the normal daemon, like `forget`, but safe with the daemon
+/// running: the write takes the same lock the daemon takes, and the daemon
+/// reads `trusted.json` again on its next runner poll and trust approval.
 ///
-/// The removal is ledgered as an `untrusted` line ([`Store::untrust`]). The
+/// The removal is ledgered as an `untrusted` line ([`admin::untrust`]). The
 /// console has no push channel, so the phone learns of it from the ledger
 /// view, not from a notification.
 fn untrust(config: &Config, project: &str, json: bool) -> Status {
-    let store = Store::new(&config.state_dir);
-    match store.untrust(project) {
-        Ok(Some(record)) => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "project": record.project,
-                        "removed": true,
-                        "digest": record.digest,
-                    })
-                );
-            } else {
-                println!("{}", record.digest);
-            }
-            eprintln!(
-                "shoephoned: {project:?} is no longer trusted; the next trust job starts from no baseline."
-            );
-            Status::Ok
-        }
-        Ok(None) => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::json!({ "project": project, "removed": false })
-                );
-            }
-            eprintln!("shoephoned: {project:?} has no trust record; nothing to remove");
-            Status::Empty
-        }
-        Err(e) => {
-            eprintln!("shoephoned: {e}");
-            Status::Precondition
-        }
+    match admin::untrust(&Store::new(&config.state_dir), project, SystemTime::now()) {
+        Ok(reply) => console::untrusted(project, json, &reply),
+        Err(e) => failed(&e),
     }
 }
 
 fn enroll(config: &Config, name: &str) -> Status {
-    let store = Store::new(&config.state_dir);
-    // Fail here rather than after someone has walked to their phone, scanned
-    // the code and passed Face ID. The daemon refuses the same name again at
-    // enroll_finish, which is the check that counts -- this one only saves
-    // the trip.
-    match store.load_devices() {
-        Ok(devices) => {
-            if let Some(taken) = devices.iter().find(|d| d.name == name) {
-                eprintln!("shoephoned: a device named {name:?} is already enrolled");
-                eprintln!(
-                    "shoephoned: remove it with `shoephoned forget --id {}`, or choose another name",
-                    taken.handle()
-                );
-                return Status::Usage;
-            }
-        }
-        Err(e) => {
-            eprintln!("shoephoned: {e}");
-            return Status::Precondition;
-        }
-    }
-    let raw = enroll_code(config.callers.is_some());
-    let code = EnrollCode {
-        sha256: store::sha256_hex(&raw),
-        device_name: name.to_owned(),
-        expires_at: store::unix(SystemTime::now()) + EnrollCode::TTL_SECS,
-        failures: 0,
+    let reply = match admin::enroll(
+        &Store::new(&config.state_dir),
+        name,
+        config.callers.is_some(),
+        &config.rp_origin,
+        SystemTime::now(),
+    ) {
+        Ok(reply) => reply,
+        Err(e) => return failed(&e),
     };
-    if let Err(e) = store.save_enroll_code(&code) {
-        eprintln!("shoephoned: {e}");
-        return Status::Precondition;
-    }
-    let pretty = grouped(&raw);
-    eprintln!(
-        "shoephoned: enrollment for {name:?} is open for {} minutes; scan this with the Shoephone app, or enter the code",
-        EnrollCode::TTL_SECS / 60
-    );
-    // The QR carries the daemon's origin too, so a fresh app configures
-    // itself from the scan. It goes to stderr with the chatter; stdout
-    // stays the bare code for anything that captures it.
-    let mut payload = format!(
-        "shoephone://enroll?daemon={}&code={}",
-        config.rp_origin, pretty
-    );
-    if let Some(access) = &config.access {
+    let mut extra = String::new();
+    if let (Some(access), Enrollment::Opened { .. }) = (&config.access, &reply) {
         match native::access_secret(access) {
-            Ok(secret) => payload.push_str(&format!("&id={}&secret={secret}", access.client_id)),
-            Err(e) => {
-                eprintln!("shoephoned: {e}");
-                return Status::Precondition;
-            }
+            Ok(secret) => extra = format!("&id={}&secret={secret}", access.client_id),
+            Err(e) => return failed(&e.to_string()),
         }
     }
-    match qr_text(&payload) {
-        Some(qr) => eprintln!("\n{qr}"),
-        None => eprintln!("shoephoned: (QR code too large to render)"),
-    }
-    println!("{pretty}");
-    Status::Ok
-}
-
-/// A new enrollment code. With sign-in on it is 130 random bits, too long to
-/// guess, so that wrong guesses need not be counted and a stranger's cannot
-/// cancel it; without, it is the 40 bits that five guesses are allowed at.
-/// No letter or digit that reads as another is used, and the daemon takes
-/// either case.
-fn enroll_code(sign_in: bool) -> String {
-    const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let mut buf = vec![0u8; if sign_in { 26 } else { 8 }];
-    OsEntropy.fill(&mut buf);
-    buf.iter()
-        .map(|b| ALPHABET[(b & 31) as usize] as char)
-        .collect()
-}
-
-/// `code` in groups of four, as it is read out and typed in.
-fn grouped(code: &str) -> String {
-    code.as_bytes()
-        .chunks(4)
-        .map(String::from_utf8_lossy)
-        .collect::<Vec<_>>()
-        .join("-")
-}
-
-/// A QR code as terminal text, two modules per character row using half
-/// blocks, with a two-module quiet zone. Low error correction: a terminal
-/// renders every module perfectly, and the smaller code scans faster. Light modules are drawn, dark
-/// ones are left to the background, which is the right way round on the
-/// dark terminals a console usually has; phone scanners read either.
-fn qr_text(payload: &str) -> Option<String> {
-    let qr = qrcodegen::QrCode::encode_text(payload, qrcodegen::QrCodeEcc::Low).ok()?;
-    let size = qr.size();
-    const QUIET: i32 = 2;
-    let light = |x: i32, y: i32| !qr.get_module(x, y);
-    let mut out = String::new();
-    let mut y = -QUIET;
-    while y < size + QUIET {
-        for x in -QUIET..size + QUIET {
-            let top = light(x, y);
-            let bottom = light(x, y + 1);
-            out.push(match (top, bottom) {
-                (true, true) => '\u{2588}',
-                (true, false) => '\u{2580}',
-                (false, true) => '\u{2584}',
-                (false, false) => ' ',
-            });
-        }
-        out.push('\n');
-        y += 2;
-    }
-    Some(out)
+    console::enrollment("shoephoned", name, &reply, &extra)
 }
 
 fn serve(config: Config) -> Status {
@@ -696,36 +463,6 @@ mod tests {
         let note = String::from_utf8(note).unwrap();
         assert!(note.contains(&ca.public_key_line().unwrap()), "{note}");
         assert!(!note.contains("PRIVATE"), "{note}");
-    }
-
-    #[test]
-    fn a_code_is_long_only_with_sign_in_on() {
-        assert_eq!(super::enroll_code(false).len(), 8);
-        let long = super::enroll_code(true);
-        assert_eq!(long.len(), 26);
-        assert!(
-            long.bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-        );
-        assert_eq!(super::grouped("ABCDEFGH"), "ABCD-EFGH");
-        assert_eq!(super::grouped(&long).len(), 32);
-    }
-
-    #[test]
-    fn qr_text_has_a_quiet_zone_and_the_finder_pattern() {
-        let text =
-            qr_text("shoephone://enroll?daemon=https://approve.example&code=ABCD-EFGH").unwrap();
-        let rows: Vec<&str> = text.lines().collect();
-        // Quiet zone: the first row is two module rows of light, i.e. all full blocks.
-        assert!(rows[0].chars().all(|c| c == '\u{2588}'), "{:?}", rows[0]);
-        // Row 1 starts with quiet zone, then the finder pattern's top edge: a
-        // dark 7-wide bar whose top half is dark and bottom half is dark too,
-        // except the row pairs straddle it; just check the first module column
-        // after the quiet zone is not light in both halves.
-        let second: Vec<char> = rows[1].chars().collect();
-        assert_eq!(second[0], '\u{2588}');
-        assert_ne!(second[2], '\u{2588}');
-        assert!(rows.len() > 10);
     }
 
     use super::*;
