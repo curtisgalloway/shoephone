@@ -5,7 +5,7 @@
 
 # One approver, two builds: a normal program and a Cloudflare Worker
 
-Status: draft for the operator's review, 2026-12-29. Nothing here is built.
+Status: approved by the operator for planning, 2026-12-29. Nothing here is built.
 Decisions marked **(operator)** were made by the operator; **(proposed)**
 marks the author's own calls, each open to change in review.
 
