@@ -7,7 +7,10 @@
 //!
 //! - `serve`: hold the user CA and answer the CLI and the approve page.
 //! - `init-ca`: create the CA key file named in the config and print the
-//!   public line for every host's `TrustedUserCAKeys`.
+//!   public line for every host's `TrustedUserCAKeys`. With `--stdout`, for a
+//!   daemon that keeps its key as a secret elsewhere: the private key on
+//!   standard output, never to a terminal, and the public line on standard
+//!   error. That reads no config.
 //! - `enroll --name <device>`: mint a one-time code for the approve page's
 //!   enrollment form. Human-only: it runs at this host's console.
 //! - `devices`: list the enrolled approvers. With `--export-keys`, print
@@ -24,6 +27,7 @@
 //!   the daemon runs; it notices on its next runner poll. Exits 0 when a
 //!   record was removed and 1 when there was nothing to remove.
 
+use std::io::{IsTerminal as _, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -75,7 +79,7 @@ const DEFAULT_CONFIG: &str = "/etc/shoephone/shoephoned.toml";
 
 fn usage() -> Status {
     eprintln!(
-        "usage: shoephoned [--config <file>] (serve | init-ca | enroll --name <device>\n                                          | devices [--export-keys] | forget (--name <device> | --id <handle>)\n                                          | untrust <project> [--json])\n       shoephoned --version\n\n--config defaults to /etc/shoephone/shoephoned.toml"
+        "usage: shoephoned [--config <file>] (serve | init-ca [--stdout] | enroll --name <device>\n                                          | devices [--export-keys] | forget (--name <device> | --id <handle>)\n                                          | untrust <project> [--json])\n       shoephoned --version\n\n--config defaults to /etc/shoephone/shoephoned.toml"
     );
     Status::Usage
 }
@@ -94,6 +98,8 @@ struct Args {
     json: bool,
     /// `devices --export-keys`.
     export_keys: bool,
+    /// `init-ca --stdout`.
+    stdout: bool,
 }
 
 fn parse(args: &[String]) -> Result<Args, String> {
@@ -118,6 +124,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             }
             "--json" => out.json = true,
             "--export-keys" => out.export_keys = true,
+            "--stdout" => out.stdout = true,
             flag if flag.starts_with("--") => return Err(format!("unknown flag {flag}")),
             verb if out.verb.is_none() => out.verb = Some(verb.to_owned()),
             arg if out.verb.as_deref() == Some("untrust") && out.arg.is_none() => {
@@ -141,6 +148,14 @@ fn run(args: &[String]) -> Status {
     // config path must not turn `shoephoned` alone into "config not found".
     if parsed.verb.is_none() {
         return usage();
+    }
+    if parsed.stdout {
+        if parsed.verb.as_deref() != Some("init-ca") || parsed.name.is_some() || parsed.id.is_some()
+        {
+            return usage();
+        }
+        let out = std::io::stdout();
+        return init_ca_stdout(out.is_terminal(), &mut out.lock(), &mut std::io::stderr());
     }
     let config_path = parsed.config.unwrap_or_else(|| DEFAULT_CONFIG.to_owned());
     let config = match native::config_from_file(&PathBuf::from(config_path)) {
@@ -203,6 +218,38 @@ fn init_ca(path: &Path) -> Status {
             Status::Permanent
         }
     }
+}
+
+/// `init-ca --stdout`: the key goes down a pipe, to whatever keeps it, and is
+/// written nowhere else.
+fn init_ca_stdout(terminal: bool, out: &mut dyn Write, note: &mut dyn Write) -> Status {
+    if terminal {
+        let _ = writeln!(
+            note,
+            "shoephoned: standard output is a terminal; pipe the private key into what keeps it"
+        );
+        return Status::Precondition;
+    }
+    let written = UserCa::generate("shoephone user CA").and_then(|ca| {
+        let line = ca.public_key_line()?;
+        Ok((ca.private_key_text()?, line))
+    });
+    let (key, line) = match written {
+        Ok(written) => written,
+        Err(e) => {
+            let _ = writeln!(note, "shoephoned: {e}");
+            return Status::Permanent;
+        }
+    };
+    if let Err(e) = out.write_all(key.as_bytes()).and_then(|()| out.flush()) {
+        let _ = writeln!(note, "shoephoned: writing the key: {e}");
+        return Status::Permanent;
+    }
+    let _ = writeln!(
+        note,
+        "shoephoned: TrustedUserCAKeys line for every host:\n{line}"
+    );
+    Status::Ok
 }
 
 /// Whether something is already listening where the daemon would.
@@ -631,6 +678,26 @@ fn serve(config: Config) -> Status {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn init_ca_refuses_a_terminal() {
+        let (mut out, mut note) = (Vec::new(), Vec::new());
+        let status = super::init_ca_stdout(true, &mut out, &mut note);
+        assert_eq!(status, super::Status::Precondition);
+        assert!(out.is_empty(), "no key to a terminal");
+        assert!(String::from_utf8(note).unwrap().contains("terminal"));
+    }
+
+    #[test]
+    fn init_ca_puts_the_key_on_one_stream_and_its_line_on_the_other() {
+        let (mut out, mut note) = (Vec::new(), Vec::new());
+        let status = super::init_ca_stdout(false, &mut out, &mut note);
+        assert_eq!(status, super::Status::Ok);
+        let ca = super::UserCa::from_openssh(&out).unwrap();
+        let note = String::from_utf8(note).unwrap();
+        assert!(note.contains(&ca.public_key_line().unwrap()), "{note}");
+        assert!(!note.contains("PRIVATE"), "{note}");
+    }
+
     #[test]
     fn a_code_is_long_only_with_sign_in_on() {
         assert_eq!(super::enroll_code(false).len(), 8);
