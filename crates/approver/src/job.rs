@@ -637,10 +637,11 @@ impl Jobs {
     /// has another runner, or none, is dropped whatever its state.
     ///
     /// The ledger proves that a job was filed and approved, not what was
-    /// approved: no line carries a digest of the scope. Someone who can
-    /// write `state.json` can normally write the ledger too, and a recipe's
-    /// runner checks the approver's signature over the scope itself. A
-    /// Terraform runner does not do that yet.
+    /// approved: no line carries a digest of the scope. That is accepted:
+    /// someone who can write `state.json` can normally write the ledger
+    /// too, and the runner checks the approver's signature over the scope
+    /// itself, for recipes now and for Terraform in P6 of the portable
+    /// daemon plan.
     pub fn restore(&mut self, snapshot: JobsSnapshot, ledger: &LedgerFacts) -> Vec<Dropped> {
         let mut dropped = Vec::new();
         for value in snapshot.jobs {

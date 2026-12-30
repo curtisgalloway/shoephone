@@ -272,11 +272,15 @@ journalctl -u shoephoned -f
 [systemd unit](contrib/systemd/shoephoned.service) runs as root but drops all
 capabilities, keeps the filesystem read-only outside the state directory,
 and filters system calls. A restart keeps enrolled devices, open windows,
-pending requests, Terraform and recipe jobs, attest requests, the recipe
-catalogs runners sent it and any cooldown. A job or request that the audit
-ledger does not back, or whose project or recipe has since moved to another
-runner, is dropped. To
-close a window, use `shoephone disavow <host>`: stopping the daemon does not.
+pending requests, Terraform and recipe jobs, attest requests, approvals in
+progress and any cooldown. A job or request is dropped if the audit ledger
+does not back it, if its project or recipe has moved to another runner, or if
+the device that approved it has been removed. To close a window, use
+`shoephone disavow <host>`: stopping the daemon does not.
+
+Saved jobs hold recipe parameters and Terraform variables, in `state.json`
+and `blobs/` under the state directory; keep both as private as the CA key.
+If you go back to a release that did not save jobs, delete `blobs/` by hand.
 
 ### 4. Put TLS in front
 
