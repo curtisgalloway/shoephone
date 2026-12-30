@@ -33,6 +33,7 @@ use std::time::{Duration, SystemTime};
 use shoephone::ca::{OsEntropy, UserCa, UserCaFiles as _};
 use shoephone::config::Config;
 use shoephone::exit::{Status, VERSION};
+use shoephone::file_storage::{FileStorage, LockError};
 use shoephone::grant::Entropy;
 use shoephone::native;
 use shoephone::server;
@@ -517,6 +518,28 @@ fn qr_text(payload: &str) -> Option<String> {
 }
 
 fn serve(config: Config) -> Status {
+    // Taken before anything in the state directory is read or written, and
+    // held while this process serves.
+    let files = FileStorage::new(&config.state_dir);
+    let _lock = match files.lock() {
+        Ok(lock) => {
+            if let Err(e) = files.remove_temp_files() {
+                eprintln!("shoephoned: {e}");
+            }
+            Some(lock)
+        }
+        Err(LockError::Held) => {
+            eprintln!(
+                "shoephoned: another daemon holds {}; nothing was changed",
+                config.state_dir.display()
+            );
+            return Status::Precondition;
+        }
+        Err(LockError::Unavailable(e)) => {
+            eprintln!("shoephoned: {e}; going on without the lock");
+            None
+        }
+    };
     let daemon = match native::daemon(config) {
         Ok(d) => Arc::new(d),
         Err(e) => {
