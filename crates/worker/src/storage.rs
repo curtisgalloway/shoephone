@@ -44,6 +44,7 @@ struct Flags {
     /// A write failed inside the outermost open one.
     write_failed: bool,
     broken: bool,
+    retired: bool,
 }
 
 /// One daemon's view of the object's database. Clones share the flags.
@@ -148,10 +149,23 @@ impl DurableStorage {
         Ok(this)
     }
 
-    /// Whether a transaction failed, so that whoever read or wrote through
-    /// this may hold what was not kept.
+    /// Whether nothing more is read or written through this: a transaction
+    /// failed, so whoever used it may hold what was not kept, or it was
+    /// [retired](Self::retire).
     pub fn broken(&self) -> bool {
         self.0.flags.borrow().broken
+    }
+
+    /// The daemon that writes through this has been dropped. A call still
+    /// inside it must change nothing.
+    pub fn retire(&self) {
+        let mut flags = self.0.flags.borrow_mut();
+        flags.broken = true;
+        flags.retired = true;
+    }
+
+    pub fn retired(&self) -> bool {
+        self.0.flags.borrow().retired
     }
 
     /// The document `name`, for the test routes.
@@ -177,7 +191,7 @@ impl DurableStorage {
 
     fn rows(&self, query: &str, bound: Vec<Value>) -> Result<Vec<Vec<Value>>, String> {
         if self.broken() {
-            return Err("a commit failed before this".to_owned());
+            return Err("this daemon reads and writes no more".to_owned());
         }
         let run = || -> worker::Result<(Vec<Vec<Value>>, usize)> {
             let cursor = self.0.storage.sql().exec(query, bound)?;
@@ -205,7 +219,7 @@ impl DurableStorage {
     /// `f` inside a transaction, or a savepoint of the one that is open.
     fn transaction<T>(&self, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         if self.broken() {
-            return Err("a commit failed before this".to_owned());
+            return Err("this daemon reads and writes no more".to_owned());
         }
         {
             let mut flags = self.0.flags.borrow_mut();

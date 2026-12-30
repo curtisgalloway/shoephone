@@ -115,6 +115,85 @@ async fn a_kill_that_cannot_be_saved_says_so() {
     .await;
 }
 
+/// Send `POST /api/request` in two halves, doing `between` while the daemon
+/// waits for the second, and return the status and body of the answer.
+fn slow_request(base: &str, between: impl FnOnce()) -> (u16, Value) {
+    use std::io::{Read, Write};
+    let body = serde_json::to_vec(&ssh_request()).unwrap();
+    let (host, path) = base
+        .strip_prefix("http://")
+        .unwrap()
+        .split_once('/')
+        .unwrap();
+    let mut tcp = std::net::TcpStream::connect(host).unwrap();
+    tcp.set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .unwrap();
+    let head = format!(
+        "POST /{path}/api/request HTTP/1.1\r\nhost: {host}\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    let (first, rest) = body.split_at(body.len() / 2);
+    tcp.write_all(head.as_bytes()).unwrap();
+    tcp.write_all(first).unwrap();
+    // Time for the object to have the call in hand.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    between();
+    tcp.write_all(rest).unwrap();
+    let mut reply = String::new();
+    tcp.read_to_string(&mut reply).unwrap();
+    let status = reply.split(' ').nth(1).unwrap().parse().unwrap();
+    let json = reply
+        .find('{')
+        .map(|at| &reply[at..=reply.rfind('}').unwrap()]);
+    (status, serde_json::from_str(json.unwrap()).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "run by scripts/test-worker.sh"]
+async fn a_retired_daemon_neither_writes_nor_answers() {
+    let (dir, client) = started("retired").await;
+    let base = client.base().to_owned();
+    blocking(move || {
+        let (status, reply) = slow_request(&base, || {
+            assert_eq!(hook(&dir, "POST", "retire", None).0, 200);
+            // A new daemon has taken its place before the body is whole.
+            client.status().unwrap();
+        });
+        assert_eq!(
+            (status, &reply["code"]),
+            (503, &json!("call_unanswered")),
+            "{reply}"
+        );
+        assert_eq!(kinds(&dir), [""; 0]);
+        // Left alone, the same call is served.
+        let (status, reply) = slow_request(&base, || {});
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(kinds(&dir), ["requested"]);
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "run by scripts/test-worker.sh"]
+async fn a_call_the_object_does_not_answer_says_it_is_not_known() {
+    let (dir, _client) = started("thrown").await;
+    blocking(move || {
+        let (status, reply) = hook(&dir, "POST", "throw", None);
+        let reply: Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(
+            (status, &reply["code"]),
+            (503, &json!("call_unanswered")),
+            "{reply}"
+        );
+        assert!(
+            reply["error"].as_str().unwrap().contains("not known"),
+            "{reply}"
+        );
+    })
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "run by scripts/test-worker.sh"]
 async fn an_idle_object_has_no_alarm() {

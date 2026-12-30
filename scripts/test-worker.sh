@@ -108,6 +108,12 @@ lint() {
 SHOEPHONE_CONFIG="$work/config.toml" lint
 lint --features test-hooks
 SHOEPHONE_CONFIG="$work/config.toml" build
+# What an upload would weigh, for Cloudflare's limit on a Worker, measured from
+# the built files: nothing here talks to Cloudflare.
+built=$(find "$crate/build" -name '*.wasm' -o -name '*.js' -o -name '*.mjs' | sort)
+plain=$(echo "$built" | tr '\n' '\0' | xargs -0 cat | wc -c)
+packed=$(echo "$built" | tr '\n' '\0' | xargs -0 cat | gzip -9 | wc -c)
+echo "SIZE release Worker: $((plain)) bytes, $((packed)) gzipped"
 export SHOEPHONE_TEST_TARGET=worker-release
 start_runtime
 SHOEPHONE_TEST_WORKER="$url" cargo test --test worker_release -- --ignored \

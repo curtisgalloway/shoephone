@@ -471,6 +471,11 @@ mod tests {
         assert_eq!(daemon("key_mismatch", 403).status(), Status::AuthDenied);
         assert_eq!(daemon("internal", 500).status(), Status::RetryUnknown);
         assert_eq!(daemon("http_502", 502).status(), Status::RetryUnknown);
+        // The Worker's two: a call it did not answer may have changed things,
+        // and a failed commit is not proof that the call did nothing.
+        for code in ["call_unanswered", "storage_failed"] {
+            assert_eq!(daemon(code, 503).status(), Status::RetryUnknown);
+        }
         assert_eq!(Error::Unreachable("x".into()).status(), Status::Unreachable);
     }
 }

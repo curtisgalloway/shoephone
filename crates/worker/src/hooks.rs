@@ -160,9 +160,9 @@ impl Shoephone {
             return self.serve(request).await;
         }
         let _turn = self.test.turn.lock().await;
-        self.open.take();
+        self.retire();
         let response = self.serve(request).await;
-        self.open.take();
+        self.retire();
         response
     }
 
@@ -176,10 +176,10 @@ impl Shoephone {
                 let setup: Setup = read(body)?;
                 let json = serde_json::to_vec(&setup).map_err(error)?;
                 self.database()?.keep(SETUP, &json).map_err(error)?;
-                self.open.take();
+                self.retire();
                 match self.open() {
                     Ok(_) if setup.restart => {
-                        self.open.take();
+                        self.retire();
                         done()
                     }
                     Ok(_) => done(),
@@ -187,6 +187,12 @@ impl Shoephone {
                     Err(Unready::Storage) => storage_failed(),
                 }
             }
+            ("POST", "retire") => {
+                self.retire();
+                done()
+            }
+            // An object that fails a call without answering it.
+            ("POST", "throw") => Err(error("a test made the object fail")),
             ("POST", "fault") => {
                 self.meter.set_fault(read::<Option<Fault>>(body)?);
                 done()

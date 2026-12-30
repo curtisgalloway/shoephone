@@ -58,6 +58,15 @@ fn not_configured() -> Result<Response> {
     refuse("not_configured", "this daemon is not configured")
 }
 
+/// For a call that may or may not have done what it asked.
+fn unanswered() -> Result<Response> {
+    refuse(
+        "call_unanswered",
+        "the daemon did not answer this call, so whether anything changed is not known; \
+         check before trying again",
+    )
+}
+
 fn storage_failed() -> Result<Response> {
     refuse(
         "storage_failed",
@@ -70,13 +79,13 @@ async fn forward(env: &Env, name: &str, request: Request) -> Result<Response> {
         .durable_object(BINDING)?
         .id_from_name(name)?
         .get_stub()?;
-    // An object that crashed says nothing of what it kept; a transaction it
-    // was in was not committed.
+    // The object may have committed and then crashed, or the platform may
+    // have cut the call.
     match object.fetch_with_request(request).await {
         Ok(response) => Ok(response),
         Err(e) => {
             console_log!("shoephoned: the object failed: {e}");
-            storage_failed()
+            unanswered()
         }
     }
 }
@@ -183,7 +192,7 @@ impl DurableObject for Shoephone {
         let open = self.open().map_err(|_| failed("there is no daemon"))?;
         let done = open.daemon.tick();
         if open.storage.broken() {
-            self.open.take();
+            self.retire();
             return Err(failed("a commit failed"));
         }
         done.map_err(Error::RustError)?;
@@ -200,7 +209,7 @@ impl Shoephone {
         {
             return Ok(open.clone());
         }
-        self.open.take();
+        self.retire();
         let failed = |why: String| {
             console_log!("shoephoned: {why}");
             Unready::Storage
@@ -248,6 +257,14 @@ impl Shoephone {
         settings(&self.env).map_err(|()| Unready::NotConfigured)
     }
 
+    /// The one way to drop the daemon in hand. What a call still inside it
+    /// reads or writes from now on is refused, and its answer is not sent.
+    fn retire(&self) {
+        if let Some(open) = self.open.take() {
+            open.storage.retire();
+        }
+    }
+
     async fn serve(&self, request: http::Request<Body>) -> Result<Response> {
         let open = match self.open() {
             Ok(open) => open,
@@ -260,10 +277,14 @@ impl Shoephone {
             .oneshot(request)
             .await
             .unwrap_or_else(|never| match never {});
-        // Nothing this daemon answered is to be believed once a commit of its
-        // has failed, and no await comes between that and dropping it.
+        // Nothing a daemon answers is to be believed once it has been
+        // dropped, or once a commit of its has failed. No await comes between
+        // that commit and here, so the one in hand is still this one.
+        if open.storage.retired() {
+            return unanswered();
+        }
         if open.storage.broken() {
-            self.open.take();
+            self.retire();
             return storage_failed();
         }
         self.schedule(&open).await;
