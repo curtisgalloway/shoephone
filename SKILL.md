@@ -148,9 +148,11 @@ runner has planned.
 
 A runner may be set to check the approval of a trust or an apply itself. If
 it cannot, the job is `apply_failed` with category `approval_unverified`
-(exit 101): nothing was trusted and nothing applied. Tell the person; filing
-again helps only if the cause was a lost answer. Its reason is in the
-runner's log.
+(exit 101): nothing was trusted and nothing applied. Tell the person. Filing
+again can help after a lost answer, an approval given too late, or a trust
+that a second trust of the project superseded; otherwise the reason in the
+runner's log decides. An apply `refused` with `no_trusted_revision` just
+after the check was turned on means the project has to be trusted again.
 
 `trust` sends what `git archive` produces. It honors `export-ignore` and
 `export-subst` and archives submodules empty, so what is reviewed and run is

@@ -41,11 +41,12 @@ pub fn fingerprint(point: &[u8; POINT_LEN]) -> String {
 }
 
 /// One `[approvers.<table>]` table for a runner's configuration, under its
-/// key's fingerprint.
+/// key's fingerprint. The comment proves nothing, since whoever writes the
+/// table writes it; what counts is the fingerprint the runner computes.
 pub fn approver_table(table: &str, credential_id: &str, x: &[u8], y: &[u8]) -> Option<String> {
     let point = point(x, y)?;
     Some(format!(
-        "# fingerprint: {} (compare with the app)\n\
+        "# fingerprint, as the daemon states it: {}\n\
          [approvers.{table}]\ncredential_id = \"{credential_id}\"\npublic_key = \"{}\"\n",
         fingerprint(&point),
         URL_SAFE_NO_PAD.encode(point)
@@ -99,7 +100,7 @@ mod tests {
         let text = approver_table("1a2b3c4d", "AQID", &point[1..33], &point[33..]).unwrap();
         assert_eq!(
             text.lines().next().unwrap(),
-            format!("# fingerprint: {} (compare with the app)", v.fingerprint)
+            format!("# fingerprint, as the daemon states it: {}", v.fingerprint)
         );
         let parsed: toml::Table = toml::from_str(&text).unwrap();
         let table = &parsed["approvers"]["1a2b3c4d"];

@@ -501,6 +501,38 @@ async fn submit_with_digest_not_matching_display_is_400() {
     assert_eq!(reply.http, 200, "{}", String::from_utf8_lossy(&reply.body));
 }
 
+/// `replaces` goes only with a trust that names no baseline and carries the
+/// runner's nonce.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn submit_with_replaces_anywhere_else_is_400() {
+    let dir = scratch("jobs-replaces");
+    let key = runner_key();
+    let (client, _d) = start_runners(&dir, &[("net", "r1")], &[("r1", &key)]).await;
+    let rig = Rig::new(&client, "r1", &key);
+    let client = Arc::new(client);
+    let id = file_trust(&client, "net", b"archive").await;
+    rig.poll().await;
+
+    let (scope, display) = trust_pair("net");
+    let mut with_nonce = scope.clone();
+    with_nonce["runner_nonce"] = json!(hex('e'));
+    let mut with_baseline = with_nonce.clone();
+    with_baseline["baseline"] = json!(hex('b'));
+    for (scope, replaces) in [
+        (&scope, hex('9')),
+        (&with_baseline, hex('9')),
+        (&with_nonce, "9".to_string()),
+    ] {
+        let body = json!({ "id": id, "scope": scope, "display": display, "replaces": replaces });
+        let reply = rig.post("/api/runner/submit", body, Some(id)).await;
+        assert_eq!((reply.http, reply.code().as_str()), (400, "bad_request"));
+    }
+    assert_eq!(status_of(&client, id).await.state, "working");
+    let body = json!({ "id": id, "scope": with_nonce, "display": display, "replaces": hex('9') });
+    let reply = rig.post("/api/runner/submit", body, Some(id)).await;
+    assert_eq!(reply.http, 200, "{}", reply.code());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn submit_with_counts_not_matching_addresses_is_400() {
     let dir = scratch("jobs-counts");

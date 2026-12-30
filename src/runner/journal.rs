@@ -327,10 +327,12 @@ struct Submitted {
 /// So an approval is acted on for the job it was drawn for and no other,
 /// and at most once, whatever the daemon hands over and however often.
 ///
-/// The file holds one job and lives in that job's directory, like the
-/// job's journal, so the records of two jobs of one recipe never meet. It
-/// is written whole and synced before either call returns, and removed
-/// with the directory when the job is over.
+/// The file holds one job. A recipe job's lives in that job's directory,
+/// like its journal, so the records of two jobs of one recipe never meet,
+/// and is removed with the directory when the job is over. With the
+/// Terraform check on, a project has one too, in its own directory, for the
+/// last trust submitted; it stays. Either is written whole and synced before
+/// either call returns.
 #[derive(Debug, Clone)]
 pub struct NonceRecord {
     path: PathBuf,

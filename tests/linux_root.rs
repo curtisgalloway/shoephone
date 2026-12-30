@@ -1616,6 +1616,11 @@ struct HeldTerraform {
 
 impl HeldTerraform {
     async fn start(name: &str, hold: &str) -> HeldTerraform {
+        HeldTerraform::start_with(name, hold, false).await
+    }
+
+    /// `checked`: with `[approval] terraform = "required"`, the device listed.
+    async fn start_with(name: &str, hold: &str, checked: bool) -> HeldTerraform {
         let users = require();
         let fx = Fx::with_projects(name, &users, &[("web", "r1")], |_| Vec::new()).await;
         let terraform = stand_in_terraform(&fx.root, hold);
@@ -1642,8 +1647,19 @@ impl HeldTerraform {
             users.review.name,
             users.terraform.name,
         );
+        let approval = if checked {
+            let approver = &fx.cfg.approvers["phone"];
+            format!(
+                "[approval]\nrp_id = \"localhost\"\norigins = [\"http://localhost\"]\n\
+                 terraform = \"required\"\n\
+                 [approvers.phone]\ncredential_id = {:?}\npublic_key = {:?}\n",
+                approver.credential_id, approver.public_key
+            )
+        } else {
+            String::new()
+        };
         let config = fx.root.join("runner.toml");
-        put(&config, text.as_bytes(), 0o600);
+        put(&config, (text + &approval).as_bytes(), 0o600);
         assert!(RunnerConfig::from_file(&config).unwrap().recipes.is_empty());
         let binary = Binary::start_from(&program, &config);
         let mut held = HeldTerraform {
@@ -1708,6 +1724,22 @@ impl HeldTerraform {
             self.binary.said()
         );
     }
+}
+
+/// A trust and an apply, each acted on only after the runner checked the
+/// approval itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root on Linux with bwrap, git, and the test users"]
+async fn terraform_runs_under_a_required_approval_check() {
+    let mut held = HeldTerraform::start_with("tf-checked", "apply", true).await;
+    put(&held.file("release"), b"", 0o644);
+    held.until(held.id, "result", "applied").await;
+    let trusted = held.fx.cfg.state_dir.join("projects/web/trusted.json");
+    let trusted = std::fs::read_to_string(trusted).unwrap();
+    assert!(trusted.contains("\"verified\":true"), "{trusted}");
+    held.binary.terminate_and_hear("told to stop").await;
+    let code = held.binary.ended(Duration::from_secs(20)).await;
+    assert_eq!(code, Some(0), "{}", held.binary.said());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -2195,7 +2195,7 @@ async fn the_exported_keys_are_what_the_runner_takes_and_hold_nothing_else() {
     assert_eq!(
         text,
         format!(
-            "# fingerprint: {} (compare with the app)\n\
+            "# fingerprint, as the daemon states it: {}\n\
              [approvers.{handle}]\ncredential_id = \"{}\"\npublic_key = \"{}\"\n",
             fingerprint(&point),
             want.credential_id,

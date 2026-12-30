@@ -123,8 +123,9 @@ For recipes, the example file's last part shows the tables: `[approval]`,
 one `[approvers.<handle>]` per approver device, and each
 `[recipes.<name>]`. The example lists no approver, only the shape of a
 table in comments: the tables come only from `shoephoned devices
---export-keys`, run at the daemon's console, pasted whole and then
-confirmed one by one as [RUNNER.md](../../RUNNER.md) ("Approver keys")
+--export-keys`, run at the daemon's console, pasted whole, and then
+each key's fingerprint, as `check-config` prints it on the runner, compared
+with the device's as [RUNNER.md](../../RUNNER.md) ("Approver keys")
 describes. Never write a key by hand or copy one from a document. Until a
 table is there the runner fails closed: every recipe job ends
 `no_approver_keys` before anyone is asked. Name each recipe

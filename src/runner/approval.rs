@@ -372,6 +372,18 @@ impl Approvers {
         self.devices.is_empty()
     }
 
+    /// Each listed device's handle and the fingerprint of the key this
+    /// runner will check its signatures with, computed here.
+    pub fn fingerprints(&self) -> Vec<(&str, String)> {
+        self.devices
+            .iter()
+            .filter_map(|d| {
+                let point = d.point.as_slice().try_into().ok()?;
+                Some((d.handle.as_str(), fingerprint(point)))
+            })
+            .collect()
+    }
+
     /// Checks `approval` against `scope`, which must be this runner's own
     /// copy of what it submitted, runner nonce included. Returns the handle
     /// of the listed device that signed.

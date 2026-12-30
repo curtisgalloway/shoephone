@@ -20,6 +20,11 @@ pub struct Trusted {
     pub schema: String,
     #[serde(default)]
     pub modes: BTreeMap<String, u32>,
+    /// Set when the runner installed this trust after checking its approval
+    /// itself. Written in one piece with the rest, and left out when false;
+    /// an older runner reads past it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verified: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -330,5 +335,40 @@ mod tests {
             serde_json::to_string(&j).unwrap(),
             r#"{"job":"j","phase":"applying","result":null}"#
         );
+    }
+}
+
+#[cfg(test)]
+mod trusted_record_tests {
+    use super::*;
+
+    /// The record as the runner before the mark read and wrote it.
+    #[derive(Serialize, Deserialize)]
+    struct Before {
+        digest: String,
+        schema: String,
+        modes: BTreeMap<String, u32>,
+    }
+
+    #[test]
+    fn an_older_runner_reads_a_marked_record_and_an_unmarked_one_is_unchanged() {
+        let mut record = Trusted {
+            digest: "d".into(),
+            schema: "s".into(),
+            modes: BTreeMap::new(),
+            verified: false,
+        };
+        let before = Before {
+            digest: "d".into(),
+            schema: "s".into(),
+            modes: BTreeMap::new(),
+        };
+        assert_eq!(
+            serde_json::to_string(&record).unwrap(),
+            serde_json::to_string(&before).unwrap()
+        );
+        record.verified = true;
+        let text = serde_json::to_string(&record).unwrap();
+        assert_eq!(serde_json::from_str::<Before>(&text).unwrap().digest, "d");
     }
 }

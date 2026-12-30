@@ -4656,6 +4656,19 @@ async fn runner_submit(
         JobScopeWire::Trust(_) | JobScopeWire::Recipe(_) => None,
     };
     let scope = scope_from_wire(req.scope)?;
+    if let Some(digest) = &req.replaces {
+        let first_checked = matches!(
+            &scope,
+            JobScope::Trust(t) if t.baseline.is_none() && t.runner_nonce.is_some()
+        );
+        let hex = digest.len() == 64 && digest.bytes().all(|b| b"0123456789abcdef".contains(&b));
+        if !first_checked || !hex {
+            return Err(bad_request(
+                "replaces goes only with a trust that names no baseline and carries a \
+                 runner nonce",
+            ));
+        }
+    }
     let now = d.host.now();
     d.audited(|inner| {
         // An apply is judged against the trust now on disk, so an
@@ -4691,6 +4704,9 @@ async fn runner_submit(
                 }
             })?;
         inner.displays.insert(req.id);
+        if let Some(digest) = req.replaces {
+            inner.jobs.set_replaces(req.id, digest);
+        }
         if req.checks_approval {
             inner.checks_approval.insert(req.id);
         }
@@ -5004,6 +5020,11 @@ fn finish_trusted(
         job: req.id,
         at: store::unix(now),
     };
+    let expected = inner
+        .jobs
+        .replaces(req.id)
+        .map(str::to_owned)
+        .or_else(|| scope.baseline.clone());
     let mut previous = None;
     let mut stale = false;
     // A failed write deliberately does not set `ledger_failed`: that flag
@@ -5015,7 +5036,7 @@ fn finish_trusted(
         previous = on_disk.iter().find(|r| r.project == project).cloned();
         // The trust may have changed (an `untrust`) since the claim; the
         // approver signed a change against the baseline in the scope.
-        if previous.as_ref().map(|r| &r.digest) != scope.baseline.as_ref() {
+        if previous.as_ref().map(|r| &r.digest) != expected.as_ref() {
             stale = true;
             records = on_disk.clone();
             return Ok(());

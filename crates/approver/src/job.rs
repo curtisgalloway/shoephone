@@ -300,6 +300,11 @@ struct Entry {
     /// The scope a claim by this instance took, for [`Jobs::unclaim`].
     #[serde(skip)]
     claimed_from: Option<JobScope>,
+    /// For a trust with no baseline submitted over a project that already
+    /// trusts something, the digest it is to replace (see
+    /// [`Jobs::set_replaces`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaces: Option<String>,
 }
 
 impl Entry {
@@ -494,6 +499,16 @@ fn trusted_digest(
     trusted.get(project).cloned().flatten().map(|t| t.digest)
 }
 
+/// What the project must be trusted at for trust `t` to stand: its baseline,
+/// or, for one that names none, what it replaces.
+fn expected_trust<'a>(t: &'a TrustScope, replaces: &'a Option<String>) -> &'a Option<String> {
+    if replaces.is_some() {
+        replaces
+    } else {
+        &t.baseline
+    }
+}
+
 /// Who serves a recipe, and whether runs of it may overlap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecipeInfo {
@@ -661,8 +676,8 @@ impl Jobs {
     /// approved: no line carries a digest of the scope. That is accepted:
     /// someone who can write `state.json` can normally write the ledger
     /// too, and the runner checks the approver's signature over the scope
-    /// itself, for recipes now and for Terraform in P6 of the portable
-    /// daemon plan.
+    /// itself: always for a recipe, and for a trust or an apply only with
+    /// its `[approval] terraform = "required"`.
     pub fn restore(&mut self, snapshot: JobsSnapshot, ledger: &LedgerFacts) -> Vec<Dropped> {
         let mut dropped = Vec::new();
         for value in snapshot.jobs {
@@ -793,6 +808,24 @@ impl Jobs {
     /// revision or schema differs as untrusted.
     pub fn set_trusted(&mut self, project: &str, trusted: Option<TrustedRevision>) {
         self.trusted.insert(project.to_owned(), trusted);
+    }
+
+    /// Says that job `id`'s trust, which names no baseline, replaces
+    /// `digest`: the project must still be trusted at it when the trust is
+    /// approved, claimed and recorded. Call it only for the job whose scope
+    /// was just submitted.
+    pub fn set_replaces(&mut self, id: u64, digest: String) {
+        if let Some(i) = self.index(id) {
+            self.entries[i].replaces = Some(digest);
+        }
+    }
+
+    /// What [`Jobs::set_replaces`] said of job `id`.
+    pub fn replaces(&self, id: u64) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|e| e.job.id == id)
+            .and_then(|e| e.replaces.as_deref())
     }
 
     /// Drain the ledger entries recorded since the last call.
@@ -993,6 +1026,7 @@ impl Jobs {
             claimed_at: None,
             done_at: None,
             claimed_from: None,
+            replaces: None,
         });
         Ok(job)
     }
@@ -1215,7 +1249,7 @@ impl Jobs {
             }
             JobScope::Trust(t) => {
                 let current = trusted_digest(&self.trusted, &t.project);
-                if t.baseline != current {
+                if *expected_trust(t, &entry.replaces) != current {
                     let entry = &mut self.entries[i];
                     refuse_waiting(entry, &mut self.events, gate, now, "stale_baseline");
                     return Err(Refusal::StaleBaseline);
@@ -1305,7 +1339,7 @@ impl Jobs {
                 match &scope {
                     JobScope::Trust(t) => {
                         let current = trusted_digest(&self.trusted, &t.project);
-                        if t.baseline != current {
+                        if *expected_trust(t, &entry.replaces) != current {
                             refuse_unstruck(entry, &mut self.events, now, "stale_baseline");
                             return Err(Refusal::StaleBaseline);
                         }
@@ -2383,6 +2417,46 @@ mod tests {
             Err(Refusal::NoSuchRequest)
         );
         assert_eq!(r.jobs.take_events().len(), 1);
+    }
+
+    /// A trust with no baseline over a project that already trusts
+    /// something stands only while that something is still what is trusted.
+    #[test]
+    fn a_trust_that_replaces_stands_only_while_what_it_replaces_is_trusted() {
+        let trusted = |r: &mut Rig, d| r.jobs.set_trusted("web", Some(revision(d, '8')));
+        let waiting = |replaces: Option<char>| {
+            let mut r = Rig::new();
+            r.jobs.set_trusted("web", Some(revision('9', '8')));
+            let nonce = r.waiting(1, trust_kind(), trust_scope());
+            if let Some(d) = replaces {
+                r.jobs.set_replaces(1, d.to_string().repeat(64));
+            }
+            (r, nonce)
+        };
+        for replaces in [None, Some('7')] {
+            let (mut r, nonce) = waiting(replaces);
+            assert_eq!(
+                r.approve(t(3), 1, &nonce, &trust_scope()),
+                Err(Refusal::StaleBaseline),
+                "{replaces:?}"
+            );
+        }
+
+        let (mut r, nonce) = waiting(Some('9'));
+        r.approve(t(3), 1, &nonce, &trust_scope()).unwrap();
+        // It is saved with the job.
+        let text = serde_json::to_string(&r.jobs.snapshot()).unwrap();
+        assert!(text.contains("\"replaces\""), "{text}");
+        assert_eq!(r.jobs.replaces(1), Some("9".repeat(64).as_str()));
+        r.jobs.claim(t(4), "runner-a", 1).unwrap();
+
+        let (mut r, nonce) = waiting(Some('9'));
+        r.approve(t(3), 1, &nonce, &trust_scope()).unwrap();
+        trusted(&mut r, '7');
+        assert_eq!(
+            r.jobs.claim(t(4), "runner-a", 1),
+            Err(Refusal::StaleBaseline)
+        );
     }
 
     #[test]

@@ -878,6 +878,98 @@ async fn a_daemon_restart_keeps_the_approval() {
     assert_eq!(st.result.as_deref(), Some("applied"), "{st:?}");
 }
 
+fn switch(fx: &mut Fx, to: TerraformCheck) {
+    fx.cfg.approval.as_mut().unwrap().terraform = to;
+}
+
+/// Each apply's saved plan differs, as a real one does.
+fn next_plan(fx: &mut Fx, tag: &str) {
+    for project in fx.cfg.projects.values_mut() {
+        project.env.insert(
+            "FAKE_TERRAFORM_PLAN_TAG".into(),
+            Source::Value(tag.to_string()),
+        );
+    }
+}
+
+async fn applied(fx: &mut Fx, runner: Runner, tag: &str) -> Runner {
+    drop(runner);
+    next_plan(fx, tag);
+    let runner = fx.runner().await;
+    let id = fx.apply("west").await;
+    let (runner, st) = fx.finish(runner, id).await;
+    assert_eq!(st.result.as_deref(), Some("applied"), "{st:?}");
+    runner
+}
+
+/// What was trusted while the check was off was trusted on the daemon's
+/// word. With the check on it is no trust at all until it is trusted again,
+/// whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trust_from_before_the_check_must_be_made_again() {
+    let mut fx = Fx::new("turnon").await;
+    switch(&mut fx, TerraformCheck::Off);
+    let runner = fx.runner().await;
+    let runner = fx.trusted(runner).await;
+    let runner = applied(&mut fx, runner, "off").await;
+    let old = fx.trusted_json("web").unwrap();
+    assert!(!old.contains("verified"), "{old}");
+    let applies = fx.applies();
+
+    switch(&mut fx, TerraformCheck::Required);
+    drop(runner);
+    let runner = fx.runner().await;
+    let id = fx.apply("west").await;
+    let runner = step(runner).await;
+    let st = fx.status(id).await;
+    assert_eq!(st.result.as_deref(), Some("refused"), "{st:?}");
+    assert_eq!(st.failure.unwrap().category, "no_trusted_revision");
+    assert_eq!(fx.applies(), applies);
+    assert_eq!(fx.trusted_json("web").unwrap(), old);
+
+    // The same tree again: a first trust, the whole tree shown, though the
+    // daemon still records the old revision.
+    let id = fx.trust("web", "c").await;
+    let runner = fx.submitted(runner, id).await;
+    let submit = fx.lies().submits.last().unwrap().clone();
+    assert_eq!(submit["scope"]["baseline"], Value::Null, "{submit}");
+    assert!(submit["replaces"].is_string(), "{submit}");
+    let diff = submit["display"]["diff"].as_str().unwrap();
+    assert!(diff.contains("+resource \"null_resource\" \"c\""), "{diff}");
+    // Kept by the daemon across a restart, before and after the approval.
+    fx.restart_daemon().await;
+    fx.approve(id).await;
+    fx.restart_daemon().await;
+    let runner = step(runner).await;
+    let st = fx.status(id).await;
+    assert_eq!(st.result.as_deref(), Some("trusted"), "{st:?}");
+    let marked = fx.trusted_json("web").unwrap();
+    assert!(marked.contains("\"verified\":true"), "{marked}");
+
+    // The mark outlives the runner; applies work again.
+    let runner = applied(&mut fx, runner, "on").await;
+
+    // Off again, everything is as before the check.
+    switch(&mut fx, TerraformCheck::Off);
+    let runner = applied(&mut fx, runner, "off again").await;
+    let id = fx.trust("web", "d").await;
+    let (runner, st) = fx.finish(runner, id).await;
+    assert_eq!(st.result.as_deref(), Some("trusted"), "{st:?}");
+    let submit = fx.lies().submits.last().unwrap().clone();
+    assert!(submit["scope"]["baseline"].is_string(), "{submit}");
+    assert_eq!(submit.get("replaces"), None, "{submit}");
+    assert!(!fx.trusted_json("web").unwrap().contains("verified"));
+
+    // And what was trusted while it was off counts for nothing once more.
+    switch(&mut fx, TerraformCheck::Required);
+    drop(runner);
+    let runner = fx.runner().await;
+    let id = fx.apply("west").await;
+    let _runner = step(runner).await;
+    let st = fx.status(id).await;
+    assert_eq!(st.failure.unwrap().category, "no_trusted_revision");
+}
+
 /// With the setting off, or no `[approval]` table: nothing new is sent,
 /// answered or written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

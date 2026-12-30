@@ -977,6 +977,11 @@ pub struct SubmitBody {
     /// scope's `runner_nonce`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub checks_approval: bool,
+    /// On a trust with no baseline from such a runner: the digest the
+    /// daemon records, which the runner will not build on because it never
+    /// checked an approval of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
 }
 
 /// `POST /api/runner/refuse`

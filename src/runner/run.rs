@@ -608,10 +608,11 @@ fn open_recipe_result(open: &Unfinished, category: &str) -> (&'static str, Optio
     }
 }
 
-/// True when `dir` holds `journal.json` (and at most the temporary file a
-/// write of it leaves behind) and nothing else. That is everything the
-/// runner writes under `state_dir/projects/<name>/` when it claims an
-/// approval for a name it does not serve as a project. A project that was
+/// True when `dir` holds `journal.json` and nothing else, bar a trust's
+/// nonce record and the temporary file a write of either leaves behind. That
+/// is everything the runner writes under `state_dir/projects/<name>/` before
+/// anything is trusted or applied, or when it claims an approval for a name
+/// it does not serve as a project. A project that was
 /// ever trusted has at least `trusted/` and `trusted.json` beside its
 /// journal, and one that was applied has `applied.json`. A directory that
 /// cannot be listed is not taken for a journal-only one.
@@ -626,7 +627,7 @@ fn holds_only_a_journal(dir: &Path) -> bool {
         };
         match entry.file_name().to_str() {
             Some("journal.json") => journal = true,
-            Some("journal.json.tmp") => {}
+            Some("journal.json.tmp" | "nonce.json" | "nonce.json.tmp") => {}
             _ => return false,
         }
     }
@@ -2380,11 +2381,18 @@ impl Runner {
         };
         let checks_approval =
             self.cfg.checks_terraform() && matches!(scope, JobScopeWire::Apply(_));
+        // A trust with no baseline where the daemon records one: what was
+        // trusted is not stood on (see `Runner::stands`).
+        let replaces = match (&scope, &j.trusted) {
+            (JobScopeWire::Trust(t), Some(rec)) if t.baseline.is_none() => Some(rec.digest.clone()),
+            _ => None,
+        };
         let body = SubmitBody {
             id: j.id,
             scope,
             display,
             checks_approval,
+            replaces,
         };
         let pending = Pending {
             id: j.id,
@@ -2444,6 +2452,12 @@ impl Runner {
         (tree::digest(&tree) == local.digest).then_some((local, tree))
     }
 
+    /// Whether this runner builds on the trust it holds. With the check on,
+    /// only on one installed after an approval it verified.
+    fn stands(&self, local: &Trusted) -> bool {
+        !self.cfg.checks_terraform() || local.verified
+    }
+
     /// Root's own review of `archive`, unpacked into the fresh directory
     /// `into`, against `baseline` (the trusted tree). Applies the worker's
     /// `no_changes` rule too.
@@ -2485,7 +2499,18 @@ impl Runner {
         let baseline = match &j.trusted {
             None => None,
             Some(rec) => match self.local_trust(pcfg, &paths) {
-                Some((local, tree)) if local.digest == rec.digest => Some((local, tree)),
+                Some((local, tree)) if local.digest == rec.digest => {
+                    if self.stands(&local) {
+                        Some((local, tree))
+                    } else {
+                        eprintln!(
+                            "shoephone-runner: trust job {}: project {} was trusted before \
+                             the approval check was on; reviewing the whole tree",
+                            j.id, j.project
+                        );
+                        None
+                    }
+                }
                 _ => return Err(refused("baseline_mismatch")),
             },
         };
@@ -2612,7 +2637,7 @@ impl Runner {
         let baseline = match &approved.baseline {
             None => None,
             Some(digest) => match self.local_trust(pcfg, &paths) {
-                Some((local, _)) if local.digest == *digest => Some(local),
+                Some((local, _)) if local.digest == *digest && self.stands(&local) => Some(local),
                 _ => return Err(failure("baseline_mismatch")),
             },
         };
@@ -2637,6 +2662,7 @@ impl Runner {
                 digest: approved.candidate.clone(),
                 schema: approved.schema.clone(),
                 modes: modes_of(&tree),
+                verified: self.cfg.checks_terraform(),
             };
             let swapped = (|| {
                 if had_old {
@@ -2679,6 +2705,14 @@ impl Runner {
             }
             _ => return Err(refused("no_trusted_revision")),
         };
+        if !self.stands(&local) {
+            eprintln!(
+                "shoephone-runner: apply job {}: project {} was trusted before the approval \
+                 check was on; trust it again",
+                j.id, j.project
+            );
+            return Err(refused("no_trusted_revision"));
+        }
         let schema_path = under(&under(&paths.trusted_dir(), &pcfg.path), &pcfg.schema_file);
         let schema_text = fs::read(&schema_path)
             .ok()
@@ -3151,7 +3185,9 @@ impl Runner {
             return ("apply_failed", Some(failure("scope_mismatch")));
         };
         let still_trusted = self.local_trust(pcfg, &paths).is_some_and(|(local, _)| {
-            local.digest == approved.revision && local.schema == approved.schema
+            self.stands(&local)
+                && local.digest == approved.revision
+                && local.schema == approved.schema
         });
         if !still_trusted {
             exec::discard_plan(&self.cfg, &job);
@@ -3490,6 +3526,9 @@ pub fn run(cfg: RunnerConfig) -> ExitCode {
         "off"
     };
     eprintln!("shoephone-runner: Terraform approval check: {checked}");
+    for (handle, fingerprint) in runner.approvers.fingerprints() {
+        eprintln!("shoephone-runner: approver {handle} fingerprint {fingerprint}");
+    }
     let mut delay = POLL_INTERVAL;
     loop {
         match runner.startup() {
@@ -4110,6 +4149,23 @@ mod tests {
             fs::remove_dir(d.join(more)).unwrap();
         }
         assert!(holds_only_a_journal(d));
+    }
+
+    /// A first trust that was never claimed leaves a nonce record beside the
+    /// journal, and nothing was ever trusted or applied there.
+    #[test]
+    fn a_nonce_record_beside_a_journal_is_still_an_orphans_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        fs::write(d.join("journal.json"), b"{}").unwrap();
+        fs::write(d.join("nonce.json"), b"{}").unwrap();
+        fs::write(d.join("nonce.json.tmp"), b"").unwrap();
+        assert!(holds_only_a_journal(d));
+        fs::write(d.join("used-plans.json"), b"[]").unwrap();
+        assert!(!holds_only_a_journal(d), "something was applied");
+        fs::remove_file(d.join("used-plans.json")).unwrap();
+        fs::remove_file(d.join("journal.json")).unwrap();
+        assert!(!holds_only_a_journal(d), "no journal");
     }
 
     #[test]
