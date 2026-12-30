@@ -112,12 +112,12 @@ use crate::client::Error;
 use crate::exit::Status;
 use crate::job::Failure;
 use crate::runner::POLICY_VERSION;
-use crate::runner::approval::{Approvers, Unverified};
+use crate::runner::approval::{Approvers, Signed, Unverified};
 use crate::runner::client::RunnerClient;
 use crate::runner::config::{ProjectConfig, RunnerConfig};
 use crate::runner::exec;
 use crate::runner::journal::{
-    Journal, NonceRecord, SpendError, Unfinished, forget_recipe_job, recipe_job_ids,
+    Journal, NonceRecord, SpendError, Unfinished, UsedPlans, forget_recipe_job, recipe_job_ids,
 };
 use crate::runner::recipe::{Recipe, args_digest, fresh_runner_nonce, parse_params};
 use crate::runner::review::{self, Modes, Review, Warning};
@@ -572,6 +572,31 @@ fn nonce_record(state_dir: &Path, recipe: &str, id: u64) -> Result<NonceRecord, 
     ProjectPaths::for_recipe_job(state_dir, recipe, id).map(|p| NonceRecord::new(&p))
 }
 
+/// Why an approval was refused goes to the runner's log; the daemon is told
+/// only `approval_unverified`.
+fn unverified(id: u64, why: Unverified) -> Failure {
+    eprintln!("shoephone-runner: job {id}: not run: {why}");
+    failure("approval_unverified")
+}
+
+/// A fault of this runner's own storage, not of the approval.
+fn unrecorded(id: u64, e: &dyn fmt::Display) -> Failure {
+    eprintln!("shoephone-runner: job {id}: not run: approval record: {e}");
+    failure("journal_unavailable")
+}
+
+/// Whether job `id`'s approval was marked used, for the first time.
+fn spent(id: u64, marked: Result<(), SpendError>) -> Result<(), Failure> {
+    match marked {
+        Ok(()) => Ok(()),
+        Err(SpendError::Refused(why)) => {
+            eprintln!("shoephone-runner: approval record for job {id}: {why}");
+            Err(unverified(id, Unverified::NonceSpent))
+        }
+        Err(e @ SpendError::Io(_)) => Err(unrecorded(id, &e)),
+    }
+}
+
 /// What to report for a recipe job that a restart, or a worker that
 /// panicked, left open in its journal: claimed with nothing started is a
 /// failed run that ran nothing (`category` says why); a command that may
@@ -583,10 +608,11 @@ fn open_recipe_result(open: &Unfinished, category: &str) -> (&'static str, Optio
     }
 }
 
-/// True when `dir` holds `journal.json` (and at most the temporary file a
-/// write of it leaves behind) and nothing else. That is everything the
-/// runner writes under `state_dir/projects/<name>/` when it claims an
-/// approval for a name it does not serve as a project. A project that was
+/// True when `dir` holds `journal.json` and nothing else, bar a trust's
+/// nonce record and the temporary file a write of either leaves behind. That
+/// is everything the runner writes under `state_dir/projects/<name>/` before
+/// anything is trusted or applied, or when it claims an approval for a name
+/// it does not serve as a project. A project that was
 /// ever trusted has at least `trusted/` and `trusted.json` beside its
 /// journal, and one that was applied has `applied.json`. A directory that
 /// cannot be listed is not taken for a journal-only one.
@@ -601,7 +627,7 @@ fn holds_only_a_journal(dir: &Path) -> bool {
         };
         match entry.file_name().to_str() {
             Some("journal.json") => journal = true,
-            Some("journal.json.tmp") => {}
+            Some("journal.json.tmp" | "nonce.json" | "nonce.json.tmp") => {}
             _ => return false,
         }
     }
@@ -1073,8 +1099,9 @@ impl Runner {
     /// one of its recipes. A stop between that claim and its result would
     /// otherwise leave the claim unreported and the entry open for good.
     ///
-    /// It acts only on a directory that holds a journal and nothing else
-    /// ([`holds_only_a_journal`]), which is all that claim ever writes. A
+    /// It acts only on a directory that holds a journal and at most a
+    /// trust's nonce record ([`holds_only_a_journal`]): all that claim ever
+    /// writes, or a first trust that was submitted and never installed. A
     /// directory with anything more in it was a real project's: a trusted
     /// tree, an applied record, an install marker, saved plans. Recovering
     /// one of those is [`Runner::recover`]'s work, with the project's
@@ -1084,7 +1111,7 @@ impl Runner {
     /// open journal included. If the project comes back into the
     /// configuration, `recover` finds it as it would have.
     ///
-    /// In a journal-only directory nothing was ever planned or applied, so
+    /// In such a directory nothing was ever trusted or applied, so
     /// the results are: a claimed trust failed as `runner_restarted`, any
     /// other open claim an unknown outcome, a known result sent again.
     fn recover_stray_projects(&mut self) {
@@ -2353,10 +2380,20 @@ impl Runner {
                 return Ok(());
             }
         };
+        let checks_approval =
+            self.cfg.checks_terraform() && matches!(scope, JobScopeWire::Apply(_));
+        // A trust with no baseline where the daemon records one: what was
+        // trusted is not stood on (see `Runner::stands`).
+        let replaces = match (&scope, &j.trusted) {
+            (JobScopeWire::Trust(t), Some(rec)) if t.baseline.is_none() => Some(rec.digest.clone()),
+            _ => None,
+        };
         let body = SubmitBody {
             id: j.id,
             scope,
             display,
+            checks_approval,
+            replaces,
         };
         let pending = Pending {
             id: j.id,
@@ -2416,6 +2453,12 @@ impl Runner {
         (tree::digest(&tree) == local.digest).then_some((local, tree))
     }
 
+    /// Whether this runner builds on the trust it holds. With the check on,
+    /// only on one installed after an approval it verified.
+    fn stands(&self, local: &Trusted) -> bool {
+        !self.cfg.checks_terraform() || local.verified
+    }
+
     /// Root's own review of `archive`, unpacked into the fresh directory
     /// `into`, against `baseline` (the trusted tree). Applies the worker's
     /// `no_changes` rule too.
@@ -2457,7 +2500,18 @@ impl Runner {
         let baseline = match &j.trusted {
             None => None,
             Some(rec) => match self.local_trust(pcfg, &paths) {
-                Some((local, tree)) if local.digest == rec.digest => Some((local, tree)),
+                Some((local, tree)) if local.digest == rec.digest => {
+                    if self.stands(&local) {
+                        Some((local, tree))
+                    } else {
+                        eprintln!(
+                            "shoephone-runner: trust job {}: project {} was trusted before \
+                             the approval check was on; reviewing the whole tree",
+                            j.id, j.project
+                        );
+                        None
+                    }
+                }
                 _ => return Err(refused("baseline_mismatch")),
             },
         };
@@ -2504,9 +2558,11 @@ impl Runner {
                 errors: Vec::new(),
             }));
         }
-        let scope = review
+        let mut scope = review
             .scope
             .ok_or_else(|| plan_failed(failure("review_failed")))?;
+        // The nonce is this runner's to set, never the worker's.
+        scope.runner_nonce = None;
 
         // The worker's word is not enough: root reviews its own unpack and
         // every signed field must agree, the shown diff included.
@@ -2555,6 +2611,15 @@ impl Runner {
                 ..DisplayWire::default()
             },
         };
+        if self.cfg.checks_terraform() {
+            // Drawn and on disk before anyone is asked to sign it.
+            let nonce = fresh_runner_nonce();
+            NonceRecord::new(&paths).submit(j.id, &nonce).map_err(|e| {
+                eprintln!("shoephone-runner: job {}: nonce record: {e}", j.id);
+                plan_failed(failure("journal_unavailable"))
+            })?;
+            scope.runner_nonce = Some(nonce);
+        }
         Ok((Work::Trust { archive }, JobScopeWire::Trust(scope), display))
     }
 
@@ -2573,7 +2638,7 @@ impl Runner {
         let baseline = match &approved.baseline {
             None => None,
             Some(digest) => match self.local_trust(pcfg, &paths) {
-                Some((local, _)) if local.digest == *digest => Some(local),
+                Some((local, _)) if local.digest == *digest && self.stands(&local) => Some(local),
                 _ => return Err(failure("baseline_mismatch")),
             },
         };
@@ -2598,6 +2663,7 @@ impl Runner {
                 digest: approved.candidate.clone(),
                 schema: approved.schema.clone(),
                 modes: modes_of(&tree),
+                verified: self.cfg.checks_terraform(),
             };
             let swapped = (|| {
                 if had_old {
@@ -2640,6 +2706,14 @@ impl Runner {
             }
             _ => return Err(refused("no_trusted_revision")),
         };
+        if !self.stands(&local) {
+            eprintln!(
+                "shoephone-runner: apply job {}: project {} was trusted before the approval \
+                 check was on; trust it again",
+                j.id, j.project
+            );
+            return Err(refused("no_trusted_revision"));
+        }
         let schema_path = under(&under(&paths.trusted_dir(), &pcfg.path), &pcfg.schema_file);
         let schema_text = fs::read(&schema_path)
             .ok()
@@ -2782,10 +2856,32 @@ impl Runner {
         if matches!(p.work, Work::Recipe { .. }) {
             return self.start_recipe(p, claimed);
         }
+        // Before the daemon's own scope is compared: what it says counts
+        // for nothing until a listed device's signature has been seen.
+        let approved = if self.cfg.checks_terraform() {
+            let approval = claimed.as_ref().and_then(|c| c.approval.as_ref());
+            self.recipe_ctx()
+                .verify_terraform(&p, self.recipe_ctx().age(&p), approval)
+        } else {
+            Ok(())
+        };
         let same = claimed
             .as_ref()
             .is_none_or(|c| same_scope(&c.scope, &p.scope));
-        let (result, f, install) = if !same {
+        let (result, f, install) = if let Err(f) = approved {
+            if let (Ok(pcfg), Work::Apply { .. }) = (self.project(&p.project), &p.work) {
+                exec::discard_plan(
+                    &self.cfg,
+                    &exec::Job {
+                        project: &p.project,
+                        id: p.id,
+                        dir: &p.job_dir,
+                        module: &pcfg.path,
+                    },
+                );
+            }
+            ("apply_failed", Some(f), false)
+        } else if !same {
             ("apply_failed", Some(failure("scope_mismatch")), false)
         } else {
             match (&p.work, &p.scope) {
@@ -3090,7 +3186,9 @@ impl Runner {
             return ("apply_failed", Some(failure("scope_mismatch")));
         };
         let still_trusted = self.local_trust(pcfg, &paths).is_some_and(|(local, _)| {
-            local.digest == approved.revision && local.schema == approved.schema
+            self.stands(&local)
+                && local.digest == approved.revision
+                && local.schema == approved.schema
         });
         if !still_trusted {
             exec::discard_plan(&self.cfg, &job);
@@ -3180,27 +3278,20 @@ impl RecipeCtx {
         (monotonic, wall)
     }
 
-    /// The runner's own check that a listed device approved exactly the
-    /// scope this runner submitted for job `id`, that the approval arrived
+    /// The part of the check every kind of job shares: the answer came
     /// within the runner's own time limit (`age` is how long ago the scope
     /// was submitted, by the monotonic clock and by the wall clock; see
-    /// [`RecipeCtx::age`]), and that it has not been acted on before. The
-    /// daemon's word that the job is approved counts for nothing here.
+    /// [`RecipeCtx::age`]), and a listed device signed exactly `signed`.
+    /// The daemon's word that the job is approved counts for nothing here.
     /// Every refusal is `approval_unverified`, with the reason in the
-    /// runner's own log and not sent to the daemon; a nonce record that
-    /// cannot be read or written is `journal_unavailable`. Nothing runs
-    /// after either.
-    fn verify_approval(
+    /// runner's own log and not sent to the daemon.
+    fn check_approval(
         &self,
         id: u64,
         age: (Duration, Option<Duration>),
-        submitted: &RecipeScopeWire,
+        signed: Signed<'_>,
         approval: Option<&ApprovalWire>,
     ) -> Result<(), Failure> {
-        let refuse = |why: Unverified| {
-            eprintln!("shoephone-runner: job {id}: not run: {why}");
-            failure("approval_unverified")
-        };
         // The daemon decides when a claim's answer arrives; the runner
         // decides how late is too late, on its own clock.
         let (monotonic, wall) = age;
@@ -3214,8 +3305,28 @@ impl RecipeCtx {
                     |w| format!("{} s ago", w.as_secs())
                 )
             );
-            return Err(refuse(Unverified::TooOld));
+            return Err(unverified(id, Unverified::TooOld));
         }
+        let device = self
+            .approvers
+            .verify(signed, approval)
+            .map_err(|why| unverified(id, why))?;
+        eprintln!("shoephone-runner: job {id}: approval by device {device:?} verified");
+        Ok(())
+    }
+
+    /// [`RecipeCtx::check_approval`] over the recipe scope this runner
+    /// submitted, and then the job's nonce spent, so that the same approval
+    /// handed over again, for this job or another, finds it used. A nonce
+    /// record that cannot be read or written is `journal_unavailable`.
+    /// Nothing runs after either refusal.
+    fn verify_approval(
+        &self,
+        id: u64,
+        age: (Duration, Option<Duration>),
+        submitted: &RecipeScopeWire,
+        approval: Option<&ApprovalWire>,
+    ) -> Result<(), Failure> {
         let scope = RecipeScope {
             recipe: submitted.recipe.clone(),
             definition: submitted.definition.clone(),
@@ -3223,26 +3334,41 @@ impl RecipeCtx {
             tree: submitted.tree.clone(),
             runner_nonce: submitted.runner_nonce.clone(),
         };
-        let device = self.approvers.verify(&scope, approval).map_err(refuse)?;
-        // Spent on disk before anything starts: the same approval handed
-        // over again, for this job or another, finds the nonce used.
-        let unavailable = |e: &dyn fmt::Display| {
-            eprintln!("shoephone-runner: job {id}: not run: nonce record: {e}");
-            failure("journal_unavailable")
-        };
+        self.check_approval(id, age, Signed::Recipe(&scope), approval)?;
         let record = nonce_record(&self.cfg.state_dir, &submitted.recipe, id)
-            .map_err(|e| unavailable(&e))?;
-        match record.spend(id, &submitted.runner_nonce) {
-            Ok(()) => {}
-            Err(SpendError::Refused(why)) => {
-                eprintln!("shoephone-runner: nonce record for job {id}: {why}");
-                return Err(refuse(Unverified::NonceSpent));
+            .map_err(|e| unrecorded(id, &e))?;
+        spent(id, record.spend(id, &submitted.runner_nonce))
+    }
+
+    /// The same check for a trust or an apply, over the scope this runner
+    /// submitted for `p`: a trust spends its runner nonce, an apply its
+    /// saved plan, before anything is trusted or applied.
+    fn verify_terraform(
+        &self,
+        p: &Pending,
+        age: (Duration, Option<Duration>),
+        approval: Option<&ApprovalWire>,
+    ) -> Result<(), Failure> {
+        let paths =
+            ProjectPaths::new(&self.cfg.state_dir, &p.project).map_err(|e| unrecorded(p.id, &e))?;
+        match &p.scope {
+            JobScopeWire::Trust(submitted) => {
+                let scope = submitted.to_scope();
+                self.check_approval(p.id, age, Signed::Trust(&scope), approval)?;
+                let Some(nonce) = &scope.runner_nonce else {
+                    return Err(unverified(p.id, Unverified::NonceSpent));
+                };
+                spent(p.id, NonceRecord::new(&paths).spend(p.id, nonce))
             }
-            // A fault of this runner's own storage, not of the approval.
-            Err(e @ SpendError::Io(_)) => return Err(unavailable(&e)),
+            JobScopeWire::Apply(submitted) => {
+                let scope = submitted
+                    .to_scope()
+                    .ok_or_else(|| unverified(p.id, Unverified::Malformed))?;
+                self.check_approval(p.id, age, Signed::Apply(&scope), approval)?;
+                spent(p.id, UsedPlans::new(&paths).spend(&scope.plan))
+            }
+            JobScopeWire::Recipe(_) => Err(unverified(p.id, Unverified::Malformed)),
         }
-        eprintln!("shoephone-runner: job {id}: approval by device {device:?} verified");
-        Ok(())
     }
 
     /// Everything between the claim and the command's end. In order: a
@@ -3395,6 +3521,15 @@ pub fn run(cfg: RunnerConfig) -> ExitCode {
         }
     };
     signal::install();
+    let checked = if runner.cfg.checks_terraform() {
+        "required"
+    } else {
+        "off"
+    };
+    eprintln!("shoephone-runner: Terraform approval check: {checked}");
+    for (handle, fingerprint) in runner.approvers.fingerprints() {
+        eprintln!("shoephone-runner: approver {handle} fingerprint {fingerprint}");
+    }
     let mut delay = POLL_INTERVAL;
     loop {
         match runner.startup() {
@@ -4015,6 +4150,23 @@ mod tests {
             fs::remove_dir(d.join(more)).unwrap();
         }
         assert!(holds_only_a_journal(d));
+    }
+
+    /// A first trust that was never claimed leaves a nonce record beside the
+    /// journal, and nothing was ever trusted or applied there.
+    #[test]
+    fn a_nonce_record_beside_a_journal_is_still_an_orphans_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        fs::write(d.join("journal.json"), b"{}").unwrap();
+        fs::write(d.join("nonce.json"), b"{}").unwrap();
+        fs::write(d.join("nonce.json.tmp"), b"").unwrap();
+        assert!(holds_only_a_journal(d));
+        fs::write(d.join("used-plans.json"), b"[]").unwrap();
+        assert!(!holds_only_a_journal(d), "something was applied");
+        fs::remove_file(d.join("used-plans.json")).unwrap();
+        fs::remove_file(d.join("journal.json")).unwrap();
+        assert!(!holds_only_a_journal(d), "no journal");
     }
 
     #[test]

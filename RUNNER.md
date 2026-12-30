@@ -59,7 +59,9 @@ configuration this version accepts.
 ### run
 
 Startup: probe the sandbox (warnings on stderr), prune old logs, remove
-every job directory and plan copy an earlier run left behind, then act on
+every job directory and plan copy an earlier run left behind, say on stderr
+whether [Terraform approvals are checked](#checking-terraform-approvals)
+(`Terraform approval check: required` or `off`), then act on
 whatever `journal.json` left open, before the first poll:
 
 - a claimed apply, or one still `applying`, is reported `outcome_unknown`
@@ -265,13 +267,17 @@ resolves no secret and runs no command. On success it prints
 `config ok: <n> projects, <m> recipes`, then one line per recipe,
 `recipe <name> definition <digest>`; with `--json`,
 `{"projects": [..], "recipes": [{"name": .., "definition": ..}],
-"approvers": [..]}`, the last being the names of the `[approvers.<handle>]`
-tables. The
+"approvers": [..], "approver_fingerprints": {..}}`, `approvers` being the
+names of the `[approvers.<handle>]` tables. For each of them it also prints
+`approver <handle> fingerprint <eight groups of hex>` (in JSON,
+`approver_fingerprints`, by handle), computed by the runner from the
+`public_key` configured; `run` logs the same lines when it starts. The
 digest is the definition digest an approver would sign for that recipe today.
 It covers the recipe's table and the contents of its program file, so it
 changes when either does. Exit 0 on success; 3 with a message on stderr when
-the config is missing or invalid, or a recipe's program is not a readable
-regular file. With recipes configured and no approver listed it still exits
+the config is missing or invalid, a recipe's program is not a readable
+regular file, or `[approval] terraform` is `required` with no approver
+listed (`run` refuses to start on the same file). With recipes configured and no approver listed it still exits
 0, because Terraform is served as usual, and warns on stderr that every
 recipe request will be refused (see [Approver keys](#approver-keys)).
 
@@ -335,7 +341,9 @@ starts with `-`. A result field is `{ pattern = "..." }`.
 Two more tables say whose approval of a recipe the runner accepts (see
 [Approver keys](#approver-keys)). `[approval]` has `rp_id`, `origins` (a
 list, at least one), `allow_synced_credentials` (default false) and
-`max_age_minutes` (default 15; 0 is refused). Each
+`max_age_minutes` (default 15; 0 is refused) and `terraform`, `"off"`
+(default) or `"required"` (see
+[Checking Terraform approvals](#checking-terraform-approvals)). Each
 `[approvers.<handle>]` has `credential_id` and `public_key`, both unpadded
 URL-safe base64, the key being the device's uncompressed P-256 point (65
 bytes). Refused at load: an approver with no `[approval]` table, an empty
@@ -343,7 +351,7 @@ bytes). Refused at load: an approver with no `[approval]` table, an empty
 slash, a key that is not a point on the P-256 curve (a mistyped key is
 caught here, not at the first approval), and one credential id listed
 twice. A
-trust or an apply reads neither table.
+trust or an apply reads neither table unless `terraform` is `required`.
 
 ## Approver keys
 
@@ -382,10 +390,16 @@ A runner that has recipes needs the keys:
    device and nothing else:
 
    ```toml
+   # fingerprint, as the daemon states it: 0123 4567 89ab cdef 0123 4567 89ab cdef
    [approvers.1a2b3c4d]
    credential_id = "..."
    public_key = "..."
    ```
+
+   The comment is the key's fingerprint (the first 16 bytes of the SHA-256
+   of the public key). It is only a convenience and proves nothing: the
+   daemon wrote it, and could write one key's fingerprint over another key.
+   Compare what the runner computes, in step 3.
 
    The table's name is the device's handle, which `shoephoned devices` lists
    beside the device's name. Neither value is secret. A device whose key is
@@ -404,13 +418,18 @@ A runner that has recipes needs the keys:
    origins = ["https://approve.example.internal"]
    ```
 
-3. `shoephone-runner check-config`, then restart the runner.
-4. Confirm each table against the device itself. With each device, approve
-   one recipe request and read the runner's log: `job <id>: approval by
-   device "<handle>" verified` names the table whose key checked that
-   device's signature, which only that device's own key can do. Keep
-   exactly one table per device you hold, each confirmed this way, and
-   remove any table that no device of yours has confirmed.
+3. `shoephone-runner check-config`, **at the runner**. It prints
+   `approver <handle> fingerprint ...` for each table, computed from the key
+   the runner will check signatures with. Compare each with the fingerprint
+   the app on that device shows for its own key. Keep exactly one table per
+   device you hold, each matching, and remove any other. This applies to the
+   approvers of recipes as much as of Terraform.
+4. Restart the runner (its start lines repeat the fingerprints), then
+   approve one request from each device and read the log: `job <id>:
+   approval by device "<handle>" verified`. That shows the table is in use.
+   **It does not show that the key is that device's:** a daemon under
+   someone else's control can throw the device's answer away and sign the
+   same challenge with a key it swapped in.
 
 Do this at the runner's console, from the daemon's console output, and do
 not fetch keys from the daemon's API. **The export is only as good as the
@@ -418,10 +437,10 @@ daemon's host was when it ran.** It reads the daemon's own device file,
 which the daemon's host can write, and it prints no name. A daemon host
 compromised before an export can have its own credential in that file, and
 an operator who pastes every table gives that key the power to approve any
-recipe. Step 4 is the check that exists today: a key that is not a device
-of yours never gets a confirming log line, and a table count that does not
-match the devices you hold is the sign. Nothing today shows a credential id
-or a key fingerprint on the device itself to compare before pasting.
+recipe, and any trust and apply. Only the fingerprint comparison of step 3
+shows this. **A hardware key used on the web page shows no fingerprint, so
+for one there is no such check today**: a runner whose daemon is trusted
+less than the runner itself should list only devices running the app.
 
 Enrolling a new device does not make it an approver of recipes until its
 table is added here; forgetting a device at the daemon does not stop the
@@ -465,6 +484,71 @@ log (`job <id>: not run: ...`), not in what the daemon is told. One failure
 has its own category: when `nonce.json` cannot be read or written the job
 ends `recipe_failed` / `journal_unavailable`, also with nothing run,
 because that is a fault of the runner's storage and not of the approval.
+
+## Checking Terraform approvals
+
+By default the runner takes the daemon's word that a trust or an apply was
+approved. With `terraform = "required"` under `[approval]`, it installs no
+new trust and applies no plan without a signature, by a device listed in its
+own `[approvers]`, over exactly what it submitted. It then needs at least one
+approver: with none, neither `run` nor `check-config` accepts the file.
+
+**Turn it on in this order.** An older daemon fails every trust and apply
+closed, an older runner does not start with the `terraform` key, and an
+older app cannot approve a trust.
+
+1. The app, to version 0.7.0 or later, on each approving device.
+2. The daemon.
+3. The runner.
+4. The approver tables, with each fingerprint compared
+   ([Approver keys](#approver-keys)), and then `terraform = "required"`;
+   `shoephone-runner check-config`; restart.
+5. **Trust each project once more.** A revision trusted before the check was
+   on was trusted on the daemon's word, so the runner no longer builds on
+   it: an apply is refused `no_trusted_revision` (the log says why) until
+   the project is trusted again. That trust names no baseline, so the
+   approver is shown the whole tree. If that is too large to show (over
+   256 KiB), the page gives a `shoephone-runner diff-digest` command
+   instead: run it on a clean checkout and compare its two digests with the
+   page before approving. Nothing has to be done at the daemon.
+
+**What it protects against.** A daemon that is under someone else's control,
+or only broken, cannot get code trusted or a plan applied by saying it was
+approved, by handing over an approval of something else, of another job or
+of yesterday, or by handing one over twice.
+
+**What it does not.** It does not prove what the person was shown (see the
+limit under [Approver keys](#approver-keys): the web page is served by the
+daemon). And `terraform plan` runs with the project's credentials before
+anyone is asked to approve an apply, on code that is already trusted; the
+check guards what is trusted and what is applied, not the plan.
+
+**How.**
+
+- A trust: the runner draws a nonce, records it in
+  `projects/<name>/nonce.json` and puts it in the scope, which the device
+  then signs as `shoephone-trust-v2`. After the claim: the signature, the
+  age, the nonce marked used, and only then the new tree.
+- An apply: the signature is checked against the scope the runner computed
+  from its saved plan, then the age, then the plan's digest is added to
+  `projects/<name>/used-plans.json`, and only then does Terraform run. One
+  plan is applied at most once, whichever job or signature asks.
+- A trust installed this way is marked `"verified": true` in
+  `trusted.json`. Only a marked one is built on while the check is on; one
+  installed while it was off is not marked. Where the daemon still records
+  an unmarked revision, the runner submits a trust with no baseline and says
+  which revision it replaces, and the daemon refuses it
+  (`stale_baseline`) if that changes before it is recorded.
+- The signature, the relying party, the origin, user presence, synced
+  credentials and `max_age_minutes` are checked as for a recipe.
+
+A trust or an apply that fails the check ends `apply_failed`, category
+`approval_unverified`, with nothing trusted and nothing run; the reason is in
+the runner's log. That is also how a lost answer to the claim ends, and an
+older daemon. A record that cannot be read or written ends the job
+`journal_unavailable` (`plan_failed` when a trust's nonce could not be
+written, before anyone is asked). The daemon refuses the approval of such a
+job from a device with no ES256 key (`device_cannot_approve_recipes`).
 
 ## Recipe jobs
 
@@ -611,7 +695,10 @@ several recipes run at once, and a recipe runs beside a trust or an apply.
   and approved again. The loop itself reports it, once the daemon says the
   job is claimed; no thread is started for it, so it does not count
   against `max_running_recipes`, however many such jobs the daemon names. (A trust or an apply whose claim answer is lost is
-  still carried out, as before.)
+  still carried out, as before, only with the
+  [Terraform check](#checking-terraform-approvals) off. With `required` it
+  ends `apply_failed` / `approval_unverified` with nothing done, and is filed
+  again.)
 - **A kind that does not fit its name.** The runner does not trust the
   daemon to pair a job's kind with its name. An approved trust or apply
   whose project is one of this runner's recipes, or an approved recipe
@@ -896,6 +983,14 @@ recipe tables still in place (`unknown field`), and each started, with the
 open window still open and the project's trust kept, once they were
 removed.
 
+A runner from before Terraform approvals were checked refuses
+`terraform` under `[approval]`: remove that line, and know that it then takes
+the daemon's word for a trust and an apply. With the check on, a daemon
+taken back to before it hands over no approval, so every trust and apply
+ends `approval_unverified`: turn the check off first if that is not wanted.
+A trust an older runner installs carries no mark, so turning the check on
+again asks for that project to be trusted once more.
+
 - From the runner's configuration: every `[recipes.<name>]` table,
   `[approval]`, every `[approvers.<handle>]` table, and the top-level keys
   `max_running_recipes` and `git`.
@@ -980,8 +1075,15 @@ Under `state_dir/projects/<name>/`:
 
 - `trusted/`: the unpacked trusted tree.
 - `trusted.json`: `{ digest, schema, modes }`, `modes` holding the archive
-  header mode of each file of the trusted tree, which the digest covers.
+  header mode of each file of the trusted tree, which the digest covers; and
+  `verified: true` when it was installed after the
+  [Terraform check](#checking-terraform-approvals), left out otherwise. A
+  runner from before the mark reads past it.
 - `applied.json`: `{ manifest, status }`, status `applied` or `uncertain`.
+- `nonce.json` and `used-plans.json`: only with
+  [Terraform approvals checked](#checking-terraform-approvals). The first is
+  the nonce of the last trust submitted; the second lists the digest of
+  every plan an approval was spent on, and only grows. Do not delete it.
 - `journal.json`: `{ job, phase, result, kind, failure }`, phase `claimed`
   (written before the claim is sent; `kind` is `trust` or `apply`, or
   `recipe` in a recipe's own journal),

@@ -1,0 +1,70 @@
+{
+  "note": "The second trust text, with the runner's nonce. Written by scripts/portable_vectors.py, independently of the Swift. The daemon has no v2 vectors yet.",
+  "derivation": "challenge = base64url(sha256(bytes_to_sign)), no padding.",
+  "address_texts": {},
+  "vectors": [
+    {
+      "name": "v2 with a baseline",
+      "kind": "trust",
+      "scope": {
+        "project": "infra-web",
+        "baseline": "38429e3c8ed99fcdb835b31b1744c7a5322d1362484bf49b7a01d3601cbfd328",
+        "candidate": "cc77150dd9681b55bebf3088bb149c0567a89df77a551e3001bacbd3640f83f1",
+        "diff": "117d9972bfc03d4ec99b227f3c089fbfd2f026082bdbae01be7c575cc9749e6f",
+        "schema": "efb938d52cfd3b093fccf0877398b69e9c2b3374b7d4e425030c1708e4ccc7b9",
+        "policy_version": 1,
+        "files_changed": 2,
+        "lines_added": 12,
+        "lines_removed": 3,
+        "schema_changed": false,
+        "runner_nonce": "f0bb50bc65bf2fff533e1b1aa029ff6f697b7fac9ea172225a20368ae2eca541"
+      },
+      "nonce": "abc123",
+      "bytes_to_sign": "shoephone-trust-v2\nproject=infra-web\nbaseline=38429e3c8ed99fcdb835b31b1744c7a5322d1362484bf49b7a01d3601cbfd328\ncandidate=cc77150dd9681b55bebf3088bb149c0567a89df77a551e3001bacbd3640f83f1\ndiff=117d9972bfc03d4ec99b227f3c089fbfd2f026082bdbae01be7c575cc9749e6f\nschema=efb938d52cfd3b093fccf0877398b69e9c2b3374b7d4e425030c1708e4ccc7b9\npolicy=1\nfiles=2\nadded=12\nremoved=3\nschema_changed=0\nrunner_nonce=f0bb50bc65bf2fff533e1b1aa029ff6f697b7fac9ea172225a20368ae2eca541\nnonce=abc123\n",
+      "challenge_sha256_hex": "f1f984f415c320fbbb4c32e9ec8898b9432a38f49b2f444667efd69b61d5eb4b",
+      "challenge_base64url": "8fmE9BXDIPu7TDLp7IiYuUMqOPSbL0RGZ-_Wm2HV60s"
+    },
+    {
+      "name": "v2 first trust, no baseline",
+      "kind": "trust",
+      "scope": {
+        "project": "infra-web",
+        "baseline": null,
+        "candidate": "2578982e1836cb76ff9601764b034e22b19ddbd1aa89d6cbea418f49ac21e284",
+        "diff": "52da54f9fe535f7965c9f19e9ca9b523336c25224d32ba9607a826df0ee0bf3a",
+        "schema": "4f33bc5e9abbcb6822f36f6f2d6d53ef11cc0f52e6baa3b68e7337998f3730d3",
+        "policy_version": 1,
+        "files_changed": 2,
+        "lines_added": 12,
+        "lines_removed": 0,
+        "schema_changed": false,
+        "runner_nonce": "b9e46b839d341191b42dbf6e8e899ac9582da3ab189a68709f474773f4e0dc27"
+      },
+      "nonce": "def456",
+      "bytes_to_sign": "shoephone-trust-v2\nproject=infra-web\nbaseline=none\ncandidate=2578982e1836cb76ff9601764b034e22b19ddbd1aa89d6cbea418f49ac21e284\ndiff=52da54f9fe535f7965c9f19e9ca9b523336c25224d32ba9607a826df0ee0bf3a\nschema=4f33bc5e9abbcb6822f36f6f2d6d53ef11cc0f52e6baa3b68e7337998f3730d3\npolicy=1\nfiles=2\nadded=12\nremoved=0\nschema_changed=0\nrunner_nonce=b9e46b839d341191b42dbf6e8e899ac9582da3ab189a68709f474773f4e0dc27\nnonce=def456\n",
+      "challenge_sha256_hex": "2f8d4d7ed75c450f4832873482d229e1b3853d59a24c1a8d65ed61888f685449",
+      "challenge_base64url": "L41NftdcRQ9IMoc0gtIp4bOFPVmiTBqNZe1hiI9oVEk"
+    },
+    {
+      "name": "v2 with the schema changed",
+      "kind": "trust",
+      "scope": {
+        "project": "infra-web",
+        "baseline": "ee31966499e063a0beffd33efb5332d0ae3a3c7780e645facb769f7b29266828",
+        "candidate": "514871a02043bdffe3da72c9876999ef8a7f65aa9d5625a34412e909f2083cfe",
+        "diff": "41cdce26d9cadf4b20ab26bbb047b26e5945564c10878849286da1cee8e8b5ef",
+        "schema": "1646987ed45eeb03d79a9361fea600188f04be69df370781e722d94760007082",
+        "policy_version": 1,
+        "files_changed": 2,
+        "lines_added": 12,
+        "lines_removed": 3,
+        "schema_changed": true,
+        "runner_nonce": "3bc4fda065d93a4c40f540aa0ee6e48507b899d31214cf1cf36a3775ec195f70"
+      },
+      "nonce": "789abc",
+      "bytes_to_sign": "shoephone-trust-v2\nproject=infra-web\nbaseline=ee31966499e063a0beffd33efb5332d0ae3a3c7780e645facb769f7b29266828\ncandidate=514871a02043bdffe3da72c9876999ef8a7f65aa9d5625a34412e909f2083cfe\ndiff=41cdce26d9cadf4b20ab26bbb047b26e5945564c10878849286da1cee8e8b5ef\nschema=1646987ed45eeb03d79a9361fea600188f04be69df370781e722d94760007082\npolicy=1\nfiles=2\nadded=12\nremoved=3\nschema_changed=1\nrunner_nonce=3bc4fda065d93a4c40f540aa0ee6e48507b899d31214cf1cf36a3775ec195f70\nnonce=789abc\n",
+      "challenge_sha256_hex": "b1c4caface2cc1dec8e1c0fb3f7f965dd3de1a15e07c481e03a9806cf1853c57",
+      "challenge_base64url": "scTK-s4swd7I4cD7P3-WXdPeGhXgfEgeA6mAbPGFPFc"
+    }
+  ]
+}

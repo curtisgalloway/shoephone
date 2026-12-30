@@ -349,12 +349,14 @@ async function sha256Hex(text) {
   return Array.from(new Uint8Array(d), b => b.toString(16).padStart(2, '0')).join('');
 }
 
+// With the runner's nonce the text is v2, without it v1.
 function trustBytes(s, nonce) {
-  return 'shoephone-trust-v1\nproject=' + s.project + '\nbaseline=' + (s.baseline ?? 'none') +
+  const own = s.runner_nonce ?? null;
+  return 'shoephone-trust-v' + (own === null ? 1 : 2) + '\nproject=' + s.project + '\nbaseline=' + (s.baseline ?? 'none') +
     '\ncandidate=' + s.candidate + '\ndiff=' + s.diff + '\nschema=' + s.schema +
     '\npolicy=' + s.policy_version + '\nfiles=' + s.files_changed + '\nadded=' + s.lines_added +
     '\nremoved=' + s.lines_removed + '\nschema_changed=' + (s.schema_changed ? 1 : 0) +
-    '\nnonce=' + nonce + '\n';
+    (own === null ? '' : '\nrunner_nonce=' + own) + '\nnonce=' + nonce + '\n';
 }
 
 function applyBytes(s, nonce) {
@@ -551,7 +553,8 @@ function scopeWellFormed(s) {
     return (s.baseline === null || s.baseline === undefined || isDigest(s.baseline)) &&
       isDigest(s.candidate) && isDigest(s.diff) && isDigest(s.schema) &&
       [s.policy_version, s.files_changed, s.lines_added, s.lines_removed].every(isCount) &&
-      typeof s.schema_changed === 'boolean';
+      typeof s.schema_changed === 'boolean' &&
+      (s.runner_nonce === null || s.runner_nonce === undefined || isDigest(s.runner_nonce));
   }
   if (s.kind === 'apply') {
     return isDigest(s.revision) && isDigest(s.schema) && isDigest(s.manifest) &&

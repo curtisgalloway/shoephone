@@ -327,10 +327,12 @@ struct Submitted {
 /// So an approval is acted on for the job it was drawn for and no other,
 /// and at most once, whatever the daemon hands over and however often.
 ///
-/// The file holds one job and lives in that job's directory, like the
-/// job's journal, so the records of two jobs of one recipe never meet. It
-/// is written whole and synced before either call returns, and removed
-/// with the directory when the job is over.
+/// The file holds one job. A recipe job's lives in that job's directory,
+/// like its journal, so the records of two jobs of one recipe never meet,
+/// and is removed with the directory when the job is over. With the
+/// Terraform check on, a project has one too, in its own directory, for the
+/// last trust submitted; it stays. Either is written whole and synced before
+/// either call returns.
 #[derive(Debug, Clone)]
 pub struct NonceRecord {
     path: PathBuf,
@@ -413,8 +415,53 @@ impl std::fmt::Display for SpendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SpendError::Refused(why) => f.write_str(why),
-            SpendError::Io(e) => write!(f, "nonce.json: {e}"),
+            SpendError::Io(e) => write!(f, "{e}"),
         }
+    }
+}
+
+/// A project's `used-plans.json`: the digest of every saved plan an approval
+/// was spent on.
+///
+/// An apply's signed scope holds no nonce of the runner's, so what keeps an
+/// approval to one use is the plan it names: whatever job the daemon hands
+/// it over for, and in whatever form the signature comes, that plan has had
+/// its one apply. The file only grows, by one line per checked apply.
+#[derive(Debug, Clone)]
+pub struct UsedPlans {
+    path: PathBuf,
+}
+
+impl UsedPlans {
+    pub fn new(paths: &ProjectPaths) -> UsedPlans {
+        UsedPlans {
+            path: paths.used_plans_json(),
+        }
+    }
+
+    /// Marks `plan` used, on disk before this returns. Fails as
+    /// [`NonceRecord::spend`] does; a file that is there and cannot be read
+    /// is never taken for an empty one.
+    pub fn spend(&self, plan: &str) -> Result<(), SpendError> {
+        let mut used: Vec<String> = match std::fs::read(&self.path) {
+            Ok(b) => serde_json::from_slice(&b)
+                .map_err(|_| SpendError::Io(invalid("used-plans.json is unreadable")))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(SpendError::Io(e)),
+        };
+        if used.iter().any(|p| p == plan) {
+            return Err(SpendError::Refused("the plan was already applied"));
+        }
+        used.push(plan.to_string());
+        let bytes = serde_json::to_vec(&used).map_err(|e| SpendError::Io(io::Error::other(e)))?;
+        if let Some(dir) = self.path.parent() {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(SpendError::Io)?;
+        }
+        write_atomic(&self.path, &bytes).map_err(SpendError::Io)
     }
 }
 

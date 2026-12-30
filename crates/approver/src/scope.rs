@@ -74,6 +74,11 @@ pub struct TrustScope {
     pub lines_added: u32,
     pub lines_removed: u32,
     pub schema_changed: bool,
+    /// The runner's own nonce, from a runner that checks the approval
+    /// itself. With it the signed bytes are `shoephone-trust-v2`; without
+    /// it they are `shoephone-trust-v1`, byte for byte as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_nonce: Option<String>,
 }
 
 impl TrustScope {
@@ -88,6 +93,7 @@ impl TrustScope {
             && digest(&self.candidate)
             && digest(&self.diff)
             && digest(&self.schema)
+            && opt_digest(&self.runner_nonce)
     }
 
     /// The exact bytes the approver's device signs, ending in the nonce, or
@@ -96,11 +102,17 @@ impl TrustScope {
         if !self.is_well_formed() {
             return None;
         }
+        let version = if self.runner_nonce.is_some() { 2 } else { 1 };
+        let runner_nonce = self
+            .runner_nonce
+            .as_ref()
+            .map(|n| format!("runner_nonce={n}\n"))
+            .unwrap_or_default();
         Some(
             format!(
-                "shoephone-trust-v1\nproject={}\nbaseline={}\ncandidate={}\ndiff={}\n\
+                "shoephone-trust-v{version}\nproject={}\nbaseline={}\ncandidate={}\ndiff={}\n\
              schema={}\npolicy={}\nfiles={}\nadded={}\nremoved={}\n\
-             schema_changed={}\nnonce={}\n",
+             schema_changed={}\n{runner_nonce}nonce={}\n",
                 self.project,
                 self.baseline.as_deref().unwrap_or("none"),
                 self.candidate,
@@ -347,6 +359,7 @@ mod tests {
             lines_added: 1,
             lines_removed: 0,
             schema_changed: false,
+            runner_nonce: None,
         }
     }
 

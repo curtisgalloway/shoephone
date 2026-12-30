@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Curtis Galloway
 // SPDX-License-Identifier: Apache-2.0
-//! The runner's own check of the approver's signature on a recipe job.
+//! The runner's own check of the approver's signature on a recipe job and,
+//! with `[approval] terraform = "required"`, on a trust or an apply.
 //!
 //! The daemon says a job was approved and hands over the approver's WebAuthn
 //! assertion with the claim. Nothing the daemon says is believed here. The
@@ -54,11 +55,16 @@
 //! - **User verification** (a PIN or biometric) is not required, as the
 //!   daemon does not require it: a hardware key with no PIN set sends only
 //!   user presence, and it is a supported approver.
-//! - **The signature counter** is ignored. The runner sees only recipe
-//!   approvals, so a counter it kept would lag the daemon's, and many
-//!   authenticators always send zero. What stops a replay is stronger: the
-//!   challenge holds a 256-bit nonce this runner drew for one job and
-//!   spends once (see [`crate::runner::journal::NonceRecord`]).
+//! - **The signature counter** is ignored. The runner does not see every
+//!   approval, so a counter it kept would lag the daemon's, and many
+//!   authenticators always send zero. What stops a replay is stronger. A
+//!   recipe's and a trust's challenge holds a 256-bit nonce this runner drew
+//!   for one job and spends once (see
+//!   [`crate::runner::journal::NonceRecord`]); an apply's names one saved
+//!   plan, which is applied once (see
+//!   [`crate::runner::journal::UsedPlans`]). Neither is keyed on the
+//!   signature's bytes, since a second valid ES256 signature can be made
+//!   from any first one.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -71,7 +77,7 @@ use serde::Deserialize;
 
 use crate::api::ApprovalWire;
 use crate::runner::config::{ApprovalConfig, ApproverConfig};
-use crate::scope::{RecipeScope, challenge_of};
+use crate::scope::{ApplyScope, RecipeScope, TrustScope, challenge_of};
 
 /// The user-present flag of the authenticator data.
 const FLAG_USER_PRESENT: u8 = 0x01;
@@ -90,6 +96,24 @@ const MAX_SIGNATURE: usize = 128;
 
 /// An uncompressed P-256 point: `0x04`, then X and Y, 32 bytes each.
 const POINT_LEN: usize = 65;
+
+/// The scope an approval must have signed, as this runner submitted it.
+#[derive(Debug, Clone, Copy)]
+pub enum Signed<'a> {
+    Recipe(&'a RecipeScope),
+    Trust(&'a TrustScope),
+    Apply(&'a ApplyScope),
+}
+
+impl Signed<'_> {
+    fn bytes_to_sign(self, nonce: &str) -> Option<Vec<u8>> {
+        match self {
+            Signed::Recipe(s) => s.bytes_to_sign(nonce),
+            Signed::Trust(s) => s.bytes_to_sign(nonce),
+            Signed::Apply(s) => s.bytes_to_sign(nonce),
+        }
+    }
+}
 
 /// Why an approval was not accepted. Logged on the runner; the daemon is
 /// told only `approval_unverified`.
@@ -120,7 +144,7 @@ pub enum Unverified {
     /// runner nonce: an approval of something else, or of another job.
     WrongChallenge,
     /// The runner nonce is not the one recorded for this job, or was
-    /// already spent.
+    /// already spent; or the saved plan was already applied.
     NonceSpent,
     /// The claim's answer came later after the submit than the runner's
     /// own limit allows, by its monotonic clock or its wall clock, or the
@@ -153,7 +177,8 @@ impl fmt::Display for Unverified {
                  the clock went backwards since the submit"
             }
             Unverified::NonceSpent => {
-                "the runner nonce is not the one recorded for this job, or was already used"
+                "the runner nonce or the saved plan is not the one recorded for this job, or \
+                 was already used"
             }
         })
     }
@@ -240,7 +265,7 @@ fn is_nonce(text: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-pub use shoephone_approver::approver_key::public_key_text;
+pub use shoephone_approver::approver_key::{fingerprint, public_key_text};
 
 impl Approvers {
     /// Checks the two tables. With no `[approvers]` table the result lists
@@ -347,12 +372,24 @@ impl Approvers {
         self.devices.is_empty()
     }
 
+    /// Each listed device's handle and the fingerprint of the key this
+    /// runner will check its signatures with, computed here.
+    pub fn fingerprints(&self) -> Vec<(&str, String)> {
+        self.devices
+            .iter()
+            .filter_map(|d| {
+                let point = d.point.as_slice().try_into().ok()?;
+                Some((d.handle.as_str(), fingerprint(point)))
+            })
+            .collect()
+    }
+
     /// Checks `approval` against `scope`, which must be this runner's own
     /// copy of what it submitted, runner nonce included. Returns the handle
     /// of the listed device that signed.
     pub fn verify(
         &self,
-        scope: &RecipeScope,
+        scope: Signed<'_>,
         approval: Option<&ApprovalWire>,
     ) -> Result<&str, Unverified> {
         let approval = approval.ok_or(Unverified::NoApproval)?;
@@ -522,6 +559,7 @@ mod tests {
             origins: vec![ORIGIN.into()],
             allow_synced_credentials: false,
             max_age_minutes: 15,
+            terraform: Default::default(),
         }
     }
 
@@ -572,18 +610,18 @@ mod tests {
         let (phone, spare) = (Key::new(b"phone-credential"), Key::new(b"spare-credential"));
         let a = approvers(&[("phone", &phone), ("spare", &spare)]);
         assert_eq!(
-            a.verify(&scope(), Some(&assertion(&phone, &made()))),
+            a.verify(Signed::Recipe(&scope()), Some(&assertion(&phone, &made()))),
             Ok("phone")
         );
         assert_eq!(
-            a.verify(&scope(), Some(&assertion(&spare, &made()))),
+            a.verify(Signed::Recipe(&scope()), Some(&assertion(&spare, &made()))),
             Ok("spare")
         );
         // User presence alone is enough, as it is for the daemon.
         let mut m = made();
         m.flags = 0x01;
         assert_eq!(
-            a.verify(&scope(), Some(&assertion(&phone, &m))),
+            a.verify(Signed::Recipe(&scope()), Some(&assertion(&phone, &m))),
             Ok("phone")
         );
     }
@@ -592,7 +630,10 @@ mod tests {
     fn no_approval_is_refused() {
         let phone = Key::new(b"phone-credential");
         let a = approvers(&[("phone", &phone)]);
-        assert_eq!(a.verify(&scope(), None), Err(Unverified::NoApproval));
+        assert_eq!(
+            a.verify(Signed::Recipe(&scope()), None),
+            Err(Unverified::NoApproval)
+        );
     }
 
     #[test]
@@ -602,13 +643,13 @@ mod tests {
         let none = Approvers::from_config(None, &BTreeMap::new()).unwrap();
         assert!(none.is_empty());
         assert_eq!(
-            none.verify(&scope(), Some(&good)),
+            none.verify(Signed::Recipe(&scope()), Some(&good)),
             Err(Unverified::NoApprovers)
         );
         let table_only =
             Approvers::from_config(Some(&approval_config()), &BTreeMap::new()).unwrap();
         assert_eq!(
-            table_only.verify(&scope(), Some(&good)),
+            table_only.verify(Signed::Recipe(&scope()), Some(&good)),
             Err(Unverified::NoApprovers)
         );
     }
@@ -619,14 +660,17 @@ mod tests {
         let a = approvers(&[("phone", &phone)]);
         // Under its own credential id, which is not listed.
         assert_eq!(
-            a.verify(&scope(), Some(&assertion(&stranger, &made()))),
+            a.verify(
+                Signed::Recipe(&scope()),
+                Some(&assertion(&stranger, &made()))
+            ),
             Err(Unverified::UnlistedDevice)
         );
         // Under the listed device's credential id.
         let mut forged = assertion(&stranger, &made());
         forged.credential_id = URL_SAFE_NO_PAD.encode(&phone.id);
         assert_eq!(
-            a.verify(&scope(), Some(&forged)),
+            a.verify(Signed::Recipe(&scope()), Some(&forged)),
             Err(Unverified::BadSignature)
         );
     }
@@ -646,7 +690,7 @@ mod tests {
             let mut m = made();
             f(&mut m.scope);
             assert_eq!(
-                a.verify(&scope(), Some(&assertion(&phone, &m))),
+                a.verify(Signed::Recipe(&scope()), Some(&assertion(&phone, &m))),
                 Err(Unverified::WrongChallenge),
                 "change {i}"
             );
@@ -673,7 +717,7 @@ mod tests {
             let mut m = made();
             m.other_bytes = Some(other.clone().into_bytes());
             assert_eq!(
-                a.verify(&scope(), Some(&assertion(&phone, &m))),
+                a.verify(Signed::Recipe(&scope()), Some(&assertion(&phone, &m))),
                 Err(Unverified::WrongChallenge),
                 "{other:?}"
             );
@@ -683,7 +727,7 @@ mod tests {
         let mut m = made();
         m.other_bytes = Some(recipe_bytes.into_bytes());
         assert_eq!(
-            a.verify(&scope(), Some(&assertion(&phone, &m))),
+            a.verify(Signed::Recipe(&scope()), Some(&assertion(&phone, &m))),
             Ok("phone")
         );
     }
@@ -696,7 +740,7 @@ mod tests {
         let mut replayed = assertion(&phone, &made());
         replayed.nonce = "f".repeat(64);
         assert_eq!(
-            a.verify(&scope(), Some(&replayed)),
+            a.verify(Signed::Recipe(&scope()), Some(&replayed)),
             Err(Unverified::WrongChallenge)
         );
         // The same approval against a later job's scope: only the runner
@@ -704,7 +748,7 @@ mod tests {
         let mut later = scope();
         later.runner_nonce = "9".repeat(64);
         assert_eq!(
-            a.verify(&later, Some(&assertion(&phone, &made()))),
+            a.verify(Signed::Recipe(&later), Some(&assertion(&phone, &made()))),
             Err(Unverified::WrongChallenge)
         );
     }
@@ -716,7 +760,7 @@ mod tests {
         let mut m = made();
         m.rp_id = "elsewhere.example.internal".into();
         assert_eq!(
-            a.verify(&scope(), Some(&assertion(&phone, &m))),
+            a.verify(Signed::Recipe(&scope()), Some(&assertion(&phone, &m))),
             Err(Unverified::WrongRelyingParty)
         );
     }
@@ -734,7 +778,7 @@ mod tests {
             let mut m = made();
             m.origin = origin.into();
             assert_eq!(
-                a.verify(&scope(), Some(&assertion(&phone, &m))),
+                a.verify(Signed::Recipe(&scope()), Some(&assertion(&phone, &m))),
                 Err(Unverified::WrongOrigin),
                 "{origin}"
             );
@@ -742,7 +786,7 @@ mod tests {
         let mut m = made();
         m.cross_origin = true;
         assert_eq!(
-            a.verify(&scope(), Some(&assertion(&phone, &m))),
+            a.verify(Signed::Recipe(&scope()), Some(&assertion(&phone, &m))),
             Err(Unverified::WrongOrigin)
         );
     }
@@ -755,7 +799,7 @@ mod tests {
             let mut m = made();
             m.flags = flags;
             assert_eq!(
-                a.verify(&scope(), Some(&assertion(&phone, &m))),
+                a.verify(Signed::Recipe(&scope()), Some(&assertion(&phone, &m))),
                 Err(Unverified::UserNotPresent),
                 "flags {flags:#x}"
             );
@@ -776,11 +820,14 @@ mod tests {
             m.flags = flags;
             let signed = assertion(&phone, &m);
             assert_eq!(
-                a.verify(&scope(), Some(&signed)),
+                a.verify(Signed::Recipe(&scope()), Some(&signed)),
                 Err(Unverified::SyncedCredential),
                 "flags {flags:#x}"
             );
-            assert_eq!(allowing.verify(&scope(), Some(&signed)), Ok("phone"));
+            assert_eq!(
+                allowing.verify(Signed::Recipe(&scope()), Some(&signed)),
+                Ok("phone")
+            );
         }
     }
 
@@ -791,7 +838,7 @@ mod tests {
         let mut m = made();
         m.ty = "webauthn.create".into();
         assert_eq!(
-            a.verify(&scope(), Some(&assertion(&phone, &m))),
+            a.verify(Signed::Recipe(&scope()), Some(&assertion(&phone, &m))),
             Err(Unverified::WrongType)
         );
     }
@@ -812,19 +859,19 @@ mod tests {
         let mut raised = assertion(&phone, &m);
         raised.authenticator_data = flip(&raised.authenticator_data, 32);
         assert_eq!(
-            a.verify(&scope(), Some(&raised)),
+            a.verify(Signed::Recipe(&scope()), Some(&raised)),
             Err(Unverified::BadSignature)
         );
         let mut changed = good.clone();
         changed.client_data_json = flip(&changed.client_data_json, 20);
         assert_eq!(
-            a.verify(&scope(), Some(&changed)),
+            a.verify(Signed::Recipe(&scope()), Some(&changed)),
             Err(Unverified::BadSignature)
         );
         let mut changed = good.clone();
         changed.authenticator_data = flip(&changed.authenticator_data, 0);
         assert_eq!(
-            a.verify(&scope(), Some(&changed)),
+            a.verify(Signed::Recipe(&scope()), Some(&changed)),
             Err(Unverified::BadSignature)
         );
     }
@@ -849,7 +896,7 @@ mod tests {
             let mut x = good.clone();
             f(&mut x);
             assert_eq!(
-                a.verify(&scope(), Some(&x)),
+                a.verify(Signed::Recipe(&scope()), Some(&x)),
                 Err(Unverified::Malformed),
                 "edit {i}"
             );
@@ -881,10 +928,13 @@ mod tests {
         let whole = format!(
             r#"{{"type":"webauthn.get","challenge":"{challenge}","origin":"{ORIGIN}","extra":1}}"#
         );
-        assert_eq!(a.verify(&scope(), Some(&sign(&whole, 37))), Ok("phone"));
+        assert_eq!(
+            a.verify(Signed::Recipe(&scope()), Some(&sign(&whole, 37))),
+            Ok("phone")
+        );
         // Authenticator data too short to hold flags and a counter.
         assert_eq!(
-            a.verify(&scope(), Some(&sign(&whole, 33))),
+            a.verify(Signed::Recipe(&scope()), Some(&sign(&whole, 33))),
             Err(Unverified::Malformed)
         );
         // A challenge given twice: the second must not win.
@@ -892,18 +942,18 @@ mod tests {
             r#"{{"type":"webauthn.get","challenge":"AAAA","challenge":"{challenge}","origin":"{ORIGIN}"}}"#
         );
         assert_eq!(
-            a.verify(&scope(), Some(&sign(&twice, 37))),
+            a.verify(Signed::Recipe(&scope()), Some(&sign(&twice, 37))),
             Err(Unverified::Malformed)
         );
         // The challenge with padding is not the encoding a device sends.
         let padded =
             format!(r#"{{"type":"webauthn.get","challenge":"{challenge}=","origin":"{ORIGIN}"}}"#);
         assert_eq!(
-            a.verify(&scope(), Some(&sign(&padded, 37))),
+            a.verify(Signed::Recipe(&scope()), Some(&sign(&padded, 37))),
             Err(Unverified::WrongChallenge)
         );
         assert_eq!(
-            a.verify(&scope(), Some(&sign("not json", 37))),
+            a.verify(Signed::Recipe(&scope()), Some(&sign("not json", 37))),
             Err(Unverified::Malformed)
         );
     }

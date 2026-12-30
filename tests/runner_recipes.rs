@@ -29,7 +29,7 @@ use shoephone::api::{ApplyBody, CATALOG_HEADER, TrustBody};
 use shoephone::ca::UserCaFiles as _;
 use shoephone::client::Client;
 use shoephone::config::Config;
-use shoephone::runner::approval::public_key_text;
+use shoephone::runner::approval::{fingerprint, public_key_text};
 use shoephone::runner::client::Fault;
 use shoephone::runner::config::{
     ApprovalConfig, ApproverConfig, ProjectConfig, RecipeConfig, RunnerConfig, Source,
@@ -98,6 +98,7 @@ fn approval_table() -> ApprovalConfig {
         origins: vec!["http://localhost".into()],
         allow_synced_credentials: false,
         max_age_minutes: 15,
+        terraform: Default::default(),
     }
 }
 
@@ -2186,13 +2187,21 @@ async fn the_exported_keys_are_what_the_runner_takes_and_hold_nothing_else() {
         (&got.credential_id, &got.public_key),
         (&want.credential_id, &want.public_key)
     );
+    let point: [u8; 65] = {
+        use ring::signature::KeyPair;
+        let device = fx.device.lock().unwrap();
+        device.key.key.public_key().as_ref().try_into().unwrap()
+    };
     assert_eq!(
         text,
         format!(
-            "[approvers.{handle}]\ncredential_id = \"{}\"\npublic_key = \"{}\"\n",
-            want.credential_id, want.public_key
+            "# fingerprint, as the daemon states it: {}\n\
+             [approvers.{handle}]\ncredential_id = \"{}\"\npublic_key = \"{}\"\n",
+            fingerprint(&point),
+            want.credential_id,
+            want.public_key
         ),
-        "nothing but the keys: no device name, no push data, no counter"
+        "nothing but the keys and the fingerprint: no device name, no push data, no counter"
     );
     assert!(!text.contains("test-phone"));
 

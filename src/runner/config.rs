@@ -171,6 +171,22 @@ pub struct ApprovalConfig {
     /// Default 15; 0 is refused.
     #[serde(default = "default_approval_max_age_minutes")]
     pub max_age_minutes: u32,
+    /// Whether a trust or an apply also needs a signature this runner can
+    /// check for itself. Off by default.
+    #[serde(default)]
+    pub terraform: TerraformCheck,
+}
+
+/// `[approval] terraform`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TerraformCheck {
+    /// The daemon's word that a trust or an apply was approved is taken.
+    #[default]
+    Off,
+    /// Nothing is trusted and nothing applied without an approval from a
+    /// device in `[approvers]`, checked here.
+    Required,
 }
 
 /// One `[approvers.<handle>]` table: a device whose approval of a recipe
@@ -310,6 +326,13 @@ pub fn check_daemon_url(url: &str) -> Result<(), String> {
 }
 
 impl RunnerConfig {
+    /// Whether a trust or an apply needs a signature this runner checks.
+    pub fn checks_terraform(&self) -> bool {
+        self.approval
+            .as_ref()
+            .is_some_and(|a| a.terraform == TerraformCheck::Required)
+    }
+
     /// Read and validate the config. This checks only what the file itself
     /// contains. The overlap between a project's `variables` and its schema
     /// is checked at trust time, because no schema exists until then.
@@ -377,7 +400,14 @@ impl RunnerConfig {
                 ));
             }
         }
-        Approvers::from_config(self.approval.as_ref(), &self.approvers)?;
+        let approvers = Approvers::from_config(self.approval.as_ref(), &self.approvers)?;
+        if self.checks_terraform() && approvers.is_empty() {
+            return Err(
+                "approval: terraform = \"required\" needs at least one [approvers] table, \
+                 as `shoephoned devices --export-keys` prints them"
+                    .to_string(),
+            );
+        }
         Ok(())
     }
 }
@@ -609,6 +639,23 @@ record_id = { pattern = "^[0-9a-f]{8}$" }
         let misplaced =
             with_approver().replace("[approval]", "[approval]\nmax_running_recipes = 2");
         assert!(parse(&misplaced).is_err());
+    }
+
+    #[test]
+    fn a_required_terraform_check_needs_an_approver() {
+        let off = parse(&with_approver()).unwrap();
+        assert!(!off.checks_terraform(), "off by default");
+        let required =
+            with_approver().replace("[approval]", "[approval]\nterraform = \"required\"");
+        assert!(parse(&required).unwrap().checks_terraform());
+        let none = &required[..required.find("[approvers.").unwrap()];
+        let refused = parse(none).unwrap_err();
+        assert!(
+            refused.contains("needs at least one [approvers]"),
+            "{refused}"
+        );
+        let unknown = with_approver().replace("[approval]", "[approval]\nterraform = \"on\"");
+        assert!(parse(&unknown).is_err());
     }
 
     #[test]
