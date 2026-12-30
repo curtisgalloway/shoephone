@@ -16,6 +16,7 @@ pub mod client;
 pub mod exit;
 pub mod file_storage;
 pub mod native;
+pub mod native_push;
 pub mod runner;
 pub mod session;
 pub mod store;

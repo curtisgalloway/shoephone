@@ -4,6 +4,7 @@
 //! core reads no clock and prints nothing of its own, so that one copy of
 //! the rules runs wherever these can be provided.
 
+use crate::notify::PushRequest;
 pub use web_time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The program around the core.
@@ -14,6 +15,10 @@ pub trait Host: Send + Sync {
     fn monotonic(&self) -> Instant;
     /// One line for the operator: stderr, or the Worker's log.
     fn log(&self, line: &str);
+
+    /// Send these pushes. Never blocks and never fails the caller: what goes
+    /// wrong is logged and the push is not retried.
+    fn deliver(&self, batch: Vec<PushRequest>);
 }
 
 /// The secrets the daemon holds, as the text of each. Where they are kept is

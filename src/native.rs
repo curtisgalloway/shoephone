@@ -10,11 +10,22 @@ use crate::ca;
 use crate::config::{AccessConfig, Config, Error};
 use crate::file_storage::FileStorage;
 use crate::host::{Host, Instant, Secrets, SystemTime};
+use crate::native_push::Sender;
+use crate::notify::PushRequest;
 use crate::server::{Daemon, REAP_INTERVAL};
 
 /// The host layer of a normal program.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct NativeHost;
+pub struct NativeHost {
+    sender: Sender,
+}
+
+impl NativeHost {
+    pub fn new(config: &Config) -> Result<Self, String> {
+        Ok(Self {
+            sender: Sender::new(config.apns.is_some())?,
+        })
+    }
+}
 
 impl Host for NativeHost {
     fn now(&self) -> SystemTime {
@@ -28,13 +39,18 @@ impl Host for NativeHost {
     fn log(&self, line: &str) {
         eprintln!("{line}");
     }
+
+    fn deliver(&self, batch: Vec<PushRequest>) {
+        self.sender.deliver(batch);
+    }
 }
 
 /// The daemon `config` describes, with its secrets read from their files.
 pub fn daemon(config: Config) -> Result<Daemon, String> {
     let secrets = secrets(&config)?;
     let storage = Box::new(FileStorage::new(&config.state_dir));
-    Daemon::new(config, secrets, storage, Arc::new(NativeHost))
+    let host = Arc::new(NativeHost::new(&config)?);
+    Daemon::new(config, secrets, storage, host)
 }
 
 fn secrets(config: &Config) -> Result<Secrets, String> {

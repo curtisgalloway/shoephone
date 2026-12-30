@@ -48,7 +48,7 @@ use crate::host::{Duration, Host, Secrets, SystemTime};
 use crate::job::{
     Failure, Job, JobEvent, JobKind, JobResult, JobScope, JobState, Jobs, TrustedRevision,
 };
-use crate::notify::{Apns, Delivery, Notifier, Push};
+use crate::notify::{Apns, Notifier, Push};
 use crate::runner_auth::{self, Verifier};
 use crate::scope::{self, Action, ApplyScope, BaselineStatus, Counts, RecipeScope, TrustScope};
 use crate::storage::Storage;
@@ -73,8 +73,8 @@ pub struct Daemon {
     webauthn: Webauthn,
     storage: Box<dyn Storage>,
     host: Arc<dyn Host>,
-    notifier: Option<Arc<Notifier>>,
-    apns: Option<Arc<Apns>>,
+    notifier: Option<Notifier>,
+    apns: Option<Apns>,
     inner: Mutex<Inner>,
 }
 
@@ -432,7 +432,7 @@ impl Daemon {
             trusted.insert(record.project.clone(), record);
         }
         let verifier = Verifier::new(config.runner_keys()?);
-        let notifier = config.notify.clone().map(|n| Arc::new(Notifier::new(n)));
+        let notifier = config.notify.clone().map(Notifier::new);
         let apns = match config.apns.clone() {
             Some(c) => {
                 let pem = secrets
@@ -445,7 +445,7 @@ impl Daemon {
                     a.gateway(),
                     a.topic()
                 ));
-                Some(Arc::new(a))
+                Some(a)
             }
             None => None,
         };
@@ -758,9 +758,8 @@ impl Daemon {
     }
 
     /// Send the content-free pushes for this call's events. Always called
-    /// after the lock is released: notifier and APNs delivery can block, or
-    /// need the tokio runtime, and neither should happen while another
-    /// caller is waiting on the daemon lock.
+    /// after the lock is released, so that the host's delivery never runs
+    /// while another caller is waiting on the daemon lock.
     fn dispatch_pushes(
         &self,
         pushes: Vec<Push>,
@@ -770,51 +769,27 @@ impl Daemon {
         if pushes.is_empty() {
             return;
         }
-        if let Some(n) = &self.notifier
-            && !pushes.is_empty()
-        {
-            let n = n.clone();
-            let pushes = pushes.clone();
-            let host = self.host.clone();
-            let push = move || {
-                for p in pushes {
-                    if let Err(e) = n.send(p) {
-                        host.log(&format!("shoephoned: {e}"));
+        let mut batch = Vec::new();
+        if let Some(n) = &self.notifier {
+            batch.extend(pushes.iter().map(|p| n.request(*p)));
+        }
+        if let Some(a) = &self.apns {
+            for p in &pushes {
+                for (t, kinds) in &targets {
+                    if let Some(kinds) = kinds
+                        && !kinds.iter().any(|k| k == p.kind())
+                    {
+                        continue;
+                    }
+                    match a.request(*p, t, badge, self.host.now()) {
+                        Ok(request) => batch.push(request),
+                        Err(e) => self.host.log(&format!("shoephoned: {e}")),
                     }
                 }
-            };
-            match tokio::runtime::Handle::try_current() {
-                Ok(h) => {
-                    h.spawn_blocking(push);
-                }
-                Err(_) => push(),
             }
         }
-        // APNs is async and needs the runtime; outside one (unit tests)
-        // there is nothing to push to anyway.
-        if let Some(a) = &self.apns
-            && !pushes.is_empty()
-            && !targets.is_empty()
-            && let Ok(h) = tokio::runtime::Handle::try_current()
-        {
-            let a = a.clone();
-            let host = self.host.clone();
-            h.spawn(async move {
-                for p in &pushes {
-                    for (t, kinds) in &targets {
-                        if let Some(kinds) = kinds
-                            && !kinds.iter().any(|k| k == p.kind())
-                        {
-                            continue;
-                        }
-                        match a.send(*p, t, badge).await {
-                            Delivery::Sent => {}
-                            Delivery::Unregistered => host.log("shoephoned: apns rejected a device token as unregistered; the app re-registers on launch"),
-                            Delivery::Failed(e) => host.log(&format!("shoephoned: {e}")),
-                        }
-                    }
-                }
-            });
+        if !batch.is_empty() {
+            self.host.deliver(batch);
         }
     }
 
@@ -824,20 +799,18 @@ impl Daemon {
         if reaped.is_empty() {
             return;
         }
-        if let Some(a) = &self.apns
-            && let Ok(h) = tokio::runtime::Handle::try_current()
-        {
-            let a = a.clone();
-            let host = self.host.clone();
-            h.spawn(async move {
-                for r in &reaped {
-                    match a.end_activity(&r.token, r.ends_at).await {
-                        Delivery::Sent => {}
-                        Delivery::Unregistered => host.log("shoephoned: apns rejected a Live Activity token as unregistered; dropped"),
-                        Delivery::Failed(e) => host.log(&format!("shoephoned: {e}")),
-                    }
+        if let Some(a) = &self.apns {
+            let now = self.host.now();
+            let mut batch = Vec::new();
+            for r in &reaped {
+                match a.activity_end_request(&r.token, r.ends_at, now) {
+                    Ok(request) => batch.push(request),
+                    Err(e) => self.host.log(&format!("shoephoned: {e}")),
                 }
-            });
+            }
+            if !batch.is_empty() {
+                self.host.deliver(batch);
+            }
         }
     }
 

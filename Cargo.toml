@@ -50,6 +50,8 @@ base64 = "0.23.1"
 # Already in Cargo.lock through tokio and friends; used for O_NOFOLLOW.
 libc = "0.2"
 qrcodegen = "1.8.0"
+# The APNs sender's HTTP/2 client (src/native_push.rs).
+reqwest = { version = "0.13.5", default-features = false, features = ["http2", "rustls-no-provider", "json"] }
 # Already compiled into every binary through rustls; the runner uses it for
 # the one ES256 check of an approver's signature (src/runner/approval.rs).
 # Apache-2.0 AND ISC.

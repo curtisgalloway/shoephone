@@ -15,6 +15,7 @@ use shoephone::file_storage::FileStorage;
 use shoephone::grant::LedgerFacts;
 use shoephone::host::{Duration, Host, Instant, Secrets, SystemTime, UNIX_EPOCH};
 use shoephone::native::NativeHost;
+use shoephone::notify::PushRequest;
 use shoephone::server::Daemon;
 use shoephone::storage::Storage;
 use shoephone::store::{Device, EnrollCode, LedgerEntry, TrustRecord};
@@ -121,7 +122,8 @@ mod storage_suite {
             inner: storage,
             failing: failing.clone(),
         });
-        let daemon = Arc::new(Daemon::new(config, secrets, storage, Arc::new(NativeHost)).unwrap());
+        let host = Arc::new(NativeHost::new(&config).unwrap());
+        let daemon = Arc::new(Daemon::new(config, secrets, storage, host).unwrap());
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let base = runtime.block_on(serve(daemon));
@@ -437,11 +439,12 @@ impl Host for Then {
         UNIX_EPOCH + Duration::from_secs(1_798_656_077)
     }
     fn monotonic(&self) -> Instant {
-        NativeHost.monotonic()
+        Instant::now()
     }
     fn log(&self, line: &str) {
         self.0.lock().unwrap().push(line.to_owned());
     }
+    fn deliver(&self, _: Vec<PushRequest>) {}
 }
 
 #[test]

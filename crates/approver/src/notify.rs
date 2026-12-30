@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Curtis Galloway
 // SPDX-License-Identifier: Apache-2.0
-//! The content-free push to the approver's phone.
+//! The content-free push to the approver's phone: what it says and the HTTP
+//! request that carries it. Sending is the host's work
+//! ([`crate::host::Host::deliver`]).
 //!
 //! Every ledger event reaches the phone as a push: a request arriving, a
 //! window opening, a certificate issued, a request declined or timed out,
@@ -17,7 +19,6 @@ use std::sync::Mutex;
 
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde::{Deserialize, Serialize};
-use ureq::Agent;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -139,7 +140,8 @@ impl Push {
         Push::RecipeFailed,
     ];
 
-    fn body(self) -> &'static str {
+    /// The one sentence shown.
+    pub fn body(self) -> &'static str {
         match self {
             Push::RequestWaiting => "A request is waiting for your approval.",
             Push::WindowOpened => "An authorization is now active.",
@@ -175,7 +177,8 @@ impl Push {
         )
     }
 
-    fn priority(self) -> &'static str {
+    /// The ntfy topic's priority.
+    pub fn priority(self) -> &'static str {
         if self.is_record() { "default" } else { "high" }
     }
 
@@ -239,48 +242,103 @@ impl Push {
     }
 }
 
+/// A request for the host to send, as a POST.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushRequest {
+    pub channel: Channel,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+/// Which service a [`PushRequest`] is for, which decides how its answer is
+/// read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Channel {
+    Ntfy,
+    Apns,
+}
+
+impl PushRequest {
+    /// The line to log about this request's answer, `None` when it was
+    /// accepted. [`outcome`], naming what this request knows: the topic, or
+    /// that the token was a Live Activity's.
+    pub fn outcome(&self, status: u16, body: &[u8]) -> Option<String> {
+        let line = outcome(self.channel, status, body)?;
+        Some(match self.channel {
+            Channel::Ntfy => format!("shoephoned: push to {}: HTTP {status}", self.url),
+            Channel::Apns
+                if unregistered(status, body)
+                    && self.headers.iter().any(|(_, v)| v == "liveactivity") =>
+            {
+                "shoephoned: apns rejected a Live Activity token as unregistered; dropped".into()
+            }
+            Channel::Apns => line,
+        })
+    }
+}
+
+/// What to log about an answer; `None` when it was accepted.
+pub fn outcome(channel: Channel, status: u16, body: &[u8]) -> Option<String> {
+    match channel {
+        Channel::Ntfy => {
+            (!(200..300).contains(&status)).then(|| format!("shoephoned: push: HTTP {status}"))
+        }
+        Channel::Apns if status == 200 => None,
+        // Apple says the token is dead; the app registers a fresh one on its
+        // next launch.
+        Channel::Apns if unregistered(status, body) => Some(
+            "shoephoned: apns rejected a device token as unregistered; the app re-registers on launch"
+                .into(),
+        ),
+        Channel::Apns => Some(format!(
+            "shoephoned: apns HTTP {status}: {}",
+            String::from_utf8_lossy(body)
+        )),
+    }
+}
+
+fn unregistered(status: u16, body: &[u8]) -> bool {
+    status == 410 || (status == 400 && String::from_utf8_lossy(body).contains("BadDeviceToken"))
+}
+
+/// The push to the configured ntfy topic.
 #[derive(Debug, Clone)]
 pub struct Notifier {
-    agent: Agent,
     config: NotifyConfig,
 }
 
 impl Notifier {
     pub fn new(config: NotifyConfig) -> Self {
-        let agent: Agent = Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(5)))
-            .build()
-            .into();
-        Self { agent, config }
+        Self { config }
     }
 
-    /// Fire one push. Failures are reported, never retried: a missed push
-    /// costs the person a glance at the page, and a request times out on
-    /// its own.
-    pub fn send(&self, push: Push) -> Result<(), String> {
-        let mut req = self
-            .agent
-            .post(&self.config.url)
-            .header("Title", "shoephone")
-            .header("Priority", push.priority())
-            .header("Tags", push.tags());
+    /// The request for one push. Failures to send it are reported, never
+    /// retried: a missed push costs the person a glance at the page, and a
+    /// request times out on its own.
+    pub fn request(&self, push: Push) -> PushRequest {
+        let mut headers = vec![
+            header("Title", "shoephone"),
+            header("Priority", push.priority()),
+            header("Tags", push.tags()),
+        ];
         if let Some(t) = &self.config.token {
-            req = req.header("Authorization", format!("Bearer {t}"));
+            headers.push(header("Authorization", format!("Bearer {t}")));
         }
         if let Some(c) = &self.config.click {
-            req = req.header("Click", c);
+            headers.push(header("Click", c));
         }
-        let resp = req
-            .send(push.body())
-            .map_err(|e| format!("push to {}: {e}", self.config.url))?;
-        let status = resp.status().as_u16();
-        if (200..300).contains(&status) {
-            Ok(())
-        } else {
-            Err(format!("push to {}: HTTP {status}", self.config.url))
+        PushRequest {
+            channel: Channel::Ntfy,
+            url: self.config.url.clone(),
+            headers,
+            body: push.body().as_bytes().to_vec(),
         }
     }
+}
+
+fn header(name: &str, value: impl Into<String>) -> (String, String) {
+    (name.to_owned(), value.into())
 }
 
 /// APNs, spoken directly: one HTTP/2 POST per device token, authenticated
@@ -306,18 +364,7 @@ pub struct ApnsConfig {
     pub sandbox: bool,
 }
 
-/// What became of one push to one device.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Delivery {
-    Sent,
-    /// Apple says the token is dead; the app registers a fresh one on
-    /// its next launch.
-    Unregistered,
-    Failed(String),
-}
-
 pub struct Apns {
-    client: reqwest::Client,
     config: ApnsConfig,
     key: EncodingKey,
     /// The bearer token and when it was minted. Apple asks that one be
@@ -349,16 +396,7 @@ impl Apns {
     pub fn new(config: ApnsConfig, pem: &str) -> Result<Self, String> {
         let key = EncodingKey::from_ec_pem(pem.as_bytes())
             .map_err(|e| format!("apns key_file {}: {e}", config.key_file.display()))?;
-        // reqwest is built without a crypto provider so that it shares
-        // ring with ureq instead of dragging in a second one; someone has
-        // to say so once per process, and "already installed" is fine.
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|e| format!("apns client: {e}"))?;
         Ok(Self {
-            client,
             config,
             key,
             bearer: Mutex::new(None),
@@ -488,191 +526,161 @@ impl Apns {
         })
     }
 
-    /// End the Live Activity behind `token`, whose window ended at `ends_at`.
-    pub async fn end_activity(&self, token: &str, ends_at: SystemTime) -> Delivery {
-        self.end_activity_at(self.gateway(), token, ends_at, SystemTime::now())
-            .await
+    /// The push that ends the Live Activity behind `token`, whose window
+    /// ended at `ends_at`.
+    pub fn activity_end_request(
+        &self,
+        token: &str,
+        ends_at: SystemTime,
+        now: SystemTime,
+    ) -> Result<PushRequest, String> {
+        self.end_activity_request_at(self.gateway(), token, ends_at, now)
     }
 
-    async fn end_activity_at(
+    /// [`Apns::activity_end_request`] to a gateway other than Apple's, for
+    /// tests.
+    pub fn end_activity_request_at(
         &self,
         gateway: &str,
         token: &str,
         ends_at: SystemTime,
         now: SystemTime,
-    ) -> Delivery {
-        let bearer = match self.bearer(now) {
-            Ok(b) => b,
-            Err(e) => return Delivery::Failed(e),
-        };
-        let sent = self
-            .client
-            .post(format!("{gateway}/3/device/{token}"))
-            .bearer_auth(bearer)
-            .header(
+    ) -> Result<PushRequest, String> {
+        let headers = vec![
+            header(
                 "apns-topic",
                 format!("{}.push-type.liveactivity", self.config.topic),
-            )
-            .header("apns-push-type", "liveactivity")
-            .header("apns-priority", "10")
-            .json(&Self::activity_end_payload(now, ends_at))
-            .send()
-            .await;
-        Self::delivery(sent).await
+            ),
+            header("apns-push-type", "liveactivity"),
+            header("apns-priority", "10"),
+        ];
+        let body = Self::activity_end_payload(now, ends_at);
+        self.to_device(gateway, token, now, headers, &body)
     }
 
-    async fn delivery(sent: Result<reqwest::Response, reqwest::Error>) -> Delivery {
-        match sent {
-            Ok(resp) => {
-                let status = resp.status().as_u16();
-                let body = resp.text().await.unwrap_or_default();
-                match status {
-                    200 => Delivery::Sent,
-                    410 => Delivery::Unregistered,
-                    400 if body.contains("BadDeviceToken") => Delivery::Unregistered,
-                    _ => Delivery::Failed(format!("apns HTTP {status}: {body}")),
-                }
-            }
-            Err(e) => Delivery::Failed(format!("apns: {e}")),
-        }
-    }
-
-    pub async fn send(&self, push: Push, token: &str, badge: u64) -> Delivery {
-        let now = SystemTime::now();
-        let bearer = match self.bearer(now) {
-            Ok(b) => b,
-            Err(e) => return Delivery::Failed(e),
-        };
-        let url = format!("{}/3/device/{token}", self.gateway());
-        let mut req = self
-            .client
-            .post(&url)
-            .bearer_auth(bearer)
-            .header("apns-topic", &self.config.topic)
-            .header("apns-push-type", "alert")
-            .header("apns-priority", Self::priority(push))
-            .header("apns-expiration", Self::expiration(push, now).to_string());
+    /// The push of one event to the device with `token`.
+    pub fn request(
+        &self,
+        push: Push,
+        token: &str,
+        badge: u64,
+        now: SystemTime,
+    ) -> Result<PushRequest, String> {
+        let mut headers = vec![
+            header("apns-topic", &self.config.topic),
+            header("apns-push-type", "alert"),
+            header("apns-priority", Self::priority(push)),
+            header("apns-expiration", Self::expiration(push, now).to_string()),
+        ];
         // A collapse id makes the phone replace the previous notification of
         // the same id. Right for "a request is waiting", where only the
         // latest matters; wrong for a record, where the second issuance
         // replacing the first would erase exactly the history this exists
         // to keep.
         if let Some(id) = Self::collapse_id(push) {
-            req = req.header("apns-collapse-id", id);
+            headers.push(header("apns-collapse-id", id));
         }
-        let sent = req.json(&Self::payload(push, badge)).send().await;
-        Self::delivery(sent).await
+        let body = Self::payload(push, badge);
+        self.to_device(self.gateway(), token, now, headers, &body)
+    }
+
+    /// One POST for one device token, authenticated as this developer.
+    fn to_device(
+        &self,
+        gateway: &str,
+        token: &str,
+        now: SystemTime,
+        mut headers: Vec<(String, String)>,
+        body: &serde_json::Value,
+    ) -> Result<PushRequest, String> {
+        headers.insert(
+            0,
+            header("authorization", format!("Bearer {}", self.bearer(now)?)),
+        );
+        headers.push(header("content-type", "application/json"));
+        Ok(PushRequest {
+            channel: Channel::Apns,
+            url: format!("{gateway}/3/device/{token}"),
+            headers,
+            body: serde_json::to_vec(body).map_err(|e| format!("apns: {e}"))?,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-
     use super::*;
 
-    /// Accept one connection, answer 200, and hand back the raw request.
-    fn receive_one(listener: TcpListener) -> std::thread::JoinHandle<String> {
-        std::thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
-            let mut raw = Vec::new();
-            let mut buf = [0u8; 1024];
-            loop {
-                let n = sock.read(&mut buf).unwrap();
-                raw.extend_from_slice(&buf[..n]);
-                let text = String::from_utf8_lossy(&raw);
-                if let Some(head_end) = text.find("\r\n\r\n") {
-                    let len = text
-                        .lines()
-                        .find_map(|l| {
-                            l.to_ascii_lowercase()
-                                .strip_prefix("content-length: ")
-                                .map(str::to_owned)
-                        })
-                        .and_then(|v| v.trim().parse::<usize>().ok())
-                        .unwrap_or(0);
-                    if raw.len() >= head_end + 4 + len {
-                        break;
-                    }
-                }
-            }
-            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                .unwrap();
-            String::from_utf8_lossy(&raw).into_owned()
-        })
+    /// The request's headers and body as one lowercase text, one header to a
+    /// line.
+    fn rendered(request: &PushRequest) -> String {
+        let mut text = String::from("\r\n");
+        for (name, value) in &request.headers {
+            text.push_str(&format!("{name}: {value}\r\n"));
+        }
+        text.push_str("\r\n");
+        text.push_str(&String::from_utf8_lossy(&request.body));
+        text.to_ascii_lowercase()
     }
 
     #[test]
     fn every_push_is_fixed_text_with_the_headers_and_nothing_else() {
         for push in Push::ALL {
             let body = push.body();
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let receiver = receive_one(listener);
             let n = Notifier::new(NotifyConfig {
-                url: format!("http://127.0.0.1:{port}/shoephone"),
+                url: "http://127.0.0.1:1/shoephone".into(),
                 token: Some("s3cret-token".into()),
                 click: Some("https://approve.example.internal".into()),
             });
-            n.send(push).unwrap();
-            let raw = receiver.join().unwrap();
-            assert!(raw.starts_with("POST /shoephone HTTP/1.1\r\n"), "{raw}");
-            assert!(raw.ends_with(body), "{raw}");
-            let lower = raw.to_ascii_lowercase();
-            assert!(lower.contains("\r\ntitle: shoephone\r\n"), "{raw}");
+            let request = n.request(push);
+            assert_eq!(request.channel, Channel::Ntfy);
+            assert_eq!(request.url, "http://127.0.0.1:1/shoephone");
+            assert_eq!(request.body, body.as_bytes());
+            let lower = rendered(&request);
+            assert!(lower.contains("\r\ntitle: shoephone\r\n"), "{lower}");
             assert!(
                 lower.contains("\r\nauthorization: bearer s3cret-token\r\n"),
-                "{raw}"
+                "{lower}"
             );
             assert!(
                 lower.contains("\r\nclick: https://approve.example.internal\r\n"),
-                "{raw}"
+                "{lower}"
             );
             assert!(
                 lower.contains(&format!("\r\npriority: {}\r\n", push.priority())),
-                "{raw}"
+                "{lower}"
             );
             // The property that matters: no request detail ever rides along.
             for leak in ["web01", "agent-admin", "scope", "nonce", "serial"] {
-                assert!(!lower.contains(leak), "{leak} in push: {raw}");
+                assert!(!lower.contains(leak), "{leak} in push: {lower}");
             }
         }
     }
 
     #[test]
-    fn non_2xx_is_an_error_and_a_closed_port_is_an_error() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        std::thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 4096];
-            let _ = sock.read(&mut buf);
-            sock.write_all(
-                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            )
-            .unwrap();
-        });
+    fn non_2xx_is_an_error() {
         let n = Notifier::new(NotifyConfig {
-            url: format!("http://127.0.0.1:{port}/shoephone"),
+            url: "http://127.0.0.1:1/shoephone".into(),
             token: None,
             click: None,
         });
-        assert!(
-            n.send(Push::RequestWaiting)
-                .unwrap_err()
-                .contains("HTTP 403")
-        );
+        let request = n.request(Push::RequestWaiting);
+        assert!(request.outcome(403, b"").unwrap().contains("HTTP 403"));
+        assert!(request.outcome(200, b"").is_none());
+        assert!(request.outcome(204, b"").is_none());
+    }
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let n = Notifier::new(NotifyConfig {
-            url: format!("http://127.0.0.1:{port}/shoephone"),
-            token: None,
-            click: None,
-        });
-        assert!(n.send(Push::WindowOpened).is_err());
+    #[test]
+    fn an_apns_410_says_the_app_re_registers() {
+        for (status, body) in [(410, ""), (400, r#"{"reason":"BadDeviceToken"}"#)] {
+            let line = outcome(Channel::Apns, status, body.as_bytes()).unwrap();
+            assert!(line.contains("the app re-registers"), "{line}");
+        }
+        assert_eq!(outcome(Channel::Apns, 200, b""), None);
+        assert_eq!(
+            outcome(Channel::Apns, 400, b"BadTopic").unwrap(),
+            "shoephoned: apns HTTP 400: BadTopic"
+        );
     }
 
     const TEST_P8: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg+oKoPfDu7DflZp9l\nfOKPyvzrLjlwKeVXUXXgQCY5nr2hRANCAAS5mnKOiUa2BySN8XGctQKpHZYocfQ/\nWsawjDiBH7HeZz2NDpnF/f3x2j2+VT0soQ250J0rZngMDhnfYg2YrC2H\n-----END PRIVATE KEY-----\n";
@@ -799,24 +807,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("shoephone-apns-end-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let a = apns(&dir);
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let receiver = receive_one(listener);
         let unix = |s| SystemTime::UNIX_EPOCH + Duration::from_secs(s);
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
+        let request = a
+            .end_activity_request_at(
+                "http://127.0.0.1:1",
+                "00ff",
+                unix(1_800_003_600),
+                unix(1_800_000_000),
+            )
             .unwrap();
-        let delivery = rt.block_on(a.end_activity_at(
-            &format!("http://127.0.0.1:{port}"),
-            "00ff",
-            unix(1_800_003_600),
-            unix(1_800_000_000),
-        ));
-        assert_eq!(delivery, Delivery::Sent);
-        let raw = receiver.join().unwrap();
-        assert!(raw.starts_with("POST /3/device/00ff HTTP/1.1\r\n"), "{raw}");
-        let lower = raw.to_ascii_lowercase();
+        assert_eq!(request.channel, Channel::Apns);
+        assert_eq!(request.url, "http://127.0.0.1:1/3/device/00ff");
+        assert_eq!(request.outcome(200, b""), None);
+        let lower = rendered(&request);
         for header in [
             "apns-topic: example.app.push-type.liveactivity",
             "apns-push-type: liveactivity",
@@ -824,12 +827,11 @@ mod tests {
         ] {
             assert!(
                 lower.contains(&format!("\r\n{header}\r\n")),
-                "{header}: {raw}"
+                "{header}: {lower}"
             );
         }
-        assert!(lower.contains("\r\nauthorization: bearer "), "{raw}");
-        let body: serde_json::Value =
-            serde_json::from_str(&raw[raw.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert!(lower.contains("\r\nauthorization: bearer "), "{lower}");
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(
             body,
             serde_json::json!({
@@ -844,7 +846,7 @@ mod tests {
         );
         for leak in ["web01", "agent-admin", "principal", "host"] {
             assert!(
-                !raw[raw.find("\r\n\r\n").unwrap()..].contains(leak),
+                !String::from_utf8_lossy(&request.body).contains(leak),
                 "{leak}"
             );
         }
