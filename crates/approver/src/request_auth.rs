@@ -366,6 +366,26 @@ mod tests {
     }
 
     #[test]
+    fn a_runner_signature_is_not_a_callers_and_a_callers_is_not_a_runners() {
+        let key = key();
+        let keys = BTreeMap::from([("same".to_owned(), key.public_key().clone())]);
+        let runner = Verifier::new(keys.clone());
+        let caller = Verifier::callers(keys);
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        for (signed_as, takes, other) in [(&RUNNER, &runner, &caller), (&CALLER, &caller, &runner)]
+        {
+            let message = signed_as.canonical("POST", "/api/kill", b"{}", None, 1_000, "n");
+            let signature = signed_as.sign(&key, &message).unwrap();
+            let parts = ("POST", "/api/kill", &b"{}"[..], None, 1_000, "n");
+            assert_eq!(takes.check(now, "same", &signature, parts), Ok(()));
+            assert_eq!(
+                other.check(now, "same", &signature, parts),
+                Err(Refusal::WrongRunner)
+            );
+        }
+    }
+
+    #[test]
     fn canonical_format_is_exact() {
         let got = canonical("GET", "/x", b"", None, 5, "n1");
         let want = "shoephone-runner-v1\nGET\n/x\n\

@@ -7,11 +7,14 @@ use std::fmt;
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
+use ssh_key::PrivateKey;
 use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig};
 
 use crate::api::*;
 use crate::exit::Status;
+use crate::request_auth::CALLER;
+use crate::runner::client::{fresh_nonce, unix_now};
 use crate::text::printable;
 
 #[derive(Debug)]
@@ -91,6 +94,10 @@ impl Error {
                 "busy" => Status::RetryClean,
                 "cooldown" | "rate_capped" => Status::RetryLater,
                 "no_window" | "no_such_request" => Status::AuthNeedsHuman,
+                // Sign-in: the key, the daemon's `[callers]` table or this
+                // machine's clock needs a person.
+                "unsigned" | "wrong_caller" | "stale_signature" | "clock_skew"
+                | "signin_unavailable" => Status::AuthNeedsHuman,
                 "key_mismatch" | "nonce_mismatch" | "scope_mismatch" => Status::AuthDenied,
                 _ if *http >= 500 => Status::RetryUnknown,
                 _ => Status::Permanent,
@@ -153,6 +160,8 @@ fn agent_config(timeout: Duration) -> ureq::config::Config {
 pub struct Client {
     agent: Agent,
     base: String,
+    /// The caller's name and key, when requests are signed.
+    signer: Option<(String, PrivateKey)>,
 }
 
 impl Client {
@@ -166,7 +175,15 @@ impl Client {
         Self {
             agent: agent_config(timeout).into(),
             base: base.trim_end_matches('/').to_owned(),
+            signer: None,
         }
+    }
+
+    /// Sign every request as `caller` with `key`. A daemon that asks no
+    /// caller to sign ignores it.
+    pub fn signed_by(mut self, caller: &str, key: PrivateKey) -> Self {
+        self.signer = Some((caller.to_owned(), key));
+        self
     }
 
     pub fn base(&self) -> &str {
@@ -177,9 +194,36 @@ impl Client {
         format!("{}{path}", self.base)
     }
 
+    /// The headers that sign one request.
+    fn signature(
+        key: &(String, PrivateKey),
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> Result<[(&'static str, String); 4], Error> {
+        let (caller, key) = key;
+        let timestamp = unix_now();
+        let nonce = fresh_nonce();
+        let message = CALLER.canonical(method, path, body, None, timestamp, &nonce);
+        let signature = CALLER
+            .sign(key, &message)
+            .map_err(|e| Error::Protocol(format!("signing the request: {e}")))?;
+        Ok([
+            (CALLER.name_header, caller.clone()),
+            (CALLER.signature_header, signature),
+            (CALLER.timestamp_header, timestamp.to_string()),
+            (CALLER.nonce_header, nonce),
+        ])
+    }
+
     fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
-        let resp = self.agent.get(self.url(path)).call()?;
-        decode(resp)
+        let mut req = self.agent.get(self.url(path));
+        if let Some(signer) = &self.signer {
+            for (k, v) in Self::signature(signer, "GET", path, b"")? {
+                req = req.header(k, v);
+            }
+        }
+        decode(req.call()?)
     }
 
     fn post<T: DeserializeOwned>(
@@ -187,8 +231,17 @@ impl Client {
         path: &str,
         body: &impl serde::Serialize,
     ) -> Result<T, Error> {
-        let resp = self.agent.post(self.url(path)).send_json(body)?;
-        decode(resp)
+        let req = self.agent.post(self.url(path));
+        let Some(signer) = &self.signer else {
+            return decode(req.send_json(body)?);
+        };
+        // The signature is over the bytes sent, so they are made once.
+        let bytes = serde_json::to_vec(body).map_err(|e| Error::Protocol(e.to_string()))?;
+        let mut req = req.header("content-type", "application/json");
+        for (k, v) in Self::signature(signer, "POST", path, &bytes)? {
+            req = req.header(k, v);
+        }
+        decode(req.send(&bytes[..])?)
     }
 
     pub fn status(&self) -> Result<StatusReply, Error> {
@@ -278,7 +331,7 @@ pub(crate) fn decode<T: DeserializeOwned>(
     if (200..300).contains(&http) {
         return serde_json::from_str(&text).map_err(|e| Error::Protocol(format!("{e}: {text}")));
     }
-    let reply = serde_json::from_str::<ErrorReply>(&text).unwrap_or(ErrorReply {
+    let mut reply = serde_json::from_str::<ErrorReply>(&text).unwrap_or(ErrorReply {
         code: format!("http_{http}"),
         error: if text.trim().is_empty() {
             format!("HTTP {http}")
@@ -288,7 +341,21 @@ pub(crate) fn decode<T: DeserializeOwned>(
         until: None,
         now: None,
     });
+    if reply.code == "clock_skew"
+        && let Some(daemons) = reply.now
+    {
+        reply.error = clock_message(unix_now(), daemons);
+    }
     Err(Error::Daemon { http, reply })
+}
+
+/// What a person is told when the daemon refuses a request's time.
+fn clock_message(ours: u64, daemons: u64) -> String {
+    let way = if ours < daemons { "behind" } else { "ahead of" };
+    format!(
+        "this machine's clock is {} s {way} the daemon's; set the clock and try again",
+        ours.abs_diff(daemons)
+    )
 }
 
 #[cfg(test)]
@@ -305,6 +372,25 @@ mod tests {
                 now: None,
             },
         }
+    }
+
+    #[test]
+    fn sign_in_refusals_need_a_person() {
+        for code in [
+            "unsigned",
+            "wrong_caller",
+            "stale_signature",
+            "clock_skew",
+            "signin_unavailable",
+        ] {
+            assert_eq!(daemon(code, 401).status(), Status::AuthNeedsHuman, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_clock_difference_says_which_way() {
+        assert!(clock_message(100, 700).contains("600 s behind"));
+        assert!(clock_message(700, 100).contains("600 s ahead of"));
     }
 
     #[test]

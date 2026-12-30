@@ -1,0 +1,332 @@
+// SPDX-FileCopyrightText: 2026 Curtis Galloway
+// SPDX-License-Identifier: Apache-2.0
+//! The programs' side of sign-in: `shoephone keygen`, the CLI and the
+//! runner signing what they send, and what a person is told when the daemon
+//! will not take it.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::time::Duration;
+
+use base64::Engine as _;
+use serde_json::{Value, json};
+use shoephone::api::{RequestBody, TrustBody};
+use shoephone::ca::UserCaFiles as _;
+use shoephone::client::Client;
+use shoephone::config::{CallerConfig, Config};
+use shoephone::file_storage::FileStorage;
+use shoephone::host::{Host, Instant, Secrets, SystemTime};
+use shoephone::notify::PushRequest;
+use shoephone::runner::client::RunnerClient;
+use shoephone::server::Daemon;
+use ssh_key::PrivateKey;
+
+use common::*;
+
+/// A directory holding one machine's CLI configuration and state.
+struct Machine {
+    dir: PathBuf,
+}
+
+impl Machine {
+    fn new(name: &str) -> Self {
+        Self {
+            dir: scratch(&format!("caller-{name}")),
+        }
+    }
+
+    fn key_file(&self) -> PathBuf {
+        self.dir.join("state/shoephone/caller_ed25519")
+    }
+
+    /// Point the CLI at `daemon`, signing as `caller`.
+    fn configure(&self, daemon: &str, caller: Option<&str>) {
+        let dir = self.dir.join("config/shoephone");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut text = format!("daemon = \"{daemon}\"\nagent = false\n");
+        if let Some(name) = caller {
+            text.push_str(&format!("caller = \"{name}\"\n"));
+        }
+        std::fs::write(dir.join("config.toml"), text).unwrap();
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_shoephone"))
+            .args(args)
+            .current_dir(&self.dir)
+            .env("NO_COLOR", "1")
+            .env("XDG_CONFIG_HOME", self.dir.join("config"))
+            .env("XDG_STATE_HOME", self.dir.join("state"))
+            .env_remove("SHOEPHONE_STATE_DIR")
+            .env_remove("SHOEPHONE_DAEMON")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    /// Make this machine's key, and return the public half.
+    fn keygen(&self, name: &str) -> String {
+        let out = self.run(&["--json", "keygen", "--name", name]);
+        assert!(out.status.success(), "{}", err(&out));
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        reply["result"]["public_key"].as_str().unwrap().to_owned()
+    }
+
+    fn key(&self) -> PrivateKey {
+        PrivateKey::read_openssh_file(&self.key_file()).unwrap()
+    }
+}
+
+fn out(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+fn err(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+/// A daemon's configuration with `callers`, or with no `[callers]` table.
+fn config(dir: &Path, callers: Option<&[(&str, &str)]>, r1: &PrivateKey) -> Config {
+    let ca_key = dir.join("user_ca");
+    shoephone::ca::UserCa::generate("test CA")
+        .unwrap()
+        .write_openssh_file(&ca_key)
+        .unwrap();
+    let mut config = test_config(dir, &ca_key, None, &[("net", "r1")], &[("r1", r1)]);
+    config.callers = callers.map(|c| {
+        c.iter()
+            .map(|(name, key)| {
+                let public_key = (*key).to_owned();
+                ((*name).to_owned(), CallerConfig { public_key })
+            })
+            .collect::<BTreeMap<_, _>>()
+    });
+    config
+}
+
+fn session_key() -> String {
+    runner_key().public_key().to_openssh().unwrap()
+}
+
+fn web01() -> RequestBody {
+    RequestBody {
+        host: "web01".into(),
+        public_key: session_key(),
+        requester: "box".into(),
+        reason: "upgrade".into(),
+        context: None,
+        window_minutes: None,
+    }
+}
+
+fn trust_net() -> TrustBody {
+    TrustBody {
+        project: "net".into(),
+        archive: base64::engine::general_purpose::STANDARD.encode(b"not a tar"),
+        reason: "x".into(),
+        requester: "box".into(),
+        context: None,
+    }
+}
+
+#[test]
+fn keygen_never_overwrites() {
+    let m = Machine::new("keygen");
+    let first = m.run(&["keygen", "--name", "agent"]);
+    assert_eq!(first.status.code(), Some(0), "{}", err(&first));
+    let mode = std::fs::metadata(m.key_file())
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let written = std::fs::read(m.key_file()).unwrap();
+
+    // What it prints is the daemon's table, and no part of the private key.
+    let public = m.key().public_key().to_openssh().unwrap();
+    assert_eq!(
+        out(&first),
+        format!("[callers.agent]\npublic_key = \"{public}\"\n")
+    );
+    let private = String::from_utf8(written.clone()).unwrap();
+    let both = out(&first) + &err(&first);
+    for line in private.lines().filter(|l| !l.starts_with("-----")) {
+        assert!(!both.contains(line), "the private key was printed");
+    }
+    assert!(err(&first).contains("caller = \"agent\""));
+    assert!(err(&first).contains("Do not add"));
+
+    let again = m.run(&["keygen", "--name", "agent"]);
+    assert_eq!(again.status.code(), Some(3), "{}", err(&again));
+    assert!(out(&again).is_empty());
+    assert_eq!(std::fs::read(m.key_file()).unwrap(), written);
+}
+
+#[test]
+fn keygen_prints_a_table_the_daemon_reads_as_that_name() {
+    for (name, header) in [("a.b", "[callers.\"a.b\"]"), ("c-d_1", "[callers.c-d_1]")] {
+        let m = Machine::new(&format!("table-{name}"));
+        let printed = out(&m.run(&["keygen", "--name", name]));
+        assert!(printed.starts_with(header), "{printed}");
+        let table: toml::Table = printed.parse().unwrap();
+        assert!(table["callers"][name]["public_key"].is_str());
+    }
+    let m = Machine::new("bad-name");
+    for args in [&["keygen", "--name", "a b"][..], &["keygen"]] {
+        assert_eq!(m.run(args).status.code(), Some(2));
+        assert!(!m.key_file().exists());
+    }
+}
+
+#[tokio::test]
+async fn the_cli_signs_once_it_has_a_key_and_a_name() {
+    let m = Machine::new("signs");
+    let public = m.keygen("agent");
+    let dir = scratch("caller-signs-daemon");
+    let (client, _d) = start_config(config(&dir, Some(&[("agent", &public)]), &runner_key())).await;
+    let base = client.base().to_owned();
+    blocking(move || {
+        // A key with no name in the CLI's configuration signs nothing.
+        m.configure(&base, None);
+        let unsigned = m.run(&["status"]);
+        assert_eq!(unsigned.status.code(), Some(11), "{}", err(&unsigned));
+        assert!(err(&unsigned).contains("(unsigned)"));
+
+        m.configure(&base, Some("agent"));
+        let signed = m.run(&["status"]);
+        assert_eq!(signed.status.code(), Some(0), "{}", err(&signed));
+        let doctor = m.run(&["doctor"]);
+        assert!(err(&doctor).contains("signing requests as agent"));
+
+        // A `POST` is signed over the bytes sent.
+        let signed = Client::new(&base).signed_by("agent", m.key());
+        signed.request(&web01()).unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_key_that_cannot_be_read_stops_the_cli_before_it_sends() {
+    let m = Machine::new("unreadable");
+    m.keygen("agent");
+    std::fs::write(m.key_file(), "not a key\n").unwrap();
+    m.configure("http://127.0.0.1:1", Some("agent"));
+    let status = m.run(&["status"]);
+    assert_eq!(status.status.code(), Some(3), "{}", err(&status));
+    assert!(err(&status).contains("caller_ed25519"));
+}
+
+/// The system's clocks, ten minutes slow.
+struct Slow;
+
+impl Host for Slow {
+    fn now(&self) -> SystemTime {
+        SystemTime::now() - Duration::from_secs(600)
+    }
+
+    fn monotonic(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn log(&self, _line: &str) {}
+
+    fn deliver(&self, _batch: Vec<PushRequest>) {}
+}
+
+#[tokio::test]
+async fn a_wrong_clock_is_named() {
+    let m = Machine::new("clock");
+    let public = m.keygen("agent");
+    let dir = scratch("caller-clock-daemon");
+    let config = config(&dir, Some(&[("agent", &public)]), &runner_key());
+    let secrets = Secrets {
+        ca_key: std::fs::read_to_string(&config.ca_key).unwrap(),
+        apns_key: None,
+    };
+    let storage = Box::new(FileStorage::new(&config.state_dir));
+    let daemon = Daemon::new(config, secrets, storage, Arc::new(Slow)).unwrap();
+    let app = Arc::new(daemon).router();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    blocking(move || {
+        m.configure(&base, Some("agent"));
+        let status = m.run(&["status"]);
+        assert_eq!(status.status.code(), Some(11), "{}", err(&status));
+        let said = err(&status);
+        assert!(said.contains("clock"), "{said}");
+        let seconds: u64 = said
+            .split(" s ahead of the daemon's")
+            .next()
+            .and_then(|before| before.rsplit(' ').next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("no difference named: {said}"));
+        assert!((598..=602).contains(&seconds), "{said}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn doctor_reports_a_key_the_daemon_does_not_know() {
+    let m = Machine::new("unknown");
+    m.keygen("agent");
+    let dir = scratch("caller-unknown-daemon");
+    let other = session_key();
+    let (client, _d) = start_config(config(&dir, Some(&[("agent", &other)]), &runner_key())).await;
+    let base = client.base().to_owned();
+    blocking(move || {
+        m.configure(&base, Some("agent"));
+        let doctor = m.run(&["doctor"]);
+        assert_eq!(doctor.status.code(), Some(11), "{}", err(&doctor));
+        assert!(err(&doctor).contains("wrong_caller"), "{}", err(&doctor));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_runner_signs_the_job_it_asks_about() {
+    let r1 = runner_key();
+    let agent = runner_key();
+    let public = agent.public_key().to_openssh().unwrap();
+    let dir = scratch("caller-runner-daemon");
+    let (client, _d) = start_config(config(&dir, Some(&[("agent", &public)]), &r1)).await;
+    let base = client.base().to_owned();
+    blocking(move || {
+        let filed = Client::new(&base)
+            .signed_by("agent", agent)
+            .trust(&trust_net())
+            .unwrap();
+        let runner = RunnerClient::new(&base, "r1", r1).unwrap();
+        assert_eq!(runner.job(filed.id).unwrap().unwrap().id, filed.id);
+        assert!(runner.job(filed.id + 1).unwrap().is_none());
+    })
+    .await;
+}
+
+/// A daemon with no `[callers]` table ignores the headers, as one from
+/// before them does.
+#[tokio::test]
+async fn a_daemon_without_callers_accepts_a_signing_cli_and_runner() {
+    let m = Machine::new("off");
+    m.keygen("agent");
+    let r1 = runner_key();
+    let dir = scratch("caller-off-daemon");
+    let (client, _d) = start_config(config(&dir, None, &r1)).await;
+    let base = client.base().to_owned();
+    blocking(move || {
+        m.configure(&base, Some("agent"));
+        assert_eq!(m.run(&["status"]).status.code(), Some(0));
+        let signed = Client::new(&base).signed_by("agent", m.key());
+        let filed = signed.trust(&trust_net()).unwrap();
+        let runner = RunnerClient::new(&base, "r1", r1).unwrap();
+        assert_eq!(runner.job(filed.id).unwrap().unwrap().id, filed.id);
+        assert!(signed.kill_project("net").is_ok());
+        let _: Value = json!(signed.status().unwrap());
+    })
+    .await;
+}

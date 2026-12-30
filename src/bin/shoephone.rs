@@ -6,6 +6,9 @@
 //! the exit contract stays visible in the signatures. `--json` puts one
 //! document on stdout and everything else on stderr.
 
+use std::io::Write as _;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,8 +20,11 @@ use shoephone::api::{
 };
 use shoephone::client::{Client, Error};
 use shoephone::exit::{SKILL, Status, VERSION};
+use shoephone::scope::slug;
 use shoephone::session::Session;
 use shoephone::text::printable;
+use ssh_key::rand_core::OsRng;
+use ssh_key::{Algorithm, LineEnding, PrivateKey};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -46,6 +52,8 @@ struct Opts {
     manifest: Option<String>,
     statement: Option<String>,
     allow_destroy: bool,
+    /// `keygen`'s `--name`.
+    name: Option<String>,
     /// Each `--param` as given, `name=value`. A value may be something the
     /// agent should not echo, so nothing here is ever printed.
     params: Vec<String>,
@@ -62,6 +70,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         manifest: None,
         statement: None,
         allow_destroy: false,
+        name: None,
         params: Vec::new(),
         positional: Vec::new(),
     };
@@ -75,6 +84,10 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 opts.context = Some(v.clone());
             }
             "--allow-destroy" => opts.allow_destroy = true,
+            "--name" => {
+                let v = it.next().ok_or("--name needs a caller name")?;
+                opts.name = Some(v.clone());
+            }
             "--manifest" => {
                 let v = it.next().ok_or("--manifest needs a file")?;
                 opts.manifest = Some(v.clone());
@@ -162,6 +175,7 @@ fn run(args: &[String]) -> Status {
     let host = opts.positional.get(1).map(String::as_str);
     match (verb, host) {
         (Some("doctor"), _) => doctor(&opts),
+        (Some("keygen"), None) => keygen(&opts),
         (Some("status"), _) => status(&opts),
         (Some("request"), Some(h)) => request(&opts, h),
         (Some("renew"), Some(h)) => renew(&opts, h),
@@ -204,9 +218,149 @@ fn run(args: &[String]) -> Status {
     }
 }
 
+/// Where `keygen` puts the key that signs requests to the daemon.
+fn caller_key_path() -> Result<PathBuf, String> {
+    Ok(Session::default_dir()?.join("caller_ed25519"))
+}
+
+/// The caller's name from the config file, and the key to sign with: both, or
+/// requests go unsigned. A key that is there and cannot be used is an error,
+/// not a reason to send unsigned.
+fn caller_key() -> Result<Option<(String, PrivateKey)>, String> {
+    let Some(name) = config_file().and_then(|t| t.get("caller")?.as_str().map(str::to_owned))
+    else {
+        return Ok(None);
+    };
+    let path = caller_key_path()?;
+    if !path
+        .try_exists()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+    {
+        return Ok(None);
+    }
+    // The parser's own message is left out: it is about a private key.
+    let key = PrivateKey::read_openssh_file(&path)
+        .map_err(|_| format!("{}: not a readable OpenSSH private key", path.display()))?;
+    if key.is_encrypted() {
+        return Err(format!(
+            "{}: the key is encrypted, and the CLI cannot ask for a passphrase",
+            path.display()
+        ));
+    }
+    Ok(Some((name, key)))
+}
+
+/// A client for `url` that signs when this machine has a key to sign with.
+fn client_for(url: &str) -> Result<Client, String> {
+    let client = Client::new(url);
+    Ok(match caller_key()? {
+        Some((name, key)) => client.signed_by(&name, key),
+        None => client,
+    })
+}
+
+/// Write `key` to `path`, which must not exist, readable by its owner alone
+/// from the moment it is there.
+fn write_new_key(path: &Path, key: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    let written = file
+        .write_all(key.as_bytes())
+        .and_then(|()| file.sync_all());
+    if written.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    written
+}
+
+/// `keygen`: make the key this machine signs with, and print the daemon's
+/// table for it. The private half goes to the file and nowhere else.
+fn keygen(opts: &Opts) -> Status {
+    let Some(name) = opts.name.as_deref().filter(|n| slug(n)) else {
+        eprintln!(
+            "shoephone: keygen needs --name, 1 to 64 letters, digits, dots, underscores or hyphens; try --skill"
+        );
+        return Status::Usage;
+    };
+    let path = match caller_key_path() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("shoephone: {e}");
+            return Status::Precondition;
+        }
+    };
+    let made = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).and_then(|key| {
+        Ok((
+            key.public_key().to_openssh()?,
+            key.to_openssh(LineEnding::LF)?,
+        ))
+    });
+    let (public_key, private_key) = match made {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("shoephone: making a key: {e}");
+            return Status::Precondition;
+        }
+    };
+    if let Err(e) = write_new_key(&path, &private_key) {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            eprintln!(
+                "shoephone: {} already exists and is not overwritten",
+                path.display()
+            );
+        } else {
+            eprintln!("shoephone: {}: {e}", path.display());
+        }
+        return Status::Precondition;
+    }
+    // A dot in a bare TOML key would make a table inside a table.
+    let key = if name.contains('.') {
+        format!("\"{name}\"")
+    } else {
+        name.to_owned()
+    };
+    let table = format!("[callers.{key}]\npublic_key = \"{public_key}\"\n");
+    eprintln!("shoephone: wrote {}", path.display());
+    eprintln!(
+        "shoephone: to sign with it, add caller = \"{name}\" to ~/.config/shoephone/config.toml"
+    );
+    eprintln!(
+        "shoephone: the table below is for the daemon's configuration. Do not add it yet: a daemon with a [callers] table refuses every request from a phone or the web page, so nothing can be approved"
+    );
+    if opts.json {
+        println!(
+            "{}",
+            json!({
+                "result": {
+                    "name": name,
+                    "public_key": public_key,
+                    "key": path.display().to_string(),
+                    "table": table,
+                },
+                "empty": false,
+            })
+        );
+    } else {
+        print!("{table}");
+    }
+    Status::Ok
+}
+
 fn need_client(opts: &Opts) -> Result<Client, Status> {
     match daemon_url(opts) {
-        Some(url) => Ok(Client::new(&url)),
+        Some(url) => client_for(&url).map_err(|e| {
+            eprintln!("shoephone: {e}");
+            Status::Precondition
+        }),
         None => {
             eprintln!(
                 "shoephone: no daemon configured; pass --daemon, set SHOEPHONE_DAEMON, or write daemon = \"https://...\" in ~/.config/shoephone/config.toml"
@@ -308,9 +462,25 @@ fn doctor(opts: &Opts) -> Status {
                 .to_owned(),
         ),
     }
+    // The daemon refused this machine's signature, or wants one.
+    let mut refused = false;
+    let signer = caller_key();
+    match &signer {
+        Ok(Some((name, _))) => notes.push(format!("signing requests as {name}")),
+        Ok(None) => {
+            if let Some(path) = caller_key_path().ok().filter(|p| p.exists()) {
+                notes.push(format!(
+                    "requests are not signed: {} is there and no caller = \"...\" is configured",
+                    path.display()
+                ));
+            }
+        }
+        Err(e) => problems.push(e.clone()),
+    }
     let mut hosts = Vec::new();
-    if let Some(url) = &daemon {
-        match Client::new(url).status() {
+    let client = daemon.as_deref().and_then(|url| client_for(url).ok());
+    if let Some(client) = client {
+        match client.status() {
             Ok(s) => {
                 notes.push(format!(
                     "daemon reachable: shoephoned {}, CA {}",
@@ -335,7 +505,10 @@ fn doctor(opts: &Opts) -> Status {
                 }
                 hosts = s.hosts;
             }
-            Err(e) => problems.push(e.to_string()),
+            Err(e) => {
+                refused = matches!(e.status(), Status::AuthNeedsHuman);
+                problems.push(e.to_string());
+            }
         }
     }
     if use_agent() {
@@ -398,7 +571,13 @@ fn doctor(opts: &Opts) -> Status {
             }
         );
     }
-    if ok { Status::Ok } else { Status::Precondition }
+    if ok {
+        Status::Ok
+    } else if refused {
+        Status::AuthNeedsHuman
+    } else {
+        Status::Precondition
+    }
 }
 
 fn status(opts: &Opts) -> Status {
