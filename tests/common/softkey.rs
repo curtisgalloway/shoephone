@@ -329,10 +329,12 @@ pub fn enroll(dir: &Path, base: &str, device_name: &str) -> Enrolled {
             failures: 0,
         })
         .unwrap();
-    let (http, ccr) = post(
-        &format!("{base}/api/enroll/start"),
-        json!({ "code": ENROLL_CODE }),
-    );
+    finish_enroll(base, ENROLL_CODE)
+}
+
+/// Enroll with a code that was opened some other way.
+pub fn finish_enroll(base: &str, code: &str) -> Enrolled {
+    let (http, ccr) = post(&format!("{base}/api/enroll/start"), json!({ "code": code }));
     assert_eq!(http, 200, "{ccr}");
     let key = SoftKey::new("localhost", "http://localhost");
     let challenge = ccr["publicKey"]["challenge"].as_str().unwrap().to_owned();
@@ -341,7 +343,7 @@ pub fn enroll(dir: &Path, base: &str, device_name: &str) -> Enrolled {
     let credential = key.register(&challenge, 0x45);
     let (http, done) = post(
         &format!("{base}/api/enroll/finish"),
-        json!({ "code": ENROLL_CODE, "credential": credential }),
+        json!({ "code": code, "credential": credential }),
     );
     assert_eq!(http, 200, "{done}");
     let secret = done["push_secret"].as_str().unwrap().to_owned();

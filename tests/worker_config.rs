@@ -11,7 +11,7 @@ mod config;
 
 use std::path::Path;
 
-use config::{outside_repository, passed, secrets, worker_config};
+use config::{admin_token, bearer_matches, outside_repository, passed, secrets, worker_config};
 use shoephone::ca::UserCa;
 
 fn caller_key() -> String {
@@ -219,4 +219,44 @@ fn what_passed_is_not_checked_again_until_it_changes() {
     assert!(!ask(Some("two"), false), "a new secret is checked");
     assert!(ask(Some("one"), true));
     assert_eq!(checks, 5);
+}
+
+#[test]
+fn the_admin_token_is_long_and_printable_or_refused() {
+    let ask = |token: Option<String>| admin_token(|_| token.clone());
+    assert_eq!(ask(None), Ok(None));
+    let good = "k".repeat(32);
+    assert_eq!(ask(Some(good.clone())), Ok(Some(good.clone())));
+    assert_eq!(
+        ask(Some(format!("{good} {good}"))).map(|t| t.is_some()),
+        Ok(true)
+    );
+    for bad in [
+        "k".repeat(31),
+        String::new(),
+        format!("{good}\n"),
+        format!("{good}\t"),
+        format!(" {good}"),
+        format!("{good} "),
+        format!("{good}\u{e9}"),
+    ] {
+        assert_eq!(ask(Some(bad.clone())), Err("ADMIN_TOKEN"), "{bad:?}");
+    }
+}
+
+#[test]
+fn only_the_token_itself_after_bearer_matches() {
+    let token = "k".repeat(32);
+    assert!(bearer_matches(&token, Some(&format!("Bearer {token}"))));
+    for header in [
+        None,
+        Some(token.clone()),
+        Some(format!("bearer{token}")),
+        Some("Bearer ".to_owned()),
+        Some(format!("Bearer {token}k")),
+        Some(format!("Bearer {}", &token[1..])),
+        Some(format!("Basic {token}")),
+    ] {
+        assert!(!bearer_matches(&token, header.as_deref()), "{header:?}");
+    }
 }

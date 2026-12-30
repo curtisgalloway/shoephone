@@ -20,6 +20,14 @@ use worker::{Response, Result, console_log};
 use crate::storage::{DurableStorage, Fault};
 use crate::{Shoephone, Unready, not_configured, storage_cases, storage_failed};
 
+/// The path as the daemon is to see it: without `/t/<instance>`.
+pub fn served(path: &str) -> &str {
+    match instance(path) {
+        Some(name) => &path[3 + name.len()..],
+        None => path,
+    }
+}
+
 /// The instance a path names.
 pub fn instance(path: &str) -> Option<&str> {
     let name = path.strip_prefix("/t/")?.split('/').next()?;
@@ -132,10 +140,10 @@ impl Shoephone {
 
     pub(crate) async fn hooked(&self, request: http::Request<Body>) -> Result<Response> {
         let path = request.uri().path().to_owned();
-        let Some(name) = instance(&path) else {
+        if instance(&path).is_none() {
             return self.serve(request).await;
-        };
-        let rest = &path[3 + name.len()..];
+        }
+        let rest = served(&path);
         if let Some(hook) = rest.strip_prefix("/test/") {
             let method = request.method().clone();
             let body = to_bytes(request.into_body(), 64 << 20)

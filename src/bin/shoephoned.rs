@@ -36,11 +36,13 @@ use std::time::{Duration, SystemTime};
 
 use shoephone::admin::{self, Enrollment, Forgotten};
 use shoephone::ca::{UserCa, UserCaFiles as _};
+use shoephone::client::Error;
 use shoephone::config::Config;
 use shoephone::console;
 use shoephone::exit::{Status, VERSION};
 use shoephone::file_storage::{FileStorage, LockError};
 use shoephone::native;
+use shoephone::remote::{self, Remote};
 use shoephone::server;
 use shoephone::store::Store;
 
@@ -72,6 +74,9 @@ fn main() -> ExitCode {
         println!("shoephoned {VERSION}");
         return Status::Ok.into();
     }
+    if args.first().is_some_and(|a| a == "remote") {
+        return remote_verbs(&args[1..]).into();
+    }
     run(&args).into()
 }
 
@@ -80,7 +85,7 @@ const DEFAULT_CONFIG: &str = "/etc/shoephone/shoephoned.toml";
 
 fn usage() -> Status {
     eprintln!(
-        "usage: shoephoned [--config <file>] (serve | init-ca [--stdout] | enroll --name <device>\n                                          | devices [--export-keys] | forget (--name <device> | --id <handle>)\n                                          | untrust <project> [--json])\n       shoephoned --version\n\n--config defaults to /etc/shoephone/shoephoned.toml"
+        "usage: shoephoned [--config <file>] (serve | init-ca [--stdout] | enroll --name <device>\n                                          | devices [--export-keys] | forget (--name <device> | --id <handle>)\n                                          | untrust <project> [--json])\n       shoephoned remote --daemon <https url> [--token-file <file>]\n                                          (enroll --name <device> | devices [--export-keys]\n                                          | forget (--name <device> | --id <handle>)\n                                          | untrust <project> [--json])\n       shoephoned --version\n\n--config defaults to /etc/shoephone/shoephoned.toml"
     );
     Status::Usage
 }
@@ -186,6 +191,152 @@ fn run(args: &[String]) -> Status {
         }
         _ => usage(),
     }
+}
+
+/// What follows `remote`: the two flags of the connection, and a verb with
+/// its own, read as at the console.
+#[derive(Debug, PartialEq, Eq)]
+struct RemoteArgs {
+    daemon: String,
+    token_file: Option<PathBuf>,
+    verb: Args,
+}
+
+/// Nothing is quoted back: a token pasted onto the command line by mistake
+/// must not reach a terminal or a log.
+fn parse_remote(args: &[String]) -> Result<RemoteArgs, &'static str> {
+    const WRONG: &str = "`remote` does not take those arguments; the token is read from \
+                         standard input or --token-file, never from the command line";
+    let (mut daemon, mut token_file, mut rest) = (None, None, Vec::new());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let slot = match a.as_str() {
+            "--daemon" => &mut daemon,
+            "--token-file" => &mut token_file,
+            _ => {
+                rest.push(a.clone());
+                continue;
+            }
+        };
+        let value = it.next().filter(|v| !v.starts_with("--")).ok_or(WRONG)?;
+        if slot.replace(value.clone()).is_some() {
+            return Err(WRONG);
+        }
+    }
+    let verb = parse(&rest).map_err(|_| WRONG)?;
+    if verb.config.is_some() || verb.stdout {
+        return Err(WRONG);
+    }
+    Ok(RemoteArgs {
+        daemon: daemon.ok_or("`remote` needs --daemon <https url>")?,
+        token_file: token_file.map(PathBuf::from),
+        verb,
+    })
+}
+
+/// The one administration call a command line asks for.
+enum Ask {
+    Enroll(String),
+    Devices(bool),
+    Forget(String),
+    Untrust(String),
+}
+
+fn ask(args: &Args) -> Option<Ask> {
+    let verb = args.verb.as_deref()?;
+    if (args.json && verb != "untrust") || (args.export_keys && verb != "devices") {
+        return None;
+    }
+    match (verb, &args.name, &args.id) {
+        ("enroll", Some(name), None) => Some(Ask::Enroll(name.clone())),
+        ("devices", None, None) => Some(Ask::Devices(args.export_keys)),
+        ("forget", Some(target), None) | ("forget", None, Some(target)) => {
+            Some(Ask::Forget(target.clone()))
+        }
+        ("untrust", None, None) => args.arg.clone().map(Ask::Untrust),
+        _ => None,
+    }
+}
+
+/// The console's verbs, done by a daemon elsewhere. It needs no local
+/// configuration.
+fn remote_verbs(args: &[String]) -> Status {
+    let parsed = match parse_remote(args) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            eprintln!("shoephoned: {e}");
+            return usage();
+        }
+    };
+    let Some(ask) = ask(&parsed.verb) else {
+        return usage();
+    };
+    let remote = remote::daemon_url(&parsed.daemon).and_then(|url| {
+        let token = remote::read_token(parsed.token_file.as_deref())?;
+        Ok(Remote::new(url, token))
+    });
+    let remote = match remote {
+        Ok(remote) => remote,
+        Err((status, why)) => {
+            eprintln!("shoephoned: {why}");
+            return status;
+        }
+    };
+    let program = format!("shoephoned remote --daemon {}", remote.base());
+    let done = match ask {
+        Ask::Enroll(name) => {
+            let request = admin::EnrollRequest { name: name.clone() };
+            remote.call("enroll", &request).map(|reply| {
+                if let Enrollment::Opened { rp_origin, .. } = &reply
+                    && !remote.is_origin(rp_origin)
+                {
+                    eprintln!(
+                        "shoephoned: warning: the code is for {:?}, which is not the address \
+                         given to --daemon; check that it is the daemon you meant",
+                        shoephone::text::printable(rp_origin)
+                    );
+                }
+                console::enrollment(&program, &name, &reply, "")
+            })
+        }
+        Ask::Devices(export_keys) => remote
+            .call("devices", &admin::DevicesRequest { export_keys })
+            .map(|reply| console::devices(&program, &reply)),
+        Ask::Forget(target) => {
+            let request = admin::ForgetRequest {
+                target: target.clone(),
+            };
+            remote
+                .call("forget", &request)
+                .map(|reply| console::forgotten(&program, &target, &reply))
+        }
+        Ask::Untrust(project) => {
+            let request = admin::UntrustRequest {
+                project: project.clone(),
+            };
+            remote
+                .call("untrust", &request)
+                .map(|reply| console::untrusted(&project, parsed.verb.json, &reply))
+        }
+    };
+    done.unwrap_or_else(|e| {
+        if e.is_missing_route() {
+            eprintln!(
+                "shoephoned: that daemon serves no administration; set the Worker secret \
+                 ADMIN_TOKEN"
+            );
+            return Status::Precondition;
+        }
+        match &e {
+            // The CLI's wording points at a command that does not serve here.
+            Error::Ambiguous(why) => eprintln!(
+                "shoephoned: the daemon may have acted on this; the outcome is unknown: {why}; \
+                 run `{program} devices` before trying again"
+            ),
+            _ => eprintln!("shoephoned: {e}"),
+        }
+        e.status()
+    })
 }
 
 fn init_ca(path: &Path) -> Status {

@@ -118,10 +118,21 @@ export SHOEPHONE_TEST_TARGET=worker-release
 start_runtime
 SHOEPHONE_TEST_WORKER="$url" cargo test --test worker_release -- --ignored \
     --exact the_release_worker_without_its_secret_answers_nothing
+admin_token=$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')
+export SHOEPHONE_TEST_ADMIN_TOKEN="$admin_token"
 printf 'CA_KEY="%s"\n' "$(cat "$work/ca")" >"$work/secrets.env"
 start_runtime --env-file "$work/secrets.env"
 SHOEPHONE_TEST_WORKER="$url" SHOEPHONE_TEST_CALLER_KEY="$work/caller" \
     cargo test --test worker_release -- --ignored the_release_worker_ --skip without_its_secret
+# The administration routes are there only with a token, and only a long one.
+printf 'CA_KEY="%s"\nADMIN_TOKEN="%s"\n' "$(cat "$work/ca")" "$admin_token" >"$work/admin.env"
+start_runtime --env-file "$work/admin.env"
+SHOEPHONE_TEST_WORKER="$url" cargo test --test worker_release -- --ignored \
+    --exact an_admin_token_opens_the_admin_routes_and_nothing_else_does
+printf 'CA_KEY="%s"\nADMIN_TOKEN="too-short"\n' "$(cat "$work/ca")" >"$work/short.env"
+start_runtime --env-file "$work/short.env"
+SHOEPHONE_TEST_WORKER="$url" cargo test --test worker_release -- --ignored \
+    --exact a_short_admin_token_configures_nothing
 stop_runtime
 
 # The test build, and the suite on it.
@@ -130,7 +141,7 @@ export SHOEPHONE_TEST_TARGET=worker
 start_runtime
 SHOEPHONE_TEST_WORKER="$url" cargo test --test worker_release -- --ignored \
     --exact a_test_worker_without_its_allowance_answers_nothing
-start_runtime --var SHOEPHONE_ALLOW_TEST_HOOKS:1
+start_runtime --var SHOEPHONE_ALLOW_TEST_HOOKS:1 --var "ADMIN_TOKEN:$admin_token"
 log="$work/tests.log"
 status=0
 # It holds that a call writes nothing, which a daemon that starts for each
@@ -156,6 +167,7 @@ SHOEPHONE_TEST_WORKER="$url" cargo test --test hostile_daemon \
 
 # One at a time: one of these crashes the runtime on purpose.
 SHOEPHONE_TEST_WORKER="$url" cargo test --test worker_object -- --ignored --test-threads=1
+SHOEPHONE_TEST_WORKER="$url" cargo test --test worker_admin -- --ignored
 # The rows written, for the record.
 SHOEPHONE_TEST_WORKER="$url" cargo test --test webauthn the_rows_ -- --ignored --nocapture \
     2>&1 | grep -E '^(ROWS|test result)'

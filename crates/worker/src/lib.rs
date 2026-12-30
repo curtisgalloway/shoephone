@@ -6,6 +6,7 @@
 #![cfg(target_arch = "wasm32")]
 
 // A test build takes its configuration from the test.
+mod admin;
 #[cfg_attr(feature = "test-hooks", allow(dead_code))]
 mod config;
 #[cfg(feature = "test-hooks")]
@@ -43,24 +44,25 @@ const OBJECT: &str = "one";
 /// The binding in `wrangler.jsonc`.
 const BINDING: &str = "SHOEPHONE";
 
-fn refuse(code: &str, error: &str) -> Result<Response> {
+fn refuse(status: u16, code: &str, error: &str) -> Result<Response> {
     let body = ErrorReply {
         code: code.to_owned(),
         error: error.to_owned(),
         until: None,
         now: None,
     };
-    Ok(Response::from_json(&body)?.with_status(503))
+    Ok(Response::from_json(&body)?.with_status(status))
 }
 
 /// It says nothing of what is missing: the log does.
 fn not_configured() -> Result<Response> {
-    refuse("not_configured", "this daemon is not configured")
+    refuse(503, "not_configured", "this daemon is not configured")
 }
 
 /// For a call that may or may not have done what it asked.
 fn unanswered() -> Result<Response> {
     refuse(
+        503,
         "call_unanswered",
         "the daemon did not answer this call, so whether anything changed is not known; \
          check before trying again",
@@ -69,6 +71,7 @@ fn unanswered() -> Result<Response> {
 
 fn storage_failed() -> Result<Response> {
     refuse(
+        503,
         "storage_failed",
         "the change could not be saved, so nothing changed; try again",
     )
@@ -101,6 +104,12 @@ pub async fn main(request: Request, env: Env, _context: Context) -> Result<Respo
     let method = http::Method::from_bytes(request.method().to_string().as_bytes())
         .map_err(|e| Error::RustError(e.to_string()))?;
     let headers = http::HeaderMap::from(request.headers());
+    if let Some(reply) = admin::front(&env, &method, &request.path(), &headers) {
+        return reply;
+    }
+    if admin::verb(&request.path()).is_some() {
+        return forward(&env, OBJECT, request).await;
+    }
     match shoephone_approver::access::turned_away(&method, &request.path(), &headers) {
         Some(reply) => reply.try_into(),
         None => forward(&env, OBJECT, request).await,
@@ -120,6 +129,18 @@ pub async fn main(request: Request, env: Env, _context: Context) -> Result<Respo
     }
     let path = request.path();
     let name = hooks::instance(&path).unwrap_or(OBJECT);
+    let served = hooks::served(&path);
+    let secret = |name: &str| env.secret(name).ok().map(|s| s.to_string());
+    if config::admin_token(secret).is_err() {
+        console_log!("shoephoned: the Worker secret ADMIN_TOKEN is unusable");
+        return not_configured();
+    }
+    let method = http::Method::from_bytes(request.method().to_string().as_bytes())
+        .map_err(|e| Error::RustError(e.to_string()))?;
+    let headers = http::HeaderMap::from(request.headers());
+    if let Some(reply) = admin::front(&env, &method, served, &headers) {
+        return reply;
+    }
     forward(&env, name, request).await
 }
 
@@ -130,7 +151,7 @@ fn configured(env: &Env) -> bool {
     thread_local! {
         static LAST: RefCell<Option<Vec<Option<String>>>> = const { RefCell::new(None) };
     }
-    let now = ["CA_KEY", "APNS_KEY", "NTFY_TOKEN"]
+    let now = ["CA_KEY", "APNS_KEY", "NTFY_TOKEN", "ADMIN_TOKEN"]
         .map(|name| env.secret(name).ok().map(|s| s.to_string()))
         .to_vec();
     LAST.with_borrow_mut(|last| config::passed(last, now, || settings(env).is_ok()))
@@ -146,9 +167,11 @@ fn settings(env: &Env) -> std::result::Result<(Config, Secrets), ()> {
         console_log!("shoephoned: {why}");
     })?;
     let secret = |name: &str| env.secret(name).ok().map(|s| s.to_string());
-    let secrets = config::secrets(&mut config, secret).map_err(|name| {
+    let unusable = |name: &str| {
         console_log!("shoephoned: the Worker secret {name} is missing or unusable");
-    })?;
+    };
+    config::admin_token(secret).map_err(unusable)?;
+    let secrets = config::secrets(&mut config, secret).map_err(unusable)?;
     Ok((config, secrets))
 }
 
@@ -158,6 +181,7 @@ struct Open {
     daemon: Arc<Daemon>,
     router: Router,
     storage: DurableStorage,
+    host: Arc<WorkerHost>,
 }
 
 /// Why there is no daemon.
@@ -241,6 +265,7 @@ impl Shoephone {
             self.test.pushed.clone(),
         ));
         // The whole start is one transaction: restore, sweeps and first save.
+        let kept = host.clone();
         let mut input = Some((config, secrets, Box::new(storage.clone()), host));
         let mut made = None;
         storage
@@ -257,6 +282,7 @@ impl Shoephone {
             router: daemon.clone().router(),
             daemon,
             storage,
+            host: kept,
         };
         self.open.replace(Some(open.clone()));
         Ok(open)
@@ -279,6 +305,9 @@ impl Shoephone {
     }
 
     async fn serve(&self, request: http::Request<Body>) -> Result<Response> {
+        if let Some(verb) = admin::verb(request.uri().path()) {
+            return self.administer(verb, request).await;
+        }
         let open = match self.open() {
             Ok(open) => open,
             Err(Unready::NotConfigured) => return not_configured(),

@@ -9,6 +9,7 @@ use shoephone_approver::ca::UserCa;
 use shoephone_approver::config::{Config, Error};
 use shoephone_approver::host::Secrets;
 use shoephone_approver::notify::Apns;
+use shoephone_approver::store::sha256_hex;
 
 /// What stands where the core's configuration asks for a file. The Worker
 /// opens none.
@@ -92,6 +93,36 @@ pub fn outside_repository(path: &Path, repository: &Path) -> Result<PathBuf, Str
         ));
     }
     Ok(path)
+}
+
+/// The token that administration takes, or `None` when there is none, which
+/// turns administration off. The error is the secret's name: a token short
+/// enough to guess, or one that no header can carry as it is.
+pub fn admin_token(get: impl Fn(&str) -> Option<String>) -> Result<Option<String>, &'static str> {
+    const NAME: &str = "ADMIN_TOKEN";
+    let Some(token) = get(NAME) else {
+        return Ok(None);
+    };
+    let printable = token.bytes().all(|b| (b' '..=b'~').contains(&b));
+    // A header's value loses the space around it.
+    if token.len() < 32 || !printable || token.trim() != token {
+        return Err(NAME);
+    }
+    Ok(Some(token))
+}
+
+/// Whether `header`, the value of `authorization`, carries `token`. Digests
+/// are compared, in time that does not depend on where they differ.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))] // and by tests
+pub fn bearer_matches(token: &str, header: Option<&str>) -> bool {
+    let Some(given) = header.and_then(|h| h.strip_prefix("Bearer ")) else {
+        return false;
+    };
+    let (ours, theirs) = (sha256_hex(token), sha256_hex(given));
+    ours.bytes()
+        .zip(theirs.bytes())
+        .fold(0, |differ, (a, b)| differ | (a ^ b))
+        == 0
 }
 
 /// Whether the secrets in `now` pass, by `check`, which is not asked again

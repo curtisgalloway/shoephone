@@ -91,3 +91,89 @@ fn the_release_worker_serves_its_routes_with_sign_in_on() {
         .unwrap();
     assert_eq!(status.hosts, ["web01"]);
 }
+
+/// The administration paths, and one that is not there for comparison.
+const ADMIN: [&str; 4] = [
+    "/api/admin/enroll",
+    "/api/admin/devices",
+    "/api/admin/forget",
+    "/api/admin/untrust",
+];
+
+/// `method path`, with `authorization` if there is one: the status and body.
+fn bearer(method: &str, path: &str, authorization: Option<&str>) -> (u16, String) {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let url = format!("{}{path}", worker());
+    let reply = if method == "GET" {
+        let mut call = agent.get(&url);
+        if let Some(a) = authorization {
+            call = call.header("authorization", a);
+        }
+        call.call()
+    } else {
+        let mut call = agent.post(&url).content_type("application/json");
+        if let Some(a) = authorization {
+            call = call.header("authorization", a);
+        }
+        call.send(r#"{"name":"phone","target":"phone","project":"web"}"#)
+    };
+    let reply = reply.unwrap();
+    let status = reply.status().as_u16();
+    (status, reply.into_body().read_to_string().unwrap())
+}
+
+fn token() -> String {
+    std::env::var("SHOEPHONE_TEST_ADMIN_TOKEN").expect("set by scripts/test-worker.sh")
+}
+
+#[test]
+#[ignore = "run by scripts/test-worker.sh"]
+fn the_release_worker_without_an_admin_token_has_no_admin_routes() {
+    let ours = format!("Bearer {}", token());
+    for method in ["GET", "POST"] {
+        let unknown = bearer(method, "/api/nothing", Some(&ours));
+        assert_eq!(unknown.0, 404);
+        for path in ADMIN {
+            assert_eq!(
+                bearer(method, path, Some(&ours)),
+                unknown,
+                "{method} {path}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "run by scripts/test-worker.sh"]
+fn an_admin_token_opens_the_admin_routes_and_nothing_else_does() {
+    let ours = format!("Bearer {}", token());
+    let wrong = format!("Bearer {}x", token());
+    for path in ADMIN {
+        for given in [None, Some(wrong.as_str()), Some(token().as_str())] {
+            let (status, body) = bearer("POST", path, given);
+            assert_eq!(status, 401, "{path}: {body}");
+            assert!(body.contains("bad_admin_token"), "{body}");
+        }
+    }
+    assert_eq!(bearer("GET", "/api/admin/forget", Some(&ours)).0, 405);
+    let (status, body) = bearer("GET", "/api/admin/devices", Some(&ours));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, r#"{"devices":[]}"#);
+    let (status, body) = bearer("POST", "/api/admin/forget", Some(&ours));
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("no_match"), "{body}");
+}
+
+#[test]
+#[ignore = "run by scripts/test-worker.sh"]
+fn a_short_admin_token_configures_nothing() {
+    for path in ["/", "/api/status", "/api/admin/devices"] {
+        let (status, body) = bearer("GET", path, None);
+        assert_eq!(status, 503, "{path}: {body}");
+        assert!(body.contains("not_configured"), "{path}: {body}");
+        assert!(!body.contains("ADMIN_TOKEN"), "{body}");
+    }
+}

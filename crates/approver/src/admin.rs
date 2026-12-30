@@ -6,6 +6,9 @@
 
 use serde::{Deserialize, Serialize};
 
+/// For a program that administers over the network to read addresses with.
+pub use webauthn_rs::prelude::Url;
+
 use crate::ca::OsEntropy;
 use crate::grant::Entropy;
 use crate::host::SystemTime;
