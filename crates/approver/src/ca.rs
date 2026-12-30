@@ -207,6 +207,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::disallowed_methods)] // a test may write a dump
     fn signs_exactly_what_the_grant_decided() {
         let ca = UserCa::generate("shoephone user CA").unwrap();
         let subject = subject();

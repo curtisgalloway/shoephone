@@ -4537,6 +4537,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::disallowed_methods)] // a test may read the clock
     fn an_approval_is_dropped_once_its_job_is_no_longer_approved() {
         // An approval kept for a job the state machine no longer knows (it
         // lapsed, or was pruned) goes at the next housekeeping pass.

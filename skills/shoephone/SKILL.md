@@ -213,14 +213,20 @@ principal.
 
 ## Working on this repo
 
+The daemon's rules are in the core crate, `crates/approver`, which touches no
+file, clock, task or socket; the root package is the normal program around it,
+the CLI and the runner.
+
 | File | What it owns |
 |---|---|
-| `src/grant.rs` | the state machine: windows, nonces, rate cap, cooldown, kill. Policy defaults live here |
-| `src/ca.rs` | certificate signing with the `ssh-key` crate; no `ssh-keygen` subprocess |
-| `src/server.rs` | the axum routes, approve page, WebAuthn enroll and approve, ledger |
-| `src/api.rs`, `src/client.rs` | the wire types, and the CLI's blocking client for them |
-| `src/session.rs`, `src/store.rs` | per-host session keys; devices, enroll codes and ledger on disk |
-| `src/notify.rs` | content-free push: ntfy topic and APNs |
+| `crates/approver/src/grant.rs` | the state machine: windows, nonces, rate cap, cooldown, kill. Policy defaults live here |
+| `crates/approver/src/ca.rs` | certificate signing with the `ssh-key` crate; no `ssh-keygen` subprocess |
+| `crates/approver/src/server.rs` | the axum routes, approve page, WebAuthn enroll and approve, ledger |
+| `crates/approver/src/api.rs`, `src/client.rs` | the wire types, and the CLI's blocking client for them |
+| `crates/approver/src/host.rs`, `storage.rs` | what the core asks of the program around it: clock, log, push delivery and storage |
+| `src/native.rs`, `src/file_storage.rs` | that program: the system's clocks and tokio; devices, enroll codes, state and ledger on disk |
+| `src/session.rs` | per-host session keys |
+| `crates/approver/src/notify.rs`, `src/native_push.rs` | content-free push: the wording for ntfy and APNs, and the sending |
 | `src/exit.rs` | the exit-code vocabulary, and `include_str!` of the root `SKILL.md` |
 
 Routes: `/api/{status,request,request/{id},issue,kill,pending,decline,ledger}`,
@@ -229,10 +235,11 @@ Routes: `/api/{status,request,request/{id},issue,kill,pending,decline,ledger}`,
 everything that *opens* a window needs the approver's key.
 
 ```bash
-cargo fmt --check
+cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release
+cargo check -p shoephone-approver --target wasm32-unknown-unknown
 ```
 
 Three rules that are easy to break:

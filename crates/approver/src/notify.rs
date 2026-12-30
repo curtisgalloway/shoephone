@@ -735,6 +735,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::disallowed_methods)] // a test's key file and clock
     fn bearer_is_es256_with_kid_and_iss_and_is_reused_for_fifty_minutes() {
         let dir = std::env::temp_dir().join(format!("shoephone-apns-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -803,6 +804,7 @@ mod tests {
         }
     }
     #[test]
+    #[allow(clippy::disallowed_methods)] // a test's key file
     fn the_activity_end_push_has_its_headers_and_a_2001_epoch_end_date() {
         let dir = std::env::temp_dir().join(format!("shoephone-apns-end-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

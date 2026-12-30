@@ -106,7 +106,7 @@ pinned by the test named here.
 
 | ID | Outcome | Depends on | Status |
 |----|---------|------------|--------|
-| P1 | The core is its own crate, compiles for WebAssembly, and behaves as before | none | not started |
+| P1 | The core is its own crate, compiles for WebAssembly, and behaves as before | none | built, in review |
 | P2 | A restart loses no request that is waiting or in progress | P1 | not started |
 | P3 | One app update: sign-in, caller name, new `trust` text, key fingerprint | none (against stubs) | not started |
 | P4 | Sign-in for callers, the app and the web page; device changes are announced | P2 | not started |

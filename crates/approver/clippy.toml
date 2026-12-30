@@ -1,0 +1,74 @@
+# SPDX-FileCopyrightText: 2026 Curtis Galloway
+# SPDX-License-Identifier: Apache-2.0
+#
+# The core touches no file, clock, task or socket, so that one copy of the
+# rules runs wherever Storage and Host can be provided. Much of what is listed
+# here compiles for WebAssembly and then fails when it is called, so the
+# compiler cannot be what keeps it out. A test that needs one of these allows
+# the lint on that one item or test module, never on the crate.
+
+disallowed-methods = [
+    { path = "std::fs::canonicalize", reason = "the core opens no file; ask Storage" },
+    { path = "std::fs::copy", reason = "the core opens no file; ask Storage" },
+    { path = "std::fs::create_dir", reason = "the core opens no file; ask Storage" },
+    { path = "std::fs::create_dir_all", reason = "the core opens no file; ask Storage" },
+    { path = "std::fs::exists", reason = "the core opens no file; ask Storage" },
+    { path = "std::fs::hard_link", reason = "the core opens no file; ask Storage" },
+    { path = "std::fs::metadata", reason = "the core opens no file; ask Storage" },
+    { path = "std::fs::read", reason = "the core opens no file; ask Storage" },
+    { path = "std::fs::read_dir", reason = "the core opens no file; ask Storage" },
+    { path = "std::fs::read_link", reason = "the core opens no file; ask Storage" },
+    { path = "std::fs::read_to_string", reason = "the core opens no file; ask Storage" },
+    { path = "std::fs::remove_dir", reason = "the core opens no file; ask Storage" },
+    { path = "std::fs::remove_dir_all", reason = "the core opens no file; ask Storage" },
+    { path = "std::fs::remove_file", reason = "the core opens no file; ask Storage" },
+    { path = "std::fs::rename", reason = "the core opens no file; ask Storage" },
+    { path = "std::fs::set_permissions", reason = "the core opens no file; ask Storage" },
+    { path = "std::fs::soft_link", reason = "the core opens no file; ask Storage" },
+    { path = "std::fs::symlink_metadata", reason = "the core opens no file; ask Storage" },
+    { path = "std::fs::write", reason = "the core opens no file; ask Storage" },
+    { path = "std::path::Path::canonicalize", reason = "the core opens no file; ask Storage" },
+    { path = "std::path::Path::exists", reason = "the core opens no file; ask Storage" },
+    { path = "std::path::Path::is_dir", reason = "the core opens no file; ask Storage" },
+    { path = "std::path::Path::is_file", reason = "the core opens no file; ask Storage" },
+    { path = "std::path::Path::is_symlink", reason = "the core opens no file; ask Storage" },
+    { path = "std::path::Path::metadata", reason = "the core opens no file; ask Storage" },
+    { path = "std::path::Path::read_dir", reason = "the core opens no file; ask Storage" },
+    { path = "std::path::Path::read_link", reason = "the core opens no file; ask Storage" },
+    { path = "std::path::Path::symlink_metadata", reason = "the core opens no file; ask Storage" },
+    { path = "std::path::Path::try_exists", reason = "the core opens no file; ask Storage" },
+    { path = "std::time::SystemTime::now", reason = "the core reads no clock; ask Host::now" },
+    { path = "std::time::SystemTime::elapsed", reason = "the core reads no clock; ask Host::now" },
+    { path = "web_time::SystemTime::now", reason = "the core reads no clock; ask Host::now" },
+    { path = "web_time::SystemTime::elapsed", reason = "the core reads no clock; ask Host::now" },
+    { path = "std::time::Instant::now", reason = "the core reads no clock; ask Host::monotonic" },
+    { path = "std::time::Instant::elapsed", reason = "the core reads no clock; ask Host::monotonic" },
+    { path = "web_time::Instant::now", reason = "the core reads no clock; ask Host::monotonic" },
+    { path = "web_time::Instant::elapsed", reason = "the core reads no clock; ask Host::monotonic" },
+    { path = "std::thread::spawn", reason = "the core starts no thread; a Worker has none" },
+    { path = "std::thread::sleep", reason = "the core never waits; the program around it keeps the timers" },
+]
+
+disallowed-types = [
+    { path = "std::fs::File", reason = "the core opens no file; ask Storage" },
+    { path = "std::fs::OpenOptions", reason = "the core opens no file; ask Storage" },
+    { path = "std::fs::DirBuilder", reason = "the core opens no file; ask Storage" },
+    { path = "std::net::TcpListener", reason = "the core opens no socket; pushes go through Host::deliver" },
+    { path = "std::net::TcpStream", reason = "the core opens no socket; pushes go through Host::deliver" },
+    { path = "std::net::UdpSocket", reason = "the core opens no socket; pushes go through Host::deliver" },
+    { path = "std::net::IpAddr", reason = "the core opens no socket; pushes go through Host::deliver" },
+    { path = "std::net::Ipv4Addr", reason = "the core opens no socket; pushes go through Host::deliver" },
+    { path = "std::net::Ipv6Addr", reason = "the core opens no socket; pushes go through Host::deliver" },
+    { path = "std::net::SocketAddr", reason = "the core opens no socket; pushes go through Host::deliver" },
+    { path = "std::net::SocketAddrV4", reason = "the core opens no socket; pushes go through Host::deliver" },
+    { path = "std::net::SocketAddrV6", reason = "the core opens no socket; pushes go through Host::deliver" },
+    { path = "std::process::Command", reason = "the core runs no program; a Worker cannot" },
+]
+
+disallowed-macros = [
+    { path = "std::print", reason = "the core prints nothing; ask Host::log" },
+    { path = "std::println", reason = "the core prints nothing; ask Host::log" },
+    { path = "std::eprint", reason = "the core prints nothing; ask Host::log" },
+    { path = "std::eprintln", reason = "the core prints nothing; ask Host::log" },
+    { path = "std::dbg", reason = "the core prints nothing; ask Host::log" },
+]
