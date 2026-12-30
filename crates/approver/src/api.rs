@@ -7,6 +7,8 @@
 
 use std::collections::BTreeMap;
 
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 
 /// `POST /api/request`
@@ -307,12 +309,53 @@ pub struct ApproveFinish<C> {
     pub credential: C,
 }
 
+/// A credential id as a client sends it: base64url without padding, as in the
+/// WebAuthn responses. Padding, the standard alphabet and a list of bytes are
+/// read too, as `webauthn-rs` 0.5 read them, so no client that worked before
+/// stops working.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialId(pub Vec<u8>);
+
+impl std::ops::Deref for CredentialId {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Serialize for CredentialId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&URL_SAFE_NO_PAD.encode(&self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for CredentialId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Text(String),
+            Bytes(Vec<u8>),
+        }
+
+        match Wire::deserialize(deserializer)? {
+            Wire::Bytes(bytes) => Ok(Self(bytes)),
+            Wire::Text(text) => [URL_SAFE_NO_PAD, URL_SAFE, STANDARD, STANDARD_NO_PAD]
+                .iter()
+                .find_map(|engine| engine.decode(&text).ok())
+                .map(Self)
+                .ok_or_else(|| serde::de::Error::custom("not base64")),
+        }
+    }
+}
+
 /// `POST /api/push/register`: the app hands the daemon its APNs device
 /// token, bound to the credential it enrolled with.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PushRegister {
     /// Credential id, base64url on the wire, as in the WebAuthn responses.
-    pub credential_id: webauthn_rs::prelude::Base64UrlSafeData,
+    pub credential_id: CredentialId,
     /// The device token as hex.
     pub token: String,
     /// The per-device secret minted at enrollment, hex. Credential ids are
@@ -333,7 +376,7 @@ pub struct PushRegister {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActivityRegister {
     /// Credential id, base64url on the wire, as in [`PushRegister`].
-    pub credential_id: webauthn_rs::prelude::Base64UrlSafeData,
+    pub credential_id: CredentialId,
     /// The per-device secret minted at enrollment, hex.
     pub secret: String,
     /// The window's id: `windows[].id` in `/api/pending`.
@@ -887,4 +930,27 @@ pub struct FinishBody {
     /// fields). Refused with any other result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<RunView>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The forms `webauthn-rs` 0.5's type read, and the one it wrote.
+    #[test]
+    fn a_credential_id_is_read_in_every_form_it_was_before() {
+        let expected = CredentialId(vec![0xfb, 0xff]);
+        for text in [
+            r#""-_8""#,
+            r#""-_8=""#,
+            r#""+/8=""#,
+            r#""+/8""#,
+            "[251, 255]",
+        ] {
+            let read: CredentialId = serde_json::from_str(text).expect(text);
+            assert_eq!(read, expected, "{text}");
+        }
+        assert!(serde_json::from_str::<CredentialId>(r#""not base64!""#).is_err());
+        assert_eq!(serde_json::to_string(&expected).unwrap(), r#""-_8""#);
+    }
 }

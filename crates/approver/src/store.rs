@@ -46,7 +46,6 @@ impl Device {
     pub fn handle(&self) -> String {
         let cred = webauthn_rs::prelude::Credential::from(self.key.clone());
         cred.cred_id
-            .as_ref()
             .iter()
             .take(4)
             .map(|b| format!("{b:02x}"))
@@ -65,11 +64,7 @@ impl Device {
             (COSEAlgorithm::ES256, COSEKeyType::EC_EC2(ec))
                 if ec.curve == ECDSACurve::SECP256R1 =>
             {
-                Some((
-                    cred.cred_id.as_ref().to_vec(),
-                    ec.x.as_ref().to_vec(),
-                    ec.y.as_ref().to_vec(),
-                ))
+                Some((cred.cred_id.clone(), ec.x.clone(), ec.y.clone()))
             }
             _ => None,
         }

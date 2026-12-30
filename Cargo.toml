@@ -5,6 +5,8 @@
 members = ["crates/approver"]
 # Both, so plain `cargo test`, `clippy` and `build` cover the core too.
 default-members = [".", "crates/approver"]
+# Upstream source carried with a patch: not ours to lint or format.
+exclude = ["third_party"]
 
 [workspace.package]
 version = "0.1.0"
@@ -75,9 +77,14 @@ similar = "3.2.1"
 shoephone = { path = ".", features = ["test-hooks"] }
 tempfile = "3.27.0"
 # The integration tests name its types; the daemon's use of it is in the core.
-webauthn-rs = { version = "0.5.5", features = [
+webauthn-rs = { version = "0.6.3", features = [
     "danger-allow-state-serialisation",
     # Exposes Credential's backup-eligible and backup-state flags, which
     # the daemon reads to refuse synced passkeys.
     "danger-credential-internals",
 ] }
+
+# webauthn-rs-core 0.6.3 with one change: it reads the clock through web-time,
+# so that it runs on WebAssembly. See third_party/webauthn-rs-core/PATCH.md.
+[patch.crates-io]
+webauthn-rs-core = { path = "third_party/webauthn-rs-core" }

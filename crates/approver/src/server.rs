@@ -1059,14 +1059,14 @@ fn bind_challenge(
     auth: SecurityKeyAuthentication,
     challenge: &[u8; 32],
 ) -> Result<(RequestChallengeResponse, SecurityKeyAuthentication), String> {
-    rcr.public_key.challenge = Base64UrlSafeData::from(challenge);
+    rcr.public_key.challenge = challenge.to_vec();
 
-    // `Base64UrlSafeData` and the `HumanBinaryData` that
-    // `AuthenticationState::challenge` actually is both encode as
-    // URL-safe, unpadded base64 in a human-readable format like JSON, so
-    // this produces the identical string `ast.challenge` needs.
-    let encoded = serde_json::to_value(Base64UrlSafeData::from(challenge))
-        .map_err(|e| format!("encoding challenge: {e}"))?;
+    // `AuthenticationState::challenge` is written as URL-safe, unpadded
+    // base64 in a human-readable format like JSON, so this is the identical
+    // string `ast.challenge` needs.
+    let encoded = serde_json::Value::String(
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(challenge),
+    );
     let mut value = serde_json::to_value(&auth)
         .map_err(|e| format!("serializing authentication state: {e}"))?;
     value
@@ -1078,6 +1078,48 @@ fn bind_challenge(
         .map_err(|e| format!("rebuilding authentication state: {e}"))?;
 
     Ok((rcr, auth))
+}
+
+/// The signature algorithms a new security key may use, the preferred first:
+/// ES256, then RS256, as COSE numbers them. A recipe's approval, the key list
+/// in `status` and `devices --export-keys` all need ES256, and an
+/// authenticator takes the first algorithm in the list that it can do.
+const ENROLL_ALGORITHMS: [(i64, COSEAlgorithm); 2] =
+    [(-7, COSEAlgorithm::ES256), (-257, COSEAlgorithm::RS256)];
+
+/// Narrow a freshly started registration to [`ENROLL_ALGORITHMS`], both in
+/// what the browser is offered and in what the finish will accept.
+///
+/// `webauthn-rs` offers its own list and has no setter for it. Since 0.6 that
+/// list is ES384, RS256, ES256, so a key that can do ES384 would enroll with
+/// one, and the daemon could then use it for less than it should. The state
+/// is rewritten through JSON, as [`bind_challenge`] does for a challenge.
+fn bind_algorithms(
+    mut ccr: CreationChallengeResponse,
+    reg: SecurityKeyRegistration,
+) -> Result<(CreationChallengeResponse, SecurityKeyRegistration), String> {
+    let offered = std::mem::take(&mut ccr.public_key.pub_key_cred_params);
+    ccr.public_key.pub_key_cred_params = ENROLL_ALGORITHMS
+        .iter()
+        .filter_map(|(cose, _)| offered.iter().find(|p| p.alg == *cose).cloned())
+        .collect();
+    // ES256 is one the library offers too; a release that dropped it would
+    // otherwise leave a list that no app or key could enroll from.
+    if ccr.public_key.pub_key_cred_params.len() != ENROLL_ALGORITHMS.len() {
+        return Err("the library no longer offers ES256 and RS256".to_owned());
+    }
+
+    let accepted = serde_json::to_value(ENROLL_ALGORITHMS.map(|(_, algorithm)| algorithm))
+        .map_err(|e| format!("encoding algorithms: {e}"))?;
+    let mut value =
+        serde_json::to_value(&reg).map_err(|e| format!("serializing registration state: {e}"))?;
+    *value
+        .pointer_mut("/rs/credential_algorithms")
+        .ok_or_else(|| "registration state JSON has no algorithm list".to_owned())? = accepted;
+    let reg =
+        serde_json::from_value(value).map_err(|e| format!("rebuilding registration state: {e}"))?;
+
+    Ok((ccr, reg))
 }
 
 /// Times out whatever waits past its limit in the shared gate, jobs and
@@ -2204,6 +2246,7 @@ async fn enroll_start(
                 None,
             )
             .map_err(|e| Fail::internal(format!("webauthn: {e}")))?;
+        let (challenge, reg) = bind_algorithms(challenge, reg).map_err(Fail::internal)?;
         inner.enroll = Some(EnrollCeremony {
             device_name: code.device_name,
             reg,
@@ -4662,10 +4705,7 @@ mod tests {
         let (rcr, auth) =
             bind_challenge(rcr, auth, &challenge).expect("bind_challenge over static input");
 
-        assert_eq!(
-            rcr.public_key.challenge,
-            Base64UrlSafeData::from(&challenge)
-        );
+        assert_eq!(rcr.public_key.challenge, challenge.to_vec());
 
         // Re-serializing the returned state must show the same challenge, so
         // `finish_securitykey_authentication` (which reads it out of `auth`)
@@ -4675,8 +4715,57 @@ mod tests {
         let seen = value["ast"]["challenge"]
             .as_str()
             .expect("ast.challenge is a string");
-        let expected = serde_json::to_value(Base64UrlSafeData::from(&challenge))
-            .expect("Base64UrlSafeData serializes");
-        assert_eq!(serde_json::Value::String(seen.to_owned()), expected);
+        // [7; 32] in URL-safe base64 without padding.
+        assert_eq!(seen, "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc");
+    }
+
+    #[test]
+    fn a_new_key_is_offered_the_algorithms_it_was_before() {
+        let (ccr, reg) = test_webauthn()
+            .start_securitykey_registration(Uuid::new_v4(), "phone", "phone", None, None, None)
+            .expect("registration starts");
+
+        let (ccr, reg) = bind_algorithms(ccr, reg).expect("bind_algorithms over static input");
+
+        // What a daemon built on webauthn-rs 0.5.5 sent, in its order.
+        let value = serde_json::to_value(&ccr).expect("options serialize");
+        assert_eq!(
+            value["publicKey"]["pubKeyCredParams"],
+            serde_json::json!([
+                {"type": "public-key", "alg": -7},
+                {"type": "public-key", "alg": -257},
+            ])
+        );
+        // And the finish accepts no other.
+        let value = serde_json::to_value(&reg).expect("SecurityKeyRegistration serializes");
+        assert_eq!(
+            value["rs"]["credential_algorithms"],
+            serde_json::json!(["ES256", "RS256"])
+        );
+    }
+
+    /// A browser with no user handle to give sends `null`, or nothing.
+    #[test]
+    fn an_assertion_without_a_user_handle_still_parses() {
+        let mut wire = serde_json::json!({
+            "id": "aWQ",
+            "rawId": "aWQ",
+            "type": "public-key",
+            "response": {
+                "authenticatorData": "YXV0aA",
+                "clientDataJSON": "e30",
+                "signature": "c2ln",
+                "userHandle": null,
+            },
+            "extensions": {},
+        });
+        let parsed: PublicKeyCredential = serde_json::from_value(wire.clone()).expect("null");
+        assert!(parsed.response.user_handle.is_none());
+        wire["response"]
+            .as_object_mut()
+            .expect("an object")
+            .remove("userHandle");
+        let parsed: PublicKeyCredential = serde_json::from_value(wire).expect("absent");
+        assert!(parsed.response.user_handle.is_none());
     }
 }
