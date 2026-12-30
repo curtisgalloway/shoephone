@@ -30,7 +30,6 @@ use shoephone::ca::{UserCa, UserCaFiles as _};
 use shoephone::client::Client;
 use shoephone::config::RecipeConfig;
 use shoephone::config::{AttestServiceConfig, Config, PolicyConfig};
-use shoephone::server::Daemon;
 use shoephone::session::Session;
 use shoephone::store::{EnrollCode, Store, sha256_hex};
 use webauthn_rs::prelude::{CreationChallengeResponse, RequestChallengeResponse};
@@ -315,11 +314,11 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-async fn start(dir: &Path) -> (Client, Arc<Daemon>) {
+async fn start(dir: &Path) -> (Client, common::Running) {
     start_with(dir, PolicyConfig::default()).await
 }
 
-async fn start_with(dir: &Path, policy: PolicyConfig) -> (Client, Arc<Daemon>) {
+async fn start_with(dir: &Path, policy: PolicyConfig) -> (Client, common::Running) {
     let ca_key = dir.join("user_ca");
     UserCa::generate("test CA")
         .unwrap()
@@ -406,7 +405,7 @@ fn enroll_start(
     agent: &ureq::Agent,
     device_name: &str,
 ) -> (SoftKey, CreationChallengeResponse) {
-    Store::new(dir)
+    common::store(dir)
         .save_enroll_code(&EnrollCode {
             sha256: sha256_hex(ENROLL_CODE),
             device_name: device_name.to_owned(),
@@ -891,6 +890,9 @@ async fn a_regressing_counter_is_rejected() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forgetting_a_device_removes_only_that_one_and_survives_reload() {
+    if common::skips_on_worker("a console verb on the files") {
+        return;
+    }
     // Enrolment is the only way to get a real webauthn credential into
     // devices.json, so removal is tested against one rather than against a
     // hand-written fixture that could drift from what the daemon writes.
@@ -927,7 +929,7 @@ async fn forgetting_a_device_removes_only_that_one_and_survives_reload() {
 
     // Re-read from disk, not from memory: the point of the verb is that the
     // next `serve` loads a list without the removed device in it.
-    let left = Store::new(&dir).load_devices().unwrap();
+    let left = common::store(&dir).load_devices().unwrap();
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].name, "new-phone");
     assert!(
@@ -941,13 +943,16 @@ async fn forgetting_a_device_removes_only_that_one_and_survives_reload() {
         Some(0),
         "removing the last approver is allowed; only the console can undo it"
     );
-    assert!(Store::new(&dir).load_devices().unwrap().is_empty());
+    assert!(common::store(&dir).load_devices().unwrap().is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_devices_may_share_a_name_and_are_still_separable() {
+    if common::skips_on_worker("a console verb on the files") {
+        return;
+    }
     // The case that bit: a replacement enrolled under the name it replaces.
     // Both answer to "7phone"; only the handle tells them apart, and a
     // name-matching removal would take the working one with the stale one.
@@ -983,7 +988,7 @@ async fn two_devices_may_share_a_name_and_are_still_separable() {
     );
 
     assert_eq!(store.forget_device(&handles[0]).unwrap(), Some(1));
-    let left = Store::new(&dir).load_devices().unwrap();
+    let left = common::store(&dir).load_devices().unwrap();
     assert_eq!(left.len(), 1, "the other one survives");
     assert_eq!(left[0].handle(), handles[1]);
 
@@ -1001,7 +1006,7 @@ async fn a_name_already_enrolled_is_refused() {
     let agent = test_agent();
 
     let _ = enroll(&dir, &base, &agent, "phone");
-    assert_eq!(Store::new(&dir).load_devices().unwrap().len(), 1);
+    assert_eq!(common::store(&dir).load_devices().unwrap().len(), 1);
 
     let (key, ccr) = enroll_start(&dir, &base, &agent, "phone");
     let challenge_b64 = b64url(ccr.public_key.challenge.as_slice());
@@ -1013,7 +1018,7 @@ async fn a_name_already_enrolled_is_refused() {
     expect_error(resp, 409, "name_taken");
 
     assert_eq!(
-        Store::new(&dir).load_devices().unwrap().len(),
+        common::store(&dir).load_devices().unwrap().len(),
         1,
         "the refused enrollment added nothing"
     );
@@ -1030,7 +1035,7 @@ async fn enrollment_returns_a_secret_only_once_and_stores_its_hash() {
 
     let (_key, _user_handle_b64, push_secret) = enroll(&dir, &base, &agent, "test-phone");
 
-    let contents = std::fs::read_to_string(dir.join("devices.json")).unwrap();
+    let contents = common::devices_text(&dir);
     let expected_hash = sha256_hex(&push_secret);
     assert!(
         contents.contains(&expected_hash),
@@ -1064,9 +1069,7 @@ fn trust_for_apply(dir: &std::path::Path, project: &str) {
         job: common::SEEDED_JOB,
         at: 1,
     };
-    shoephone::store::Store::new(dir)
-        .save_trusted(&[record])
-        .unwrap();
+    common::store(dir).save_trusted(&[record]).unwrap();
     common::ledger_trust(dir, project, common::SEEDED_JOB);
 }
 
@@ -1679,13 +1682,11 @@ async fn collectable_after_forget(kind: Approved, forgotten: Forgotten) -> bool 
             .unwrap(),
     );
 
-    let store = Store::new(&dir);
     let gone = match forgotten {
         Forgotten::OtherOne => "other",
         _ => "approver",
     };
-    let handle = store.match_devices(gone).unwrap()[0].handle();
-    store.forget_device(&handle).unwrap().unwrap();
+    common::forget_device_named(&dir, gone);
 
     let path = match kind {
         Approved::Attest => format!("/api/attest/{id}"),
@@ -1716,7 +1717,7 @@ async fn collectable_after_forget(kind: Approved, forgotten: Forgotten) -> bool 
         // Dropped from the file too, and not only from what was answered.
         // An attest request is under `attests`, a job under `jobs`.
         if found == [false] {
-            let state = std::fs::read_to_string(dir.join("state.json")).unwrap();
+            let state = common::saved_state(&dir).unwrap();
             let state: serde_json::Value = serde_json::from_str(&state).unwrap();
             let (list, held) = match kind {
                 Approved::Attest => ("attests", &state["attests"]["attests"]),
@@ -1766,4 +1767,65 @@ async fn forgetting_another_device_keeps_an_approval() {
             "{kind:?}"
         );
     }
+}
+
+/// Rows the Worker writes for one SSH approval, from the request to the
+/// certificate, and for an hour of a runner polling every 5 s, counted in the
+/// local runtime.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a measurement, on the Worker"]
+async fn the_rows_an_approval_and_an_hour_of_polls_write() {
+    let dir = scratch("rows");
+    let ca_key = dir.join("user_ca");
+    UserCa::generate("test CA")
+        .unwrap()
+        .write_openssh_file(&ca_key)
+        .unwrap();
+    let runner = common::runner_key();
+    let config = common::test_config(&dir, &ca_key, None, &[("net", "r1")], &[("r1", &runner)]);
+    let (client, _daemon) = common::start_remembering(config).await;
+    let base = client.base().to_owned();
+    let session = Session::new(dir.join("session"));
+    let session_key = session.public_key().unwrap();
+    blocking(move || {
+        let agent = test_agent();
+        let rows = || {
+            let (_, body) = common::hook(&dir, "GET", "meter", None);
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            body["rows_written"].as_u64().unwrap()
+        };
+        let before = rows();
+        let (mut key, user_handle, _) = enroll(&dir, &base, &agent, "test-phone");
+        eprintln!("ROWS enrollment: {}", rows() - before);
+
+        let before = rows();
+        let reply = client
+            .request(&request_body(&session_key, "measure"))
+            .unwrap();
+        let resp = agent
+            .post(format!("{base}/api/approve/start"))
+            .send_json(json!({ "id": reply.id }))
+            .unwrap();
+        let rcr: RequestChallengeResponse = expect_ok(resp);
+        let challenge = b64url(rcr.public_key.challenge.as_slice());
+        let resp = agent
+            .post(format!("{base}/api/approve/finish"))
+            .send_json(json!({
+                "id": reply.id,
+                "credential": key.assert(&challenge, 0x05, &user_handle),
+            }))
+            .unwrap();
+        let _: serde_json::Value = expect_ok(resp);
+        client.issue("web01", &session_key).unwrap();
+        eprintln!("ROWS one SSH approval: {}", rows() - before);
+
+        let before = rows();
+        for _ in 0..720 {
+            let reply =
+                common::runner_post(&base, &runner, "r1", "/api/runner/poll", &json!({}), None);
+            assert_eq!(reply.http, 200);
+        }
+        eprintln!("ROWS an hour of polls (720): {}", rows() - before);
+    })
+    .await;
 }

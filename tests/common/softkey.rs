@@ -17,7 +17,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use serde_json::{Value, json};
-use shoephone::store::{EnrollCode, Store, sha256_hex};
+use shoephone::store::{EnrollCode, sha256_hex};
 use ssh_key::sha2::{Digest, Sha256};
 
 // ---------------------------------------------------------------------
@@ -319,7 +319,7 @@ pub fn enroll(dir: &Path, base: &str, device_name: &str) -> Enrolled {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    Store::new(dir)
+    super::store(dir)
         .save_enroll_code(&EnrollCode {
             sha256: sha256_hex(ENROLL_CODE),
             device_name: device_name.to_owned(),

@@ -315,7 +315,7 @@ fn trust_for_apply(dir: &std::path::Path, project: &str) {
         job: SEEDED_JOB,
         at: 1,
     };
-    Store::new(dir).save_trusted(&[record]).unwrap();
+    common::store(dir).save_trusted(&[record]).unwrap();
     common::ledger_trust(dir, project, SEEDED_JOB);
 }
 
@@ -679,7 +679,7 @@ async fn finish_trusted_persists_trust_record() {
         String::from_utf8_lossy(&finish.body)
     );
 
-    let records = Store::new(&dir).load_trusted().unwrap();
+    let records = common::store(&dir).load_trusted().unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].project, "net");
     assert_eq!(records[0].digest, hex('c'));
@@ -787,6 +787,9 @@ fn chmod(path: &std::path::Path, mode: u32) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finish_trusted_save_failure_leaves_job_claimed_and_retry_succeeds() {
+    if skips_on_worker("makes the state directory unwritable") {
+        return;
+    }
     let dir = scratch("jobs-save-fail");
     let key = runner_key();
     let (client, _d) = start_broken_disk(&dir, &[("net", "r1")], &[("r1", &key)]).await;
@@ -805,12 +808,12 @@ async fn finish_trusted_save_failure_leaves_job_claimed_and_retry_succeeds() {
         (500, "trust_save_failed")
     );
     assert_eq!(status_of(&client, id).await.state, "claimed");
-    assert!(Store::new(&dir).load_trusted().unwrap().is_empty());
+    assert!(common::store(&dir).load_trusted().unwrap().is_empty());
     assert!(!ledger_text(&client).await.contains("\"trusted\""));
 
     let retry = rig.post("/api/runner/finish", finish, Some(id)).await;
     assert_eq!(retry.http, 200, "{}", String::from_utf8_lossy(&retry.body));
-    assert_eq!(Store::new(&dir).load_trusted().unwrap().len(), 1);
+    assert_eq!(common::store(&dir).load_trusted().unwrap().len(), 1);
     assert_eq!(
         status_of(&client, id).await.result.as_deref(),
         Some("trusted")
@@ -819,6 +822,9 @@ async fn finish_trusted_save_failure_leaves_job_claimed_and_retry_succeeds() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finish_trusted_with_broken_ledger_is_refused() {
+    if skips_on_worker("the ledger file cannot fail alone: one transaction") {
+        return;
+    }
     let dir = scratch("jobs-ledger-broken");
     let key = runner_key();
     let (client, _d) = start_broken_disk(&dir, &[("net", "r1")], &[("r1", &key)]).await;
@@ -848,7 +854,7 @@ async fn finish_trusted_with_broken_ledger_is_refused() {
         (finish.http, finish.code().as_str()),
         (503, "ledger_unavailable")
     );
-    assert!(Store::new(&dir).load_trusted().unwrap().is_empty());
+    assert!(common::store(&dir).load_trusted().unwrap().is_empty());
     assert_eq!(status_of(&client, id).await.state, "claimed");
 
     let applied = rig
@@ -1239,7 +1245,7 @@ async fn untrust_takes_effect_without_restart() {
     let id = claimed_trust(&rig, &client).await;
     assert_eq!(finish_trusted(&rig, id).await.http, 200);
 
-    let removed = Store::new(&dir).untrust("net").unwrap();
+    let removed = common::untrust(&dir, "net");
     assert_eq!(removed.map(|r| r.digest), Some(hex('c')));
 
     let second = file_trust(&client, "net", b"tar again").await;
@@ -1254,6 +1260,9 @@ async fn untrust_takes_effect_without_restart() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_untrust_and_trust_finish_do_not_lose_either() {
+    if skips_on_worker("two processes share the state directory's files") {
+        return;
+    }
     let dir = scratch("jobs-untrust-race");
     let key = runner_key();
     let (client, _d) = start_runners(&dir, &[("net", "r1"), ("db", "r1")], &[("r1", &key)]).await;
@@ -1266,7 +1275,7 @@ async fn concurrent_untrust_and_trust_finish_do_not_lose_either() {
         job: SEEDED_JOB,
         at: 1,
     };
-    Store::new(&dir).save_trusted(&[seeded]).unwrap();
+    common::store(&dir).save_trusted(&[seeded]).unwrap();
     ledger_trust(&dir, "db", SEEDED_JOB);
     let id = claimed_trust(&rig, &client).await;
 
@@ -1285,7 +1294,7 @@ async fn concurrent_untrust_and_trust_finish_do_not_lose_either() {
     let removed = blocking(move || untrust.join().unwrap()).await;
     assert!(removed.is_some());
 
-    let records = Store::new(&dir).load_trusted().unwrap();
+    let records = common::store(&dir).load_trusted().unwrap();
     let names: Vec<&str> = records.iter().map(|r| r.project.as_str()).collect();
     assert_eq!(names, vec!["net"], "{records:?}");
 }
@@ -1322,6 +1331,9 @@ async fn trust_and_apply_refusals_come_before_the_payload_is_read() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finish_trusted_with_failing_ledger_rolls_the_trust_back() {
+    if skips_on_worker("the ledger file cannot fail alone: one transaction") {
+        return;
+    }
     let dir = scratch("jobs-rollback");
     let key = runner_key();
     let (client, _d) = start_broken_disk(&dir, &[("net", "r1")], &[("r1", &key)]).await;
@@ -1356,6 +1368,9 @@ async fn finish_trusted_with_failing_ledger_rolls_the_trust_back() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rollback_without_a_previous_record_removes_the_file_entry() {
+    if skips_on_worker("the ledger file cannot fail alone: one transaction") {
+        return;
+    }
     let dir = scratch("jobs-rollback-none");
     let key = runner_key();
     let (client, _d) = start_broken_disk(&dir, &[("net", "r1")], &[("r1", &key)]).await;
@@ -1370,7 +1385,7 @@ async fn rollback_without_a_previous_record_removes_the_file_entry() {
         (failed.http, failed.code().as_str()),
         (503, "ledger_unavailable")
     );
-    assert!(Store::new(&dir).load_trusted().unwrap().is_empty());
+    assert!(common::store(&dir).load_trusted().unwrap().is_empty());
     assert_eq!(status_of(&client, id).await.state, "claimed");
 }
 
@@ -1396,13 +1411,13 @@ async fn untrust_between_claim_and_finish_refuses_the_trust() {
         .await;
     assert_eq!(claim.http, 200);
 
-    assert!(Store::new(&dir).untrust("net").unwrap().is_some());
+    assert!(common::untrust(&dir, "net").is_some());
     let finish = finish_trusted(&rig, second).await;
     assert_eq!(
         (finish.http, finish.code().as_str()),
         (409, "stale_baseline")
     );
-    assert!(Store::new(&dir).load_trusted().unwrap().is_empty());
+    assert!(common::store(&dir).load_trusted().unwrap().is_empty());
     let status = status_of(&client, second).await;
     assert_eq!(status.result.as_deref(), Some("refused"));
 }
@@ -1418,12 +1433,12 @@ async fn startup_drops_trust_without_a_ledger_entry() {
         job: 41,
         at: 1,
     };
-    Store::new(&dir).save_trusted(&[seeded]).unwrap();
+    common::store(&dir).save_trusted(&[seeded]).unwrap();
     let (client, _d) = start_runners(&dir, &[("net", "r1")], &[("r1", &key)]).await;
     let rig = Rig::new(&client, "r1", &key);
     let client = Arc::new(client);
 
-    assert!(Store::new(&dir).load_trusted().unwrap().is_empty());
+    assert!(common::store(&dir).load_trusted().unwrap().is_empty());
     file_trust(&client, "net", b"tar").await;
     let polled = rig.poll().await;
     assert!(polled["trusted"].is_null(), "{polled}");
@@ -1445,7 +1460,7 @@ async fn startup_keeps_an_audited_trust() {
         start_everything(&dir, &ca_key, None, &[("net", "r1")], &[("r1", &key)]).await;
     let rig2 = Rig::new(&client2, "r1", &key);
     let client2 = Arc::new(client2);
-    let records = Store::new(&dir).load_trusted().unwrap();
+    let records = common::store(&dir).load_trusted().unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].job, id);
     file_trust(&client2, "net", b"tar again").await;
@@ -1501,6 +1516,9 @@ async fn a_trust_job_pushes_one_per_event_and_only_the_waiting_one_asks() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_undone_trust_sends_no_push() {
+    if skips_on_worker("the ledger file cannot fail alone: one transaction") {
+        return;
+    }
     let dir = scratch("jobs-push-undo");
     let ca_key = dir.join("user_ca");
     shoephone::ca::UserCa::generate("test CA")
@@ -1597,7 +1615,7 @@ async fn apply_submitted_after_an_untrust_is_refused_untrusted() {
     let polled = rig.poll().await;
     assert_eq!(polled["trusted"]["digest"], hex('1'));
     // Untrusted while the runner plans.
-    assert!(Store::new(&dir).untrust("net").unwrap().is_some());
+    assert!(common::untrust(&dir, "net").is_some());
     let (scope, display) = apply_pair("net", &["create a.b"], [1, 0, 0, 0], false);
     let reply = submit(&rig, id, scope, display).await;
     assert_eq!((reply.http, reply.code().as_str()), (409, "untrusted"));
@@ -1637,7 +1655,7 @@ async fn finish_trusted_again_is_accepted_without_a_second_ledger_line() {
         ledger_text(&client2).await.matches("\"trusted\"").count(),
         1
     );
-    let records = Store::new(&dir).load_trusted().unwrap();
+    let records = common::store(&dir).load_trusted().unwrap();
     assert_eq!((records.len(), records[0].job), (1, id));
 
     // A job the record does not name is still refused.

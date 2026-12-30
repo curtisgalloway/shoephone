@@ -77,7 +77,7 @@ struct Fx {
     /// The approver's device: a software key enrolled with the daemon and,
     /// when the runner has recipes, listed in the runner's configuration.
     device: Arc<Mutex<softkey::Enrolled>>,
-    _daemon: Arc<shoephone::server::Daemon>,
+    _daemon: Running,
 }
 
 /// The `[approvers.<handle>]` table for a software key, as
@@ -1459,7 +1459,7 @@ async fn the_catalog_is_sent_again_when_the_daemon_asks() {
     assert_eq!(b.uploads.load(Ordering::SeqCst), 1, "not again unasked");
 
     // The daemon restarts having lost its state, and the catalog with it.
-    std::fs::remove_file(fx.root.join("daemon/state.json")).unwrap();
+    remove_saved_state(&fx.root.join("daemon"));
     let (client, daemon) =
         start_config(daemon_config(&fx.root.join("daemon"), &fx.key, true)).await;
     *b.upstream.lock().unwrap() = client.base().to_owned();
@@ -1539,7 +1539,7 @@ async fn a_result_the_restarted_daemon_forgot_is_ledgered_outcome_unknown() {
     assert!(r.is_err());
     assert_eq!(fx.recipe_record().matches("call\n").count(), 1);
     drop(runner);
-    std::fs::remove_file(fx.root.join("daemon/state.json")).unwrap();
+    remove_saved_state(&fx.root.join("daemon"));
     let (client, daemon) =
         start_config(daemon_config(&fx.root.join("daemon"), &fx.key, true)).await;
     fx.base = client.base().to_owned();
@@ -2140,6 +2140,9 @@ async fn with_recipes_and_no_approver_keys_every_recipe_is_refused_and_terraform
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_exported_keys_are_what_the_runner_takes_and_hold_nothing_else() {
+    if skips_on_worker("a console verb that reads the state directory") {
+        return;
+    }
     let mut fx = Fx::new("export", true, true).await;
     // `shoephoned devices --export-keys`, run as the operator runs it at
     // the daemon's console, against the daemon's own state directory.

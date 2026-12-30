@@ -243,6 +243,9 @@ impl Host for Slow {
 
 #[tokio::test]
 async fn a_wrong_clock_is_named() {
+    if skips_on_worker("gives a daemon in process a clock of its own") {
+        return;
+    }
     let m = Machine::new("clock");
     let public = m.keygen("agent");
     let dir = scratch("caller-clock-daemon");
@@ -404,8 +407,7 @@ impl Restarts {
 
     /// The ledger's lines of `kind`.
     fn lines(&self, kind: &str) -> Vec<Value> {
-        std::fs::read_to_string(self.dir.join("ledger.jsonl"))
-            .unwrap()
+        ledger_text(&self.dir)
             .lines()
             .map(|l| serde_json::from_str::<Value>(l).unwrap())
             .filter(|l| l["kind"] == kind)

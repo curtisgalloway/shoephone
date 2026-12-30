@@ -164,24 +164,25 @@ impl Rig {
     }
 
     fn state_file(&self) -> Value {
-        read_json(&self.dir.join("state.json"))
+        state_of(&self.dir)
     }
 
     fn write_state_file(&self, state: &Value) {
-        std::fs::write(self.dir.join("state.json"), state.to_string()).unwrap();
+        put_state(&self.dir, state);
     }
 
     /// Drop the ledger lines of `kind`.
     fn forget_lines(&self, kind: &str) {
-        let path = self.dir.join("ledger.jsonl");
-        let kept: String = std::fs::read_to_string(&path)
-            .unwrap()
-            .lines()
-            .filter(|l| serde_json::from_str::<Value>(l).unwrap()["kind"] != kind)
-            .map(|l| format!("{l}\n"))
-            .collect();
-        std::fs::write(path, kept).unwrap();
+        forget_ledger_lines(&self.dir, kind);
     }
+}
+
+fn state_of(dir: &Path) -> Value {
+    serde_json::from_str(&saved_state(dir).unwrap()).unwrap()
+}
+
+fn put_state(dir: &Path, state: &Value) {
+    write_saved_state(dir, &state.to_string());
 }
 
 fn read_json(path: &Path) -> Value {
@@ -279,11 +280,8 @@ async fn a_waiting_job_whose_display_does_not_back_its_scope_is_dropped() {
     let mut rig = Rig::new("restart-display-changed").await;
     let id = rig.file_trust().await;
     rig.plan(id, "+ x\n").await;
-    std::fs::write(
-        rig.dir.join(format!("blobs/display-{id}")),
-        json!({ "diff": "+ y\n" }).to_string(),
-    )
-    .unwrap();
+    let other = json!({ "diff": "+ y\n" }).to_string();
+    write_blob(&rig.dir, &format!("display-{id}"), other.as_bytes());
     rig.restart().await;
     assert_eq!(rig.job_state(id).await, "gone");
     assert!(rig.get("/api/pending").await["job"].is_null());
@@ -328,15 +326,16 @@ async fn an_orphan_blob_is_removed_at_start() {
     use std::os::unix::fs::PermissionsExt;
     let dir = scratch("restart-orphan");
     let (_client, _d) = start_projects(&dir, &[("net", "r1")]).await;
-    let blobs = dir.join("blobs");
-    std::fs::create_dir_all(&blobs).unwrap();
-    std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::write(blobs.join("display-999"), "left behind").unwrap();
-    std::fs::write(blobs.join("archive-998.tmp.123"), "half written").unwrap();
+    write_blob(&dir, "display-999", b"left behind");
+    // What only files have: a directory someone opened up, and a write cut off.
+    if !on_worker() {
+        let blobs = dir.join("blobs");
+        std::fs::set_permissions(&blobs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(blobs.join("archive-998.tmp.123"), "half written").unwrap();
+    }
 
     let (_client, _d) = start_reusing(&dir).await;
-    let left: Vec<_> = std::fs::read_dir(&blobs).unwrap().collect();
-    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(blob_files(&dir), [""; 0]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -438,6 +437,9 @@ async fn approved_trust(rig: &Rig) -> u64 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_claim_that_cannot_be_saved_is_refused_and_can_be_retried() {
+    if skips_on_worker("plants a directory among the state files") {
+        return;
+    }
     let mut rig = Rig::new("claim-unsaved").await;
     let id = approved_trust(&rig).await;
     // An approval assertion of the kind the claim hands out, once.
@@ -584,7 +586,7 @@ fn write_enroll_code(dir: &Path, name: &str) {
 }
 
 fn write_code(dir: &Path, code: &str, name: &str) {
-    shoephone::store::Store::new(dir)
+    common::store(dir)
         .save_enroll_code(&EnrollCode {
             sha256: sha256_hex(code),
             device_name: name.to_owned(),
@@ -799,7 +801,7 @@ async fn renew_after_a_restart_returns_the_same_certificate() {
     rig.approve(id).await;
     let first = rig.issue().await;
     assert_eq!(rig.issue().await, first);
-    let saved = read_json(&rig.dir.join("state.json"));
+    let saved = state_of(&rig.dir);
     assert_eq!(
         saved["certificates"][id.to_string()]["certificate"],
         first.as_str()
@@ -815,8 +817,7 @@ async fn a_saved_certificate_that_does_not_match_its_window_is_dropped() {
     let id = rig.ssh_request().await;
     rig.approve(id).await;
     let first = rig.issue().await;
-    let path = rig.dir.join("state.json");
-    let mut state = read_json(&path);
+    let mut state = state_of(&rig.dir);
     let other = shoephone::ca::UserCa::generate("another CA").unwrap();
     let public_key = rig.session.public_key().to_openssh().unwrap();
     let grant = shoephone::grant::Certificate {
@@ -831,7 +832,7 @@ async fn a_saved_certificate_that_does_not_match_its_window_is_dropped() {
     };
     let forged = other.sign(&grant, "web01").unwrap().to_openssh().unwrap();
     state["certificates"][id.to_string()]["certificate"] = forged.clone().into();
-    std::fs::write(&path, state.to_string()).unwrap();
+    put_state(&rig.dir, &state);
     let next = rig.issue().await;
     assert_ne!(next, forged);
     assert_ne!(next, first, "a fresh one is signed");
@@ -896,7 +897,7 @@ async fn an_unsigned_call_writes_nothing() {
     let rig = Rig::new("restart-unsigned").await;
     rig.runner("/api/runner/refuse", json!({ "id": 999 }), Some(999))
         .await;
-    let before = std::fs::metadata(rig.dir.join("state.json")).unwrap();
+    let before = write_mark(&rig.dir);
     let base = rig.client.base().to_owned();
     let stranger = runner_key();
     blocking(move || {
@@ -910,21 +911,18 @@ async fn an_unsigned_call_writes_nothing() {
         }
     })
     .await;
-    let after = std::fs::metadata(rig.dir.join("state.json")).unwrap();
-    // Each write is a new file renamed into place.
-    use std::os::unix::fs::MetadataExt as _;
-    assert_eq!(before.ino(), after.ino());
+    assert_eq!(before, write_mark(&rig.dir));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_expired_ceremony_cannot_be_finished_after_a_restart() {
     let mut rig = Forgetful::new("restart-ceremony").await;
-    let path = rig.dir.join("state.json");
+    let dir = rig.dir.clone();
     let age = |what: &str| {
-        let mut state = read_json(&path);
+        let mut state = state_of(&dir);
         let started = &mut state[what]["started"]["secs_since_epoch"];
         *started = (started.as_u64().unwrap() - 121).into();
-        std::fs::write(&path, state.to_string()).unwrap();
+        put_state(&dir, &state);
     };
 
     write_enroll_code(&rig.dir, "phone");
@@ -991,8 +989,7 @@ async fn an_edited_ceremony_cannot_be_answered() {
     rig.enroll().await;
     let id = rig.ssh_request().await;
     let options = rig.post("/api/approve/start", json!({ "id": id })).await;
-    let path = rig.dir.join("state.json");
-    let mut state = read_json(&path);
+    let mut state = state_of(&rig.dir);
     let saved: Vec<String> = state["approve"]
         .as_object()
         .unwrap()
@@ -1001,7 +998,7 @@ async fn an_edited_ceremony_cannot_be_answered() {
         .collect();
     assert_eq!(saved, ["id", "nonce", "scope", "started"]);
     state["approve"]["nonce"] = hex('0').into();
-    std::fs::write(&path, state.to_string()).unwrap();
+    put_state(&rig.dir, &state);
     let challenge = options["publicKey"]["challenge"].as_str().unwrap();
     let assertion = rig.key.assert(challenge, 0x05, &rig.user);
     let body = json!({ "id": id, "credential": assertion });
@@ -1025,6 +1022,30 @@ struct Clock {
     now: Arc<Mutex<SystemTime>>,
     log: Arc<Mutex<Vec<String>>>,
     pushed: Arc<Mutex<usize>>,
+    /// On the Worker the clock, the log and the pushes are the object's.
+    object: Arc<Mutex<Option<std::path::PathBuf>>>,
+}
+
+/// A daemon that a [`Clock`] started.
+enum Timed {
+    Here(Arc<Daemon>),
+    There(std::path::PathBuf),
+}
+
+impl Timed {
+    /// Run the daemon's timer now.
+    fn reap_expired(&self) {
+        match self {
+            Timed::Here(daemon) => daemon.reap_expired(),
+            Timed::There(dir) => assert_eq!(hook(dir, "POST", "tick", None).0, 200),
+        }
+    }
+}
+
+fn asked<T: serde::de::DeserializeOwned>(dir: &Path, name: &str) -> T {
+    let (status, body) = hook(dir, "GET", name, None);
+    assert_eq!(status, 200, "{name}");
+    serde_json::from_slice(&body).unwrap()
 }
 
 impl Clock {
@@ -1033,29 +1054,51 @@ impl Clock {
             now: Arc::new(Mutex::new(SystemTime::now())),
             log: Default::default(),
             pushed: Default::default(),
+            object: Default::default(),
         }
     }
 
+    fn object(&self) -> Option<std::path::PathBuf> {
+        self.object.lock().unwrap().clone()
+    }
+
     fn pass(&self, seconds: u64) {
+        if let Some(dir) = self.object() {
+            let body = seconds.to_string();
+            assert_eq!(hook(&dir, "POST", "advance", Some(body.as_bytes())).0, 200);
+        }
         *self.now.lock().unwrap() += Duration::from_secs(seconds);
     }
 
     fn pushed(&self) -> usize {
-        *self.pushed.lock().unwrap()
+        match self.object() {
+            Some(dir) => asked(&dir, "pushed"),
+            None => *self.pushed.lock().unwrap(),
+        }
     }
 
     fn logged(&self, part: &str) -> bool {
-        self.log.lock().unwrap().iter().any(|l| l.contains(part))
+        let lines = match self.object() {
+            Some(dir) => asked(&dir, "log"),
+            None => self.log.lock().unwrap().clone(),
+        };
+        lines.iter().any(|l| l.contains(part))
     }
 
     /// A daemon on `config`, serving on a port of its own.
-    async fn start(&self, mut config: Config) -> (String, Arc<Daemon>) {
+    async fn start(&self, mut config: Config) -> (String, Timed) {
         // So that there is something for a push to be sent to.
         config.notify = Some(NotifyConfig {
             url: "http://127.0.0.1:1/unused".into(),
             token: None,
             click: None,
         });
+        if on_worker() {
+            let dir = config.state_dir.clone();
+            *self.object.lock().unwrap() = Some(dir.clone());
+            let (client, _daemon) = start_remembering(config).await;
+            return (client.base().to_owned(), Timed::There(dir));
+        }
         let secrets = Secrets {
             ca_key: std::fs::read_to_string(&config.ca_key).unwrap(),
             apns_key: None,
@@ -1067,7 +1110,7 @@ impl Clock {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let app = daemon.clone().router();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (base, daemon)
+        (base, Timed::Here(daemon))
     }
 }
 
@@ -1087,8 +1130,7 @@ impl Host for Clock {
 }
 
 fn timed_out_lines(dir: &Path) -> usize {
-    std::fs::read_to_string(dir.join("ledger.jsonl"))
-        .unwrap()
+    common::ledger_text(dir)
         .lines()
         .filter(|l| serde_json::from_str::<Value>(l).unwrap()["kind"] == "timed_out")
         .count()
@@ -1112,7 +1154,7 @@ async fn a_request_the_timer_expires_is_ledgered_before_it_is_forgotten() {
     let (_, next) = clock.start(everything(&f.dir, &f.runner)).await;
     next.reap_expired();
     assert_eq!(timed_out_lines(&f.dir), 1);
-    assert!(read_json(&f.dir.join("state.json"))["grants"]["pending"].is_null());
+    assert!(state_of(&f.dir)["grants"]["pending"].is_null());
 }
 
 /// The same for a request that expires while no daemon runs. Its push waits
@@ -1159,16 +1201,14 @@ async fn what_a_start_drops_of_ceremonies_and_nonces_is_logged() {
 /// approval again, and finishing one with something that does not verify.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repeating_or_failing_an_approval_writes_the_state_once() {
-    use std::os::unix::fs::MetadataExt as _;
     let mut f = Forgetful::new("restart-ceremony-writes").await;
     f.enroll().await;
     let clock = Clock::new();
     let (base, _daemon) = clock.start(everything(&f.dir, &f.runner)).await;
     f.base = base;
     let id = f.ssh_request().await;
-    let path = f.dir.join("state.json");
-    // Each write is a new file renamed into place.
-    let file = || std::fs::metadata(&path).unwrap().ino();
+    let dir = f.dir.clone();
+    let file = || write_mark(&dir);
     let finish = format!("{}/api/approve/finish", f.base);
     let decline = format!("{}/api/decline", f.base);
 

@@ -85,7 +85,7 @@ async fn request_decline_cooldown_and_gone() {
     let err = blocking(move || c.kill("web01")).await.unwrap_err();
     assert_eq!(err.status(), Status::AuthNeedsHuman);
 
-    let ledger = std::fs::read_to_string(dir.join("ledger.jsonl")).unwrap();
+    let ledger = common::ledger_text(&dir);
     assert_eq!(ledger.lines().count(), 2, "{ledger}");
     assert!(ledger.contains("\"declined\""));
     let _ = std::fs::remove_dir_all(&dir);
@@ -175,7 +175,7 @@ async fn approved_window_issues_certificates_bound_to_the_key() {
     assert_eq!(err.status(), Status::AuthNeedsHuman, "after kill: {err}");
 
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let ledger = std::fs::read_to_string(dir.join("ledger.jsonl")).unwrap();
+    let ledger = common::ledger_text(&dir);
     for kind in ["requested", "approved", "issued", "killed"] {
         assert!(
             ledger.contains(&format!("\"{kind}\"")),
@@ -238,7 +238,7 @@ async fn every_ledger_event_is_pushed_to_the_device() {
         .unwrap();
     assert_eq!(http.status(), 200);
 
-    let ledger = std::fs::read_to_string(dir.join("ledger.jsonl")).unwrap();
+    let ledger = common::ledger_text(&dir);
     let mut expected: Vec<&str> = ledger
         .lines()
         .map(|line| {
@@ -299,6 +299,9 @@ async fn push_register_refuses_an_unknown_credential() {
 /// returns its own result either way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_broken_ledger_refuses_audited_calls_but_kill_still_works() {
+    if skips_on_worker("the ledger file cannot fail alone: one transaction") {
+        return;
+    }
     let dir = scratch("ledger-fail");
     let (client, _daemon) = start_broken_disk(&dir, &[], &[]).await;
     let client = Arc::new(client);
@@ -489,11 +492,9 @@ async fn a_window_survives_a_restart_and_a_kill_does_too() {
     drop(daemon);
 
     // Without the saved certificate a new one is signed, under a new serial.
-    let path = dir.join("state.json");
-    let mut state: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut state: serde_json::Value = serde_json::from_str(&saved_state(&dir).unwrap()).unwrap();
     state.as_object_mut().unwrap().remove("certificates");
-    std::fs::write(&path, state.to_string()).unwrap();
+    write_saved_state(&dir, &state.to_string());
     let (client, daemon) = start_reusing(&dir).await;
     let client = Arc::new(client);
     let c = client.clone();
@@ -552,13 +553,12 @@ async fn a_stale_state_file_does_not_reopen_a_killed_window() {
         .unwrap();
     assert_eq!(http.status(), 200);
 
-    let state = dir.join("state.json");
-    let with_window = std::fs::read(&state).unwrap();
+    let with_window = saved_state(&dir).unwrap();
     let c = client.clone();
     blocking(move || c.kill("web01")).await.unwrap();
     drop(client);
     drop(daemon);
-    std::fs::write(&state, with_window).unwrap();
+    write_saved_state(&dir, &with_window);
 
     let (client, _daemon) = start_reusing(&dir).await;
     let k = key.clone();
@@ -574,6 +574,9 @@ async fn a_stale_state_file_does_not_reopen_a_killed_window() {
 /// so the daemon starts with nothing open, as it did before state was saved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_state_file_that_cannot_be_rewritten_is_not_restored() {
+    if skips_on_worker("plants a directory among the state files") {
+        return;
+    }
     let dir = scratch("restart-unwritable");
     let (client, daemon) = start(&dir).await;
     let client = Arc::new(client);

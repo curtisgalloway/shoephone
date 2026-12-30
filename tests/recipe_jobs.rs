@@ -18,7 +18,6 @@ use shoephone::ca::UserCaFiles as _;
 use shoephone::client::Client;
 use shoephone::config::{Config, RecipeConfig};
 use shoephone::runner::recipe::args_digest;
-use shoephone::server::Daemon;
 use ssh_key::PrivateKey;
 
 use common::*;
@@ -183,7 +182,7 @@ fn recipe_pair(recipe: &str, args: &[&str]) -> (Value, Value) {
 struct Setup {
     dir: std::path::PathBuf,
     client: Arc<Client>,
-    _daemon: Arc<Daemon>,
+    _daemon: Running,
     base: String,
     pushes: Receiver<String>,
 }
@@ -966,10 +965,7 @@ async fn a_failed_recipe_reports_its_status_and_no_fields() {
             .await;
         assert_eq!((reply.http, reply.code().as_str()), refusal, "{result}");
     }
-    assert_eq!(
-        shoephone::store::Store::new(&s.dir).load_trusted().unwrap(),
-        []
-    );
+    assert_eq!(common::store(&s.dir).load_trusted().unwrap(), []);
     assert_eq!(status(&s.base, id).await["state"], "claimed");
 
     rig.ok(
@@ -1645,6 +1641,9 @@ async fn a_recipe_whose_outcome_is_lost_ends_outcome_unknown() {
 /// which only the daemon's user can read. Rule 4: the fields added are ones an older daemon ignores.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recipe_job_is_saved_in_the_private_state_and_nowhere_else() {
+    if skips_on_worker("reads the state directory's files and modes") {
+        return;
+    }
     let key = runner_key();
     let s = setup("recipe-state", &[(RECIPE, "r1")], &[("r1", &key)], |_| {}).await;
     let rig = Rig::new(&s.client, "r1", &key);
@@ -1727,5 +1726,5 @@ async fn a_recipe_job_is_saved_in_the_private_state_and_nowhere_else() {
 }
 
 fn read_state(dir: &Path) -> String {
-    std::fs::read_to_string(dir.join("state.json")).unwrap()
+    common::saved_state(dir).unwrap()
 }

@@ -5,6 +5,9 @@
 #![allow(dead_code)]
 
 pub mod softkey;
+mod target;
+
+pub use target::*;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -17,18 +20,18 @@ use shoephone::client::Client;
 use shoephone::config::{Config, PolicyConfig, ProjectConfig, RunnerConfig};
 use shoephone::notify::NotifyConfig;
 use shoephone::runner_auth;
-use shoephone::server::Daemon;
 use ssh_key::rand_core::OsRng;
 use ssh_key::{Algorithm, PrivateKey};
 
 pub fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("shoephone-loop-{}-{name}", std::process::id()));
+    forget_instance(&dir);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
 
-pub async fn start(dir: &Path) -> (Client, Arc<Daemon>) {
+pub async fn start(dir: &Path) -> (Client, Running) {
     let ca_key = dir.join("user_ca");
     UserCa::generate("test CA")
         .unwrap()
@@ -40,11 +43,11 @@ pub async fn start(dir: &Path) -> (Client, Arc<Daemon>) {
 /// Start a daemon against a state directory (and CA) an earlier daemon in
 /// this test already used, the way a restart does: neither is regenerated.
 /// Used to check that ids and serials survive a restart.
-pub async fn start_reusing(dir: &Path) -> (Client, Arc<Daemon>) {
+pub async fn start_reusing(dir: &Path) -> (Client, Running) {
     start_at(dir, &dir.join("user_ca")).await
 }
 
-pub async fn start_at(dir: &Path, ca_key: &Path) -> (Client, Arc<Daemon>) {
+pub async fn start_at(dir: &Path, ca_key: &Path) -> (Client, Running) {
     start_with(dir, ca_key, None).await
 }
 
@@ -52,12 +55,12 @@ pub async fn start_with(
     dir: &Path,
     ca_key: &Path,
     notify: Option<NotifyConfig>,
-) -> (Client, Arc<Daemon>) {
+) -> (Client, Running) {
     start_full(dir, ca_key, notify, &[]).await
 }
 
 /// Like [`start`], with Terraform projects configured as `(project, runner)`.
-pub async fn start_projects(dir: &Path, projects: &[(&str, &str)]) -> (Client, Arc<Daemon>) {
+pub async fn start_projects(dir: &Path, projects: &[(&str, &str)]) -> (Client, Running) {
     let ca_key = dir.join("user_ca");
     UserCa::generate("test CA")
         .unwrap()
@@ -71,7 +74,7 @@ pub async fn start_full(
     ca_key: &Path,
     notify: Option<NotifyConfig>,
     projects: &[(&str, &str)],
-) -> (Client, Arc<Daemon>) {
+) -> (Client, Running) {
     start_everything(dir, ca_key, notify, projects, &[]).await
 }
 
@@ -85,7 +88,7 @@ pub async fn start_runners(
     dir: &Path,
     projects: &[(&str, &str)],
     runners: &[(&str, &PrivateKey)],
-) -> (Client, Arc<Daemon>) {
+) -> (Client, Running) {
     let ca_key = dir.join("user_ca");
     UserCa::generate("test CA")
         .unwrap()
@@ -103,9 +106,7 @@ pub const SEEDED_JOB: u64 = 1_000_000;
 pub fn ledger_trust(dir: &Path, project: &str, job: u64) {
     let entry = serde_json::json!({ "at": 1, "kind": "trusted", "host": project, "id": job });
     let entry = serde_json::from_value(entry).unwrap();
-    shoephone::store::Store::new(dir)
-        .append_ledger(&[entry])
-        .unwrap();
+    store(dir).append_ledger(&[entry]).unwrap();
 }
 
 /// [`start_runners`] with [`start_remembering`]: for a test that breaks the
@@ -116,7 +117,7 @@ pub async fn start_broken_disk(
     dir: &Path,
     projects: &[(&str, &str)],
     runners: &[(&str, &PrivateKey)],
-) -> (Client, Arc<Daemon>) {
+) -> (Client, Running) {
     let ca_key = dir.join("user_ca");
     UserCa::generate("test CA")
         .unwrap()
@@ -213,7 +214,7 @@ pub async fn start_everything(
     notify: Option<NotifyConfig>,
     projects: &[(&str, &str)],
     runners: &[(&str, &PrivateKey)],
-) -> (Client, Arc<Daemon>) {
+) -> (Client, Running) {
     start_config(test_config(dir, ca_key, notify, projects, runners)).await
 }
 
@@ -272,7 +273,7 @@ pub fn test_config(
 
 /// Start a daemon with exactly `config`, on a port of its own. With
 /// `SHOEPHONE_TEST_RESTART=1` it is [`start_forgetful`] instead.
-pub async fn start_config(config: Config) -> (Client, Arc<Daemon>) {
+pub async fn start_config(config: Config) -> (Client, Running) {
     if std::env::var_os("SHOEPHONE_TEST_RESTART").is_some_and(|v| v == "1") {
         return start_forgetful(config).await;
     }
@@ -282,10 +283,13 @@ pub async fn start_config(config: Config) -> (Client, Arc<Daemon>) {
 /// One daemon for the whole test, whatever `SHOEPHONE_TEST_RESTART` says.
 /// Only for a test about something a daemon holds in memory on purpose,
 /// which says which where it calls this.
-pub async fn start_remembering(config: Config) -> (Client, Arc<Daemon>) {
+pub async fn start_remembering(config: Config) -> (Client, Running) {
+    if on_worker() {
+        return start_instance(config, false).await;
+    }
     let daemon = Arc::new(shoephone::native::daemon(config).unwrap());
     let app = daemon.clone().router();
-    (Client::new(&serve(app).await), daemon)
+    (Client::new(&serve(app).await), Running::here(daemon))
 }
 
 /// A daemon that remembers nothing between requests: each one is served by a
@@ -293,7 +297,10 @@ pub async fn start_remembering(config: Config) -> (Client, Arc<Daemon>) {
 /// stopped and started in between. Requests take turns, since two daemons
 /// must not share a directory at once. The handle returned is the one built
 /// at the start, for its configuration.
-pub async fn start_forgetful(config: Config) -> (Client, Arc<Daemon>) {
+pub async fn start_forgetful(config: Config) -> (Client, Running) {
+    if on_worker() {
+        return start_instance(config, true).await;
+    }
     let first = Arc::new(shoephone::native::daemon(config.clone()).unwrap());
     let turn = Arc::new(tokio::sync::Mutex::new(()));
     let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
@@ -304,7 +311,7 @@ pub async fn start_forgetful(config: Config) -> (Client, Arc<Daemon>) {
             tower::ServiceExt::oneshot(daemon.router(), request).await
         }
     });
-    (Client::new(&serve(app).await), first)
+    (Client::new(&serve(app).await), Running::here(first))
 }
 
 /// Serve `app` on a port of its own and return its base URL.
