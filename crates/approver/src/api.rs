@@ -522,7 +522,10 @@ pub struct CatalogReply {
 
 /// Response header on a runner's poll: present, with the value
 /// [`CATALOG_WANTED`], while the daemon has recipes configured for that
-/// runner and holds no catalog from it, or only one that lacks some of them.
+/// runner and holds no catalog from it, or the configuration has given it a
+/// recipe since it last sent one. A restart of the daemon keeps the catalog,
+/// so a recipe the runner has stopped offering stays listed until it is
+/// removed from the daemon's configuration.
 pub const CATALOG_HEADER: &str = "shoephone-recipe-catalog";
 pub const CATALOG_WANTED: &str = "wanted";
 

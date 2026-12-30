@@ -531,8 +531,10 @@ several recipes run at once, and a recipe runs beside a trust or an apply.
   [Upgrading](#upgrading-a-runner-that-has-recipe-tables).
 
 - **The catalog.** At start, and whenever the answer to a poll carries the
-  header `shoephone-recipe-catalog: wanted` (the daemon restarted, or never
-  had one), the runner uploads what it can run to `POST /api/runner/recipes`:
+  header `shoephone-recipe-catalog: wanted` (the daemon has no catalog from
+  this runner, because none was sent or its saved state was lost or could not
+  be read, or has since been given a new recipe for it), the runner uploads
+  what it can run to `POST /api/runner/recipes`:
   each recipe's name, description, parameter declarations, `timeout_minutes`
   and definition digest. No program path, environment name, secret reference
   or value is in it. The daemon lets agents ask only for a recipe its own
@@ -939,9 +941,10 @@ Do these first, in this order:
 Nothing else on disk changed: a project's `journal.json`, `trusted.json` and
 `applied.json` are written exactly as before, and `state_dir/recipes/` can be
 left where it is. A recipe request filed after the older runner starts is
-refused by it (`unknown_kind`) with no cooldown; requests stop being accepted
-at all once the daemon restarts, or sooner if the recipes are removed from
-the daemon's `[recipes]` table too.
+refused by it (`unknown_kind`) with no cooldown. The daemon keeps the last
+catalog the runner sent, across its own restarts too, so it goes on accepting
+such requests, and nothing runs, until the recipes are removed from its
+`[recipes]` table.
 
 ## State
 
