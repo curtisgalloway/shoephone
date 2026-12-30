@@ -240,19 +240,7 @@ fn is_nonce(text: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// The public key text for an uncompressed P-256 point with coordinates `x`
-/// and `y`, as `[approvers.<handle>] public_key` takes it: URL-safe base64,
-/// no padding, of `0x04 || x || y`. `None` unless each is 32 bytes.
-pub fn public_key_text(x: &[u8], y: &[u8]) -> Option<String> {
-    if x.len() != 32 || y.len() != 32 {
-        return None;
-    }
-    let mut point = Vec::with_capacity(POINT_LEN);
-    point.push(0x04);
-    point.extend_from_slice(x);
-    point.extend_from_slice(y);
-    Some(URL_SAFE_NO_PAD.encode(point))
-}
+pub use shoephone_approver::approver_key::public_key_text;
 
 impl Approvers {
     /// Checks the two tables. With no `[approvers]` table the result lists

@@ -1,0 +1,36 @@
+# SPDX-FileCopyrightText: 2026 Curtis Galloway
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "shoephone-approver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The rules, routes and page of the shoephone daemon, with no file, clock, task or socket of its own"
+repository = "https://github.com/curtisgalloway/shoephone"
+
+[features]
+# Adds POST /api/test/approve, which opens a window with no security key.
+# For integration tests only; never enable it in a build that gets deployed.
+test-hooks = []
+
+[dependencies]
+# No server features: the program that serves the router brings its own.
+axum = { version = "0.8.9", default-features = false, features = ["json", "query"] }
+base64 = "0.23.1"
+jsonwebtoken = { version = "11.0.0", features = ["rust_crypto"] }
+libc = "0.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["http2", "rustls-no-provider", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+ssh-key = { version = "0.6.7", features = ["ed25519", "std", "rand_core", "getrandom"], default-features = false }
+tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
+toml = "1.1.5"
+ureq = { version = "3.4.1", default-features = false, features = ["rustls", "platform-verifier", "json"] }
+webauthn-rs = { version = "0.5.5", features = [
+    "danger-allow-state-serialisation",
+    # Exposes Credential's backup-eligible and backup-state flags, which
+    # the daemon reads to refuse synced passkeys.
+    "danger-credential-internals",
+] }

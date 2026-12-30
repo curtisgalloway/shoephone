@@ -39,11 +39,11 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use webauthn_rs::prelude::*;
 
+use crate::VERSION;
 use crate::api::*;
 use crate::attest::{AttestEvent, AttestScope, AttestState, Attests};
 use crate::ca::{self, UserCa};
 use crate::config::Config;
-use crate::exit::VERSION;
 use crate::grant::{self, Approval, Entropy, Event, Grants, Pending, Policy, Refusal, Scope};
 use crate::job::{
     Failure, Job, JobEvent, JobKind, JobResult, JobScope, JobState, Jobs, TrustedRevision,
@@ -53,10 +53,15 @@ use crate::runner_auth::{self, Verifier};
 use crate::scope::{self, Action, ApplyScope, BaselineStatus, Counts, RecipeScope, TrustScope};
 use crate::store::{self, Device, EnrollCode, LedgerEntry, Store, TrustRecord};
 use crate::text::{
-    MAX_FAILURE_ERROR_CHARS, MAX_FAILURE_ERRORS, commit_id, plain_ascii, readable, subject,
+    MAX_FAILURE_ERROR_CHARS, MAX_FAILURE_ERRORS, MAX_PATH_CHARS, commit_id, is_hostile_char,
+    plain_ascii, readable, subject,
 };
 
-pub const PAGE: &str = include_str!("../assets/approve.html");
+/// Whether this build of the core serves the test hook. The daemon asks, so
+/// that enabling the core's feature alone cannot slip past its start guard.
+pub const TEST_HOOKS: bool = cfg!(feature = "test-hooks");
+
+pub const PAGE: &str = include_str!("../../../assets/approve.html");
 
 /// How long a started WebAuthn ceremony may take before it is dropped.
 const CEREMONY_TTL: Duration = Duration::from_secs(120);
@@ -2785,8 +2790,8 @@ fn check_warnings(warnings: &[WarningView], omitted: u32) -> Result<(), Fail> {
             return Err(inconsistent("a warning has an unknown kind"));
         }
         if w.file.is_empty()
-            || w.file.chars().count() > crate::runner::tree::MAX_PATH_CHARS
-            || w.file.chars().any(crate::runner::tree::is_hostile_char)
+            || w.file.chars().count() > MAX_PATH_CHARS
+            || w.file.chars().any(is_hostile_char)
         {
             return Err(inconsistent("a warning has an unusable file name"));
         }
@@ -2952,7 +2957,7 @@ fn check_consistency(scope: &JobScopeWire, display: &DisplayWire) -> Result<(), 
                     "a recipe display's source commit does not go with the scope's tree",
                 ));
             }
-            if crate::runner::recipe::args_digest(&shown.args) != r.args {
+            if scope::args_digest(&shown.args) != r.args {
                 return Err(inconsistent(
                     "the arguments digest does not match the display",
                 ));
@@ -4123,7 +4128,7 @@ mod tests {
         JobScopeWire::Recipe(RecipeScopeWire {
             recipe: "dns-record-delete".into(),
             definition: "d".repeat(64),
-            args: crate::runner::recipe::args_digest(args),
+            args: crate::scope::args_digest(args),
             tree: None,
             runner_nonce: "e".repeat(64),
         })
@@ -4585,11 +4590,6 @@ mod tests {
         let mut report = run(Some(0), &[]);
         report.fields = many.into_iter().collect();
         assert!(check_run(&finish("ran", Some(report))).is_err());
-    }
-
-    #[test]
-    fn the_daemons_parameters_limit_is_the_runners() {
-        assert_eq!(MAX_PARAMS_BYTES, crate::runner::recipe::MAX_PARAMS_BYTES);
     }
 
     fn test_webauthn() -> Webauthn {

@@ -96,7 +96,7 @@ pub fn export_approver_keys(devices: &[Device]) -> (String, Vec<String>) {
     for device in devices {
         let handle = device.handle();
         let key = device.es256_key().and_then(|(id, x, y)| {
-            crate::runner::approval::public_key_text(&x, &y).map(|text| (id, text))
+            crate::approver_key::public_key_text(&x, &y).map(|text| (id, text))
         });
         let Some((id, public_key)) = key else {
             skipped.push(handle);

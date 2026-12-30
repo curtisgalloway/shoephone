@@ -119,6 +119,20 @@ pub fn clean_error(text: &str) -> String {
     out
 }
 
+/// Longest path (in characters) the runner accepts, so a path shown to the
+/// approver is never cut.
+pub const MAX_PATH_CHARS: usize = 255;
+
+/// Characters that never belong in a path the agent controls: controls
+/// (C0 and C1) and the bidi and invisible formatting set, which can make one
+/// path read as another.
+pub fn is_hostile_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{61c}' | '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

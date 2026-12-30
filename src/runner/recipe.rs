@@ -34,6 +34,7 @@ use crate::runner::exec::{
     recipe_env_name_allowed, source_branch_ok, source_transport,
 };
 use crate::runner::schema::{self, Kind, RawVariable, Val};
+pub use crate::scope::args_digest;
 use crate::scope::{RecipeScope, clean};
 use crate::text::{plain_ascii, readable};
 
@@ -55,7 +56,6 @@ const MAX_CHOICES: usize = 64;
 /// Longest text read as a number. A safe number never needs more.
 const MAX_NUMBER_CHARS: usize = 32;
 
-const ARGS_HEADER: &[u8] = b"shoephone-recipe-args-v1\n";
 const DEFINITION_HEADER: &str = "shoephone-recipe-definition-v1\n";
 
 fn fail(category: &str, name: &str) -> Failure {
@@ -763,22 +763,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
-}
-
-/// The SHA-256 of a rendered argument list. The hashed text is the line
-/// `shoephone-recipe-args-v1`, then one line per argument:
-/// `<length in bytes>:<argument>` and a newline. The length makes the text
-/// unambiguous, so an argument that contains a newline cannot produce the
-/// text of two arguments.
-pub fn args_digest(args: &[String]) -> String {
-    let mut hash = Sha256::new();
-    hash.update(ARGS_HEADER);
-    for arg in args {
-        hash.update(format!("{}:", arg.len()).as_bytes());
-        hash.update(arg.as_bytes());
-        hash.update(b"\n");
-    }
-    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// 256 random bits as hex: the runner's own nonce for one recipe scope.
@@ -1958,5 +1942,10 @@ id = { max_len = 20, pattern = "[a-z]+", type = "string" }
             parse_params(&"a=b\n".repeat(MAX_PARAMS)).unwrap().len(),
             MAX_PARAMS
         );
+    }
+
+    #[test]
+    fn the_daemons_parameters_limit_is_the_runners() {
+        assert_eq!(crate::api::MAX_PARAMS_BYTES, MAX_PARAMS_BYTES);
     }
 }

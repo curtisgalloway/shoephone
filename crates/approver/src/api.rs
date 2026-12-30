@@ -678,7 +678,7 @@ pub enum JobScopeWire {
 /// approver's device sent. None of it is secret. The runner trusts none of
 /// it: it rebuilds the signed bytes from its own copy of the scope, with
 /// `nonce` as their last line, and checks the signature against a device key
-/// in its own configuration (`crate::runner::approval`).
+/// in its own configuration (`shoephone::runner::approval`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalWire {
     /// The daemon's nonce for the job: the last line of the signed bytes.

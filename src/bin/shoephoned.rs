@@ -34,7 +34,7 @@ use shoephone::ca::{OsEntropy, UserCa};
 use shoephone::config::Config;
 use shoephone::exit::{Status, VERSION};
 use shoephone::grant::Entropy;
-use shoephone::server::Daemon;
+use shoephone::server::{self, Daemon};
 use shoephone::store::{self, EnrollCode, Store};
 
 /// Set only by this repository's tests.
@@ -45,7 +45,7 @@ const ALLOW_TEST_HOOKS: &str = "SHOEPHONED_ALLOW_TEST_HOOKS";
 /// says otherwise.
 fn test_hooks_refusal() -> Option<Status> {
     let allowed = std::env::var_os(ALLOW_TEST_HOOKS).is_some_and(|v| v == "1");
-    if cfg!(feature = "test-hooks") && !allowed {
+    if (cfg!(feature = "test-hooks") || server::TEST_HOOKS) && !allowed {
         eprintln!(
             "shoephoned: this build has the test-hooks feature, which serves an approval \
              endpoint needing no security key; refusing to start. Build without --features \
