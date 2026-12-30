@@ -59,7 +59,9 @@ configuration this version accepts.
 ### run
 
 Startup: probe the sandbox (warnings on stderr), prune old logs, remove
-every job directory and plan copy an earlier run left behind, then act on
+every job directory and plan copy an earlier run left behind, say on stderr
+whether [Terraform approvals are checked](#checking-terraform-approvals)
+(`Terraform approval check: required` or `off`), then act on
 whatever `journal.json` left open, before the first poll:
 
 - a claimed apply, or one still `applying`, is reported `outcome_unknown`
@@ -270,8 +272,9 @@ tables. The
 digest is the definition digest an approver would sign for that recipe today.
 It covers the recipe's table and the contents of its program file, so it
 changes when either does. Exit 0 on success; 3 with a message on stderr when
-the config is missing or invalid, or a recipe's program is not a readable
-regular file. With recipes configured and no approver listed it still exits
+the config is missing or invalid, a recipe's program is not a readable
+regular file, or `[approval] terraform` is `required` with no approver
+listed (`run` refuses to start on the same file). With recipes configured and no approver listed it still exits
 0, because Terraform is served as usual, and warns on stderr that every
 recipe request will be refused (see [Approver keys](#approver-keys)).
 
@@ -335,7 +338,9 @@ starts with `-`. A result field is `{ pattern = "..." }`.
 Two more tables say whose approval of a recipe the runner accepts (see
 [Approver keys](#approver-keys)). `[approval]` has `rp_id`, `origins` (a
 list, at least one), `allow_synced_credentials` (default false) and
-`max_age_minutes` (default 15; 0 is refused). Each
+`max_age_minutes` (default 15; 0 is refused) and `terraform`, `"off"`
+(default) or `"required"` (see
+[Checking Terraform approvals](#checking-terraform-approvals)). Each
 `[approvers.<handle>]` has `credential_id` and `public_key`, both unpadded
 URL-safe base64, the key being the device's uncompressed P-256 point (65
 bytes). Refused at load: an approver with no `[approval]` table, an empty
@@ -343,7 +348,7 @@ bytes). Refused at load: an approver with no `[approval]` table, an empty
 slash, a key that is not a point on the P-256 curve (a mistyped key is
 caught here, not at the first approval), and one credential id listed
 twice. A
-trust or an apply reads neither table.
+trust or an apply reads neither table unless `terraform` is `required`.
 
 ## Approver keys
 
@@ -382,10 +387,14 @@ A runner that has recipes needs the keys:
    device and nothing else:
 
    ```toml
+   # fingerprint: 0123 4567 89ab cdef 0123 4567 89ab cdef (compare with the app)
    [approvers.1a2b3c4d]
    credential_id = "..."
    public_key = "..."
    ```
+
+   The comment is the first 16 bytes of the SHA-256 of the public key. The
+   app shows the same value for its own key: compare the two before pasting.
 
    The table's name is the device's handle, which `shoephoned devices` lists
    beside the device's name. Neither value is secret. A device whose key is
@@ -420,8 +429,9 @@ compromised before an export can have its own credential in that file, and
 an operator who pastes every table gives that key the power to approve any
 recipe. Step 4 is the check that exists today: a key that is not a device
 of yours never gets a confirming log line, and a table count that does not
-match the devices you hold is the sign. Nothing today shows a credential id
-or a key fingerprint on the device itself to compare before pasting.
+match the devices you hold is the sign. A device running the app also shows
+its key's fingerprint, to compare with the comment above the table; a
+hardware key shows nothing, so for one step 4 is the only check.
 
 Enrolling a new device does not make it an approver of recipes until its
 table is added here; forgetting a device at the daemon does not stop the
@@ -465,6 +475,54 @@ log (`job <id>: not run: ...`), not in what the daemon is told. One failure
 has its own category: when `nonce.json` cannot be read or written the job
 ends `recipe_failed` / `journal_unavailable`, also with nothing run,
 because that is a fault of the runner's storage and not of the approval.
+
+## Checking Terraform approvals
+
+By default the runner takes the daemon's word that a trust or an apply was
+approved. With `terraform = "required"` under `[approval]`, it installs no
+new trust and applies no plan without a signature, by a device listed in its
+own `[approvers]`, over exactly what it submitted. It then needs at least one
+approver: with none, neither `run` nor `check-config` accepts the file.
+
+**Turn it on in this order.** An older part anywhere fails every job closed.
+
+1. The app, to version 0.7.0 or later, on each approving device.
+2. The daemon.
+3. The runner.
+4. The approver tables ([Approver keys](#approver-keys)) and then
+   `terraform = "required"`; `shoephone-runner check-config`; restart.
+
+**What it protects against.** A daemon that is under someone else's control,
+or only broken, cannot get code trusted or a plan applied by saying it was
+approved, by handing over an approval of something else, of another job or
+of yesterday, or by handing one over twice.
+
+**What it does not.** It does not prove what the person was shown (see the
+limit under [Approver keys](#approver-keys): the web page is served by the
+daemon). And `terraform plan` runs with the project's credentials before
+anyone is asked to approve an apply, on code that is already trusted; the
+check guards what is trusted and what is applied, not the plan.
+
+**How.**
+
+- A trust: the runner draws a nonce, records it in
+  `projects/<name>/nonce.json` and puts it in the scope, which the device
+  then signs as `shoephone-trust-v2`. After the claim: the signature, the
+  age, the nonce marked used, and only then the new tree.
+- An apply: the signature is checked against the scope the runner computed
+  from its saved plan, then the age, then the plan's digest is added to
+  `projects/<name>/used-plans.json`, and only then does Terraform run. One
+  plan is applied at most once, whichever job or signature asks.
+- The signature, the relying party, the origin, user presence, synced
+  credentials and `max_age_minutes` are checked as for a recipe.
+
+A trust or an apply that fails the check ends `apply_failed`, category
+`approval_unverified`, with nothing trusted and nothing run; the reason is in
+the runner's log. That is also how a lost answer to the claim ends, and an
+older daemon. A record that cannot be read or written ends the job
+`journal_unavailable` (`plan_failed` when a trust's nonce could not be
+written, before anyone is asked). The daemon refuses the approval of such a
+job from a device with no ES256 key (`device_cannot_approve_recipes`).
 
 ## Recipe jobs
 
@@ -896,6 +954,12 @@ recipe tables still in place (`unknown field`), and each started, with the
 open window still open and the project's trust kept, once they were
 removed.
 
+A runner from before Terraform approvals were checked refuses
+`terraform` under `[approval]`: remove that line, and know that it then takes
+the daemon's word for a trust and an apply. With the check on, a daemon
+taken back to before it hands over no approval, so every trust and apply
+ends `approval_unverified`: turn the check off first if that is not wanted.
+
 - From the runner's configuration: every `[recipes.<name>]` table,
   `[approval]`, every `[approvers.<handle>]` table, and the top-level keys
   `max_running_recipes` and `git`.
@@ -982,6 +1046,10 @@ Under `state_dir/projects/<name>/`:
 - `trusted.json`: `{ digest, schema, modes }`, `modes` holding the archive
   header mode of each file of the trusted tree, which the digest covers.
 - `applied.json`: `{ manifest, status }`, status `applied` or `uncertain`.
+- `nonce.json` and `used-plans.json`: only with
+  [Terraform approvals checked](#checking-terraform-approvals). The first is
+  the nonce of the last trust submitted; the second lists the digest of
+  every plan an approval was spent on, and only grows. Do not delete it.
 - `journal.json`: `{ job, phase, result, kind, failure }`, phase `claimed`
   (written before the claim is sent; `kind` is `trust` or `apply`, or
   `recipe` in a recipe's own journal),

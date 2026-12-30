@@ -146,6 +146,12 @@ the plan summary and are `null` when there is none. Manifest values are never
 printed. `summary` is null for trust jobs; for an apply it appears once the
 runner has planned.
 
+A runner may be set to check the approval of a trust or an apply itself. If
+it cannot, the job is `apply_failed` with category `approval_unverified`
+(exit 101): nothing was trusted and nothing applied. Tell the person; filing
+again helps only if the cause was a lost answer. Its reason is in the
+runner's log.
+
 `trust` sends what `git archive` produces. It honors `export-ignore` and
 `export-subst` and archives submodules empty, so what is reviewed and run is
 the archived form, and modules that live in submodules are absent.
@@ -296,7 +302,7 @@ the rate cap and the cooldown with SSH requests and jobs.
 | 23 | cooldown or rate cap; stderr says until when | come back after that time |
 | 30 | permanent: unknown host, project or recipe, a malformed key, a manifest, archive or recipe parameter the runner or daemon refused | the request itself must change; stderr names the category |
 | 100 | `plan_failed`: the Terraform plan failed; nothing was applied. For `run`: the runner could not prepare the run; nobody was asked and nothing ran | read the category and the `error:` lines on stderr, fix the code or manifest, then file again (`runner_stopping`: the runner was being restarted; nothing is wrong with the job, file it again in a few minutes); for `run`, tell the person |
-| 101 | `apply_failed`: the apply started and failed; infrastructure may be partly changed. For `trust`, the runner could not install the change and the previous trust stands | check the real state; do not blindly file the same apply again |
+| 101 | `apply_failed`: the apply started and failed; infrastructure may be partly changed. For `trust`, the runner could not install the change and the previous trust stands. With category `approval_unverified`, nothing ran at all | check the real state; do not blindly file the same apply again |
 | 102 | `outcome_unknown`: the runner cannot say whether the apply took effect or the recipe's command ran, or the daemon no longer knows a job it had approved (it restarted) | check the real state before anything else; do not retry |
 | 103 | `recipe_failed`: a recipe's run was approved and did not end with exit status 0. The command exited nonzero, ran out of time or was ended by a signal, or the runner stopped the run before the command started; `category` says which | for a command that started, check the real state before filing again |
 
