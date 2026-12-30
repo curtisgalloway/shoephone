@@ -4045,6 +4045,7 @@ mod tests {
                 code: code.into(),
                 error: String::new(),
                 until: None,
+                now: None,
             },
         }
     }

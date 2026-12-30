@@ -49,6 +49,12 @@
 <body>
 <h1>shoephone</h1>
 
+<div id="signin" class="card hidden">
+  <p id="signintext">Sign in to see what is waiting.</p>
+  <div class="row"><button class="plain" id="signinbtn">Sign in with your security key</button></div>
+  <p class="status" id="signinstatus"></p>
+</div>
+
 <div id="pending" class="card hidden">
   <p class="scope" id="scope"></p>
   <p class="reason" id="reason"></p>
@@ -57,6 +63,7 @@
   <p class="code" id="match"></p>
   <dl class="kv">
     <dt>from</dt><dd id="requester"></dd>
+    <dt id="callerlabel" class="hidden">signed by</dt><dd id="caller" class="hidden"></dd>
     <dt>key</dt><dd id="fingerprint"></dd>
     <dt>principal</dt><dd id="principal"></dd>
     <dt>expires</dt><dd id="expires"></dd>
@@ -78,6 +85,7 @@
   <div id="jobbody"></div>
   <dl class="kv">
     <dt>from</dt><dd id="jobrequester"></dd>
+    <dt id="jobcallerlabel" class="hidden">signed by</dt><dd id="jobcaller" class="hidden"></dd>
     <dt>expires</dt><dd id="jobexpires"></dd>
   </dl>
   <div class="row">
@@ -104,7 +112,7 @@
 <details class="card" id="enroll">
   <summary>Enroll this security key</summary>
   <p class="muted">Run <code>shoephoned enroll --name &lt;device&gt;</code> at the failsafe host's console and enter the code it prints.</p>
-  <input id="code" placeholder="XXXX-XXXX" autocomplete="off" autocapitalize="characters">
+  <input id="code" placeholder="code from the console" autocomplete="off" autocapitalize="characters">
   <div class="row"><button class="plain" id="enrollbtn">Register key</button></div>
   <p class="status" id="enrollstatus"></p>
 </details>
@@ -120,8 +128,34 @@ const when = t => new Date(t * 1000).toLocaleTimeString([], {hour: '2-digit', mi
 async function api(path, body) {
   const r = await fetch(path, body === undefined ? {} : {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body)});
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || `${r.status}`);
+  if (!r.ok) {
+    // A read is refused as synced only for the session's own device. A post
+    // can be refused for the key just tapped, which ends no session.
+    if (r.status === 401 || (body === undefined && j.code === 'synced_credential')) signedOut();
+    throw new Error(j.error || `${r.status}`);
+  }
   return j;
+}
+
+// Only a daemon with sign-in on answers 401. What was on screen is taken off
+// it, so that nothing is approved from a view that can no longer be checked.
+// Null until the daemon has said which it is. That a session ended stays up
+// until the next sign-in, over every later poll.
+let signedIn = null;
+function signedOut() {
+  if (signedIn !== false) {
+    $('signintext').textContent = signedIn ? 'Your session has ended. Sign in again.' : 'Sign in to see what is waiting.';
+  }
+  signedIn = false;
+  current = null;
+  currentJob = null;
+  showJob(null);
+  $('pending').classList.toggle('hidden', true);
+  $('idle').classList.toggle('hidden', true);
+  $('windows').classList.toggle('hidden', true);
+  $('windowlist').replaceChildren();
+  $('ledger').replaceChildren();
+  $('signin').classList.toggle('hidden', false);
 }
 
 let current = null;
@@ -133,6 +167,9 @@ async function refresh() {
   let s;
   try { s = await api('/api/pending'); } catch (e) { $('idletext').textContent = 'Daemon unreachable: ' + e.message; return; }
   if (busy) return;
+  signedIn = true;
+  $('signin').classList.toggle('hidden', true);
+  $('signinstatus').textContent = '';
   current = s.pending;
   currentJob = s.job || null;
   $('pending').classList.toggle('hidden', !s.pending);
@@ -145,6 +182,7 @@ async function refresh() {
     $('reason').textContent = visible(p.reason);
     setLink($('context'), p.context);
     $('requester').textContent = visible(p.requester || '(unnamed)');
+    setCaller('', p.caller);
     $('fingerprint').textContent = p.fingerprint;
     $('principal').textContent = p.principal;
     $('expires').textContent = `request expires ${when(p.expires)}`;
@@ -167,7 +205,7 @@ async function refresh() {
       const li = document.createElement('li');
       const t = document.createElement('time'); t.textContent = when(e.at);
       const s = document.createElement('span');
-      s.textContent = visible(`${String(e.kind).replace(/_/g, ' ')} ${e.host}`) + (e.until ? ` until ${when(e.until)}` : '') + (e.serial ? ` #${e.serial}` : '');
+      s.textContent = visible(`${String(e.kind).replace(/_/g, ' ')} ${e.host}`) + (e.until ? ` until ${when(e.until)}` : '') + (e.serial ? ` #${e.serial}` : '') + (e.caller ? ` (signed by ${visible(e.caller)})` : '');
       li.append(t, s); return li;
     }));
   } catch (e) {}
@@ -211,6 +249,24 @@ $('decline').onclick = async () => {
   try { await api('/api/decline', {id: current.id}); $('status').textContent = 'Declined.'; }
   catch (e) { $('status').textContent = e.message; }
   finally { busy = false; setTimeout(refresh, 300); }
+};
+
+$('signinbtn').onclick = async () => {
+  $('signinbtn').disabled = true;
+  $('signinstatus').textContent = 'Touch your security key…';
+  try {
+    const r = await api('/api/signin/start', {});
+    const pk = r.options.publicKey;
+    pk.challenge = b64u.dec(pk.challenge);
+    (pk.allowCredentials || []).forEach(c => c.id = b64u.dec(c.id));
+    const cred = await navigator.credentials.get({publicKey: pk});
+    await api('/api/signin/finish', {sealed: r.sealed, credential: toCredentialJSON(cred)});
+    $('signinstatus').textContent = 'Signed in.';
+  } catch (e) {
+    $('signinstatus').textContent = 'Not signed in: ' + e.message;
+  }
+  $('signinbtn').disabled = false;
+  refresh();
 };
 
 // ---- Jobs: trust, apply and recipe ---------------------------------------
@@ -552,6 +608,13 @@ async function verifyJob(job) {
   return bytes;
 }
 
+// The caller's name, which the daemon verified, apart from what the request
+// says of its sender. Hidden when nothing signed it.
+function setCaller(card, name) {
+  for (const id of [card + 'callerlabel', card + 'caller']) $(id).classList.toggle('hidden', !name);
+  $(card + 'caller').textContent = name ? visible(name) : '';
+}
+
 // Only https links are offered; anything else would be agent-chosen script
 // or a local scheme.
 function setLink(a, url) {
@@ -823,6 +886,7 @@ function showJob(j) {
   $('jobmatch').textContent = visible(j.match_code);
   setLink($('jobcontext'), j.context);
   $('jobrequester').textContent = visible(j.requester || '(unnamed)');
+  setCaller('job', j.caller);
   $('jobexpires').textContent = `request expires ${when(j.expires)}`;
   $('jobstatus').textContent = '';
   $('jobapprove').textContent = labels ? labels.approve : 'Cannot approve here';

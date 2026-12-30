@@ -7,11 +7,16 @@ use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
+
+use ssh_key::rand_core::{OsRng, RngCore};
 
 use crate::grant::LedgerFacts;
 use crate::storage::{Storage, blob_name};
-use crate::store::{Device, EnrollCode, LedgerEntry, TrustRecord, parse_devices, unix};
+use crate::store::{
+    self, Announcement, Device, EnrollCode, LedgerEntry, Queued, TrustRecord, parse_devices, unix,
+};
 
 /// Why [`FileStorage::lock`] did not return a lock.
 #[derive(Debug)]
@@ -25,12 +30,16 @@ pub enum LockError {
 #[derive(Debug, Clone)]
 pub struct FileStorage {
     dir: PathBuf,
+    /// Held over every change to the announcement queue, for a file system
+    /// that has no lock to take. True once that has been said.
+    queue: Arc<Mutex<bool>>,
 }
 
 impl FileStorage {
     pub fn new(dir: &Path) -> Self {
         Self {
             dir: dir.to_path_buf(),
+            queue: Arc::default(),
         }
     }
 
@@ -60,25 +69,28 @@ impl FileStorage {
         }
     }
 
-    /// Remove the temp files of state and blob writes that a stop left
-    /// unfinished. Only for the holder of [`FileStorage::lock`]: another
-    /// daemon's write may be in progress.
+    /// Remove the temp files of state, blob, seal key and queue writes that
+    /// a stop left unfinished. Only for the holder of [`FileStorage::lock`]:
+    /// another daemon's write may be in progress. The console writes the
+    /// queue without that lock, so its temp files go only under the queue's
+    /// own, and stay where there is none to take.
     pub fn remove_temp_files(&self) -> Result<(), String> {
-        for (dir, prefix) in [(self.dir.clone(), "state."), (self.blobs_dir(), "")] {
-            let entries = match fs::read_dir(&dir) {
-                Ok(entries) => entries,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(format!("reading {}: {e}", dir.display())),
-            };
-            for entry in entries {
-                let entry = entry.map_err(|e| format!("reading {}: {e}", dir.display()))?;
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if name.starts_with(prefix) && name.contains("tmp.") {
-                    fs::remove_file(entry.path())
-                        .map_err(|e| format!("removing {}: {e}", entry.path().display()))?;
-                }
-            }
+        remove_files(&self.dir, |name| {
+            let seal = ["seal.key.", "seal.key.tmp.", "seal.tmp."]
+                .iter()
+                .any(|p| name.strip_prefix(p).is_some_and(is_pid));
+            seal || (name.starts_with("state.") && name.contains("tmp."))
+        })?;
+        remove_files(&self.blobs_dir(), |name| name.contains("tmp."))?;
+        let queue = |name: &str| name.strip_prefix("announcements.tmp.").is_some_and(is_pid);
+        // Looked for first, so that a start makes no lock file for nothing.
+        let left = fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| queue(&entry.file_name().to_string_lossy()));
+        if left && let Ok(_lock) = self.locked("announcements.lock") {
+            remove_files(&self.dir, queue)?;
         }
         Ok(())
     }
@@ -105,6 +117,14 @@ impl FileStorage {
 
     fn state_path(&self) -> PathBuf {
         self.dir.join("state.json")
+    }
+
+    fn seal_key_path(&self) -> PathBuf {
+        self.dir.join("seal.key")
+    }
+
+    fn announcements_path(&self) -> PathBuf {
+        self.dir.join("announcements.json")
     }
 
     fn blobs_dir(&self) -> PathBuf {
@@ -247,23 +267,12 @@ impl FileStorage {
     /// writes `devices.json` whole, and so does a running `serve`, from its
     /// own in-memory copy.
     pub fn forget_device(&self, handle: &str) -> Result<Option<usize>, String> {
-        let devices = self.load_devices()?;
-        let kept: Vec<Device> = devices
-            .iter()
-            .filter(|d| d.handle() != handle)
-            .cloned()
-            .collect();
-        if kept.len() == devices.len() {
-            return Ok(None);
-        }
-        let remaining = kept.len();
-        self.save_devices(&kept)?;
-        Ok(Some(remaining))
+        store::forget_device(self, handle, SystemTime::now())
     }
 
     pub fn save_devices(&self, devices: &[Device]) -> Result<(), String> {
         let json = serde_json::to_vec_pretty(devices).map_err(|e| e.to_string())?;
-        write_atomic(&self.devices_path(), &json)
+        write_atomic_durable(&self.devices_path(), &json)
     }
 
     pub fn load_trusted(&self) -> Result<Vec<TrustRecord>, String> {
@@ -287,6 +296,26 @@ impl FileStorage {
         write_atomic_private(&self.trusted_path(), &json)
     }
 
+    /// Take the lock file `name`, waiting for whoever holds it. Closing the
+    /// file releases it.
+    fn locked(&self, name: &str) -> Result<File, String> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let path = self.dir.join(name);
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|e| format!("opening {}: {e}", path.display()))?;
+        lock.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("securing {}: {e}", path.display()))?;
+        lock.lock()
+            .map_err(|e| format!("locking {}: {e}", path.display()))?;
+        Ok(lock)
+    }
+
     /// Read-modify-write `trusted.json` under an exclusive advisory lock on
     /// `trusted.lock`, so the daemon and `shoephoned untrust` cannot lose
     /// each other's change. `f` gets the records on disk and returns the
@@ -301,21 +330,7 @@ impl FileStorage {
         &self,
         f: impl FnOnce(Vec<TrustRecord>) -> (Option<Vec<TrustRecord>>, T),
     ) -> Result<T, String> {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let path = self.dir.join("trusted.lock");
-        let lock = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)
-            .map_err(|e| format!("opening {}: {e}", path.display()))?;
-        lock.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("securing {}: {e}", path.display()))?;
-        lock.lock()
-            .map_err(|e| format!("locking {}: {e}", path.display()))?;
-        // Closing the file on drop releases the lock.
+        let _lock = self.locked("trusted.lock")?;
         let (write, out) = f(self.load_trusted()?);
         if let Some(records) = write {
             self.save_trusted(&records)?;
@@ -349,6 +364,7 @@ impl FileStorage {
                 reason: None,
                 context: None,
                 category: None,
+                caller: None,
             };
             self.append_ledger(&[entry]).map_err(|e| {
                 format!(
@@ -370,6 +386,106 @@ impl FileStorage {
                 .collect();
             (Some(kept), Some(found))
         })
+    }
+
+    /// 32 random bytes in `seal.key`, mode 0600. It is written beside and
+    /// linked into place, so that it is never half there, and only
+    /// [`FileStorage::replace_seal_key`] replaces it.
+    pub fn load_or_create_seal_key(&self) -> Result<[u8; 32], String> {
+        let path = self.seal_key_path();
+        let read = || match fs::read(&path) {
+            Ok(bytes) => <[u8; 32]>::try_from(bytes)
+                .map(Some)
+                .map_err(|_| format!("{}: not 32 bytes", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("reading {}: {e}", path.display())),
+        };
+        if let Some(key) = read()? {
+            return Ok(key);
+        }
+        let mut key = [0u8; 32];
+        OsRng.fill_bytes(&mut key);
+        let beside = self.dir.join(format!("seal.key.{}", std::process::id()));
+        write_atomic_private(&beside, &key)?;
+        let linked = fs::hard_link(&beside, &path);
+        let _ = fs::remove_file(&beside);
+        match linked {
+            Ok(()) => Ok(key),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                read()?.ok_or_else(|| format!("{}: gone", path.display()))
+            }
+            Err(e) => Err(format!("creating {}: {e}", path.display())),
+        }
+    }
+
+    /// A new key in place of the old, so that nothing sealed before opens.
+    pub fn replace_seal_key(&self) -> Result<[u8; 32], String> {
+        let mut key = [0u8; 32];
+        OsRng.fill_bytes(&mut key);
+        write_atomic_durable(&self.seal_key_path(), &key)?;
+        Ok(key)
+    }
+
+    /// The queue, `Ok(Err(why))` if the file is there and cannot be parsed,
+    /// and `Err` if it cannot be read at all.
+    fn read_announcements(&self) -> Result<Result<Vec<Queued>, String>, String> {
+        let path = self.announcements_path();
+        match fs::read(&path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)
+                .map_err(|e| format!("parsing {}: {e}", path.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Ok(Vec::new())),
+            Err(e) => Err(format!("reading {}: {e}", path.display())),
+        }
+    }
+
+    pub fn load_announcements(&self) -> Result<Vec<Queued>, String> {
+        self.read_announcements()?
+    }
+
+    /// Change the queue under a lock of its own, which the console and the
+    /// daemon both take, so that neither writes over what the other added.
+    /// Where no lock can be had, as on a file system without locks, it goes
+    /// on without one, as the daemon does without its own.
+    /// `unparsable` says what to start from if the file cannot be parsed. A
+    /// file that cannot be read is left alone: it may hold what was never
+    /// sent.
+    fn update_announcements(
+        &self,
+        unparsable: impl FnOnce(String) -> Result<Vec<Queued>, String>,
+        f: impl FnOnce(&mut Vec<Queued>),
+    ) -> Result<(), String> {
+        let mut said = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        // A lock that is held is waited for, so an error is that there is
+        // none to have.
+        let _lock = self
+            .locked("announcements.lock")
+            .inspect_err(|e| {
+                if !std::mem::replace(&mut *said, true) {
+                    eprintln!("shoephoned: {e}; going on without the lock");
+                }
+            })
+            .ok();
+        let mut waiting = match self.read_announcements()? {
+            Ok(waiting) => waiting,
+            Err(why) => unparsable(why)?,
+        };
+        f(&mut waiting);
+        let json = serde_json::to_vec(&waiting).map_err(|e| e.to_string())?;
+        write_atomic_private(&self.announcements_path(), &json)
+    }
+
+    pub fn queue_announcement(&self, change: Announcement) -> Result<(), String> {
+        let id = OsRng.next_u64();
+        // What is new must get out, so a queue nobody can read is replaced.
+        let replace = |why| {
+            eprintln!("shoephoned: replacing the announcement queue: {why}");
+            Ok(Vec::new())
+        };
+        self.update_announcements(replace, |waiting| waiting.push(Queued { id, change }))
+    }
+
+    pub fn drop_announcements(&self, ids: &[u64]) -> Result<(), String> {
+        self.update_announcements(Err, |waiting| waiting.retain(|q| !ids.contains(&q.id)))
     }
 
     pub fn load_enroll_code(&self) -> Result<Option<EnrollCode>, String> {
@@ -631,6 +747,26 @@ impl Storage for FileStorage {
         Ok(names)
     }
 
+    fn load_or_create_seal_key(&self) -> Result<[u8; 32], String> {
+        self.load_or_create_seal_key()
+    }
+
+    fn replace_seal_key(&self) -> Result<[u8; 32], String> {
+        self.replace_seal_key()
+    }
+
+    fn queue_announcement(&self, announcement: Announcement) -> Result<(), String> {
+        self.queue_announcement(announcement)
+    }
+
+    fn load_announcements(&self) -> Result<Vec<Queued>, String> {
+        self.load_announcements()
+    }
+
+    fn drop_announcements(&self, ids: &[u64]) -> Result<(), String> {
+        self.drop_announcements(ids)
+    }
+
     fn load_enroll_code(&self) -> Result<Option<EnrollCode>, String> {
         Self::load_enroll_code(self)
     }
@@ -648,6 +784,28 @@ impl Storage for FileStorage {
     fn atomic(&self, f: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
         f()
     }
+}
+
+/// Whether `rest` of a temp file's name is the process id that ends it.
+fn is_pid(rest: &str) -> bool {
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Remove the files in `dir` that `leftover` names; a missing `dir` has none.
+fn remove_files(dir: &Path, leftover: impl Fn(&str) -> bool) -> Result<(), String> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("reading {}: {e}", dir.display())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("reading {}: {e}", dir.display()))?;
+        if leftover(&entry.file_name().to_string_lossy()) {
+            fs::remove_file(entry.path())
+                .map_err(|e| format!("removing {}: {e}", entry.path().display()))?;
+        }
+    }
+    Ok(())
 }
 
 /// Write through a per-process temp name and rename into place. Callers
@@ -695,8 +853,9 @@ fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 /// [`write_atomic_private`], and then sync the directory, so that a power cut
 /// cannot bring the old file back. An error can mean that the new file is in
-/// place but may not stay, so this is only for the state, whose caller
-/// removes the file after any error.
+/// place but may not stay, so a caller must not take one as nothing changed:
+/// the state's removes the file after any error, and the device list's says
+/// that it is uncertain.
 fn write_atomic_durable(path: &Path, bytes: &[u8]) -> Result<(), String> {
     write_atomic_private(path, bytes)?;
     let dir = path

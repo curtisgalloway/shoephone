@@ -5,10 +5,12 @@
 //! Plain HTTP, meant to sit behind a TLS-terminating reverse proxy on the
 //! failsafe host. Two audiences share one listener: the agent's machine
 //! (request, poll, issue, kill) and the approver's phone (pending, approve,
-//! decline, enroll, ledger). Nothing on the agent side is authenticated,
-//! by design: requests are rate-capped, certificates are only ever issued
-//! to the approved public key, and a kill or a decline from a stranger
-//! fails closed (it costs the requester a cooldown and opens nothing).
+//! decline, enroll, ledger). Who may use each route is the table in
+//! [`crate::access`]. With no `[callers]` table nothing on the agent side is
+//! authenticated, by design: requests are rate-capped, certificates are only
+//! ever issued to the approved public key, and a kill or a decline from a
+//! stranger fails closed (it costs the requester a cooldown and opens
+//! nothing). With one, the agent side takes only signed requests.
 //! Everything that opens a window goes through a WebAuthn assertion from
 //! an enrolled security key.
 //!
@@ -27,19 +29,23 @@
 //! underneath the ceremony is rejected there too.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
+use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::middleware;
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{MethodRouter, get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::Value;
 use webauthn_rs::prelude::*;
 
 use crate::VERSION;
+use crate::access::{Identity, ROUTES, Route, SIGNIN_PATHS, Signs, sign_in};
 use crate::api::*;
 use crate::attest::{AttestEvent, AttestScope, AttestState, Attests, AttestsSnapshot};
 use crate::ca::{self, UserCa};
@@ -52,10 +58,11 @@ use crate::job::{
     TrustedRevision,
 };
 use crate::notify::{Apns, Notifier, Push};
-use crate::runner_auth::{self, Keep, Verifier};
+use crate::request_auth::{Keep, Verifier};
 use crate::scope::{self, Action, ApplyScope, BaselineStatus, Counts, RecipeScope, TrustScope};
+use crate::signin::{self, SealKey, Session, UsedSignin, ct_eq};
 use crate::storage::Storage;
-use crate::store::{self, Device, EnrollCode, LedgerEntry, TrustRecord};
+use crate::store::{self, Announcement, Device, EnrollCode, LedgerEntry, TrustRecord};
 use crate::text::{
     MAX_FAILURE_ERROR_CHARS, MAX_FAILURE_ERRORS, MAX_PATH_CHARS, commit_id, is_hostile_char,
     plain_ascii, readable, subject,
@@ -78,6 +85,20 @@ pub struct Daemon {
     host: Arc<dyn Host>,
     notifier: Option<Notifier>,
     apns: Option<Apns>,
+    /// The runners' keys, to check a signature with no lock. It remembers no
+    /// nonce: `Inner` does.
+    runner_keys: Verifier,
+    /// The callers' keys, the same way; `None` with no `[callers]` table,
+    /// which is sign-in off.
+    caller_keys: Option<Verifier>,
+    /// What seals a sign-in in progress; there when the page can sign in.
+    seal: Option<SealKey>,
+    /// Set once the announcement queue has failed to load and that is
+    /// logged, so that the timer does not log it on every tick.
+    queue_error_logged: AtomicBool,
+    /// Announcements sent, by id: one the queue would not drop is not sent
+    /// again by this process.
+    announced: Mutex<HashSet<u64>>,
     inner: Mutex<Inner>,
 }
 
@@ -86,6 +107,9 @@ struct Inner {
     devices: Vec<Device>,
     approve: Option<ApproveCeremony>,
     enroll: Option<EnrollCeremony>,
+    /// The caller that signed the call in hand, when it filed, declined or
+    /// killed something, for the ledger lines of that.
+    actor: Option<String>,
     /// Set once a ledger append has failed. Sticky for the life of the
     /// process: `audited` refuses every further call while this is set,
     /// because "restart with a writable ledger" is the only way back to a
@@ -138,8 +162,11 @@ struct Inner {
     approvers: HashMap<u64, CredentialID>,
     /// What each project currently trusts; mirrors `trusted.json`.
     trusted: BTreeMap<String, TrustRecord>,
-    /// Checks the runners' signatures and remembers their nonces.
+    /// Remembers the runners' nonces.
     verifier: Verifier,
+    /// Remembers the callers' nonces, apart, so that neither kind can fill
+    /// the other's share or be taken for it.
+    caller_nonces: Verifier,
     /// What the requester said about itself, sanitized, by job id.
     job_meta: HashMap<u64, JobMeta>,
     /// What each runner says it can run, by runner name, as it last
@@ -161,6 +188,10 @@ struct Inner {
     /// only when it has changed. `None` until the first write, and after a
     /// failed one.
     saved: Option<SavedState>,
+    /// The web page's sessions.
+    sessions: Vec<Session>,
+    /// The sign-ins that opened one, until their seals expire.
+    signins: Vec<UsedSignin>,
 }
 
 #[cfg(test)]
@@ -172,6 +203,7 @@ impl Inner {
             devices: Vec::new(),
             approve: None,
             enroll: None,
+            actor: None,
             ledger_failed: None,
             persisted_next_id: 0,
             held: Vec::new(),
@@ -187,6 +219,9 @@ impl Inner {
             approvers: HashMap::new(),
             trusted: BTreeMap::new(),
             verifier: Verifier::new(BTreeMap::new()),
+            caller_nonces: Verifier::callers(BTreeMap::new()),
+            sessions: Vec::new(),
+            signins: Vec::new(),
             job_meta: HashMap::new(),
             catalogs: BTreeMap::new(),
             catalog_asked: BTreeMap::new(),
@@ -222,7 +257,7 @@ const STATE_VERSION: u32 = 1;
 /// Live Activity token of each window so its `end` push can still be sent,
 /// the jobs and attest requests with what is kept beside them, the runners'
 /// recipe catalogs, the WebAuthn ceremonies in progress, the certificates
-/// that may be handed out again, and the nonces of recent runner calls.
+/// that may be handed out again, and the nonces of recent signed calls.
 ///
 /// Each job's entry in a map is a value of its own, read one by one at a
 /// restart, so that one that cannot be read costs only that job. The file can
@@ -262,6 +297,47 @@ struct SavedState {
     certificates: Kept,
     #[serde(default)]
     nonces: Vec<Value>,
+    /// Left out when there is none, as before callers signed anything.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    caller_nonces: Vec<Value>,
+    /// The web page's sessions, and the sign-ins that opened one, each left
+    /// out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sessions: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    signins: Vec<Value>,
+}
+
+/// The ledger lines of what a caller can do: file, decline and kill.
+const BY_A_CALLER: &[&str] = &[
+    "requested",
+    "trust_requested",
+    "apply_requested",
+    "recipe_requested",
+    "attest_requested",
+    "declined",
+    "job_declined",
+    "attest_declined",
+    "killed",
+    "job_killed",
+];
+
+/// The nonces `verifier` holds that a restart must still refuse.
+fn saved_nonces(verifier: &Verifier) -> Vec<Value> {
+    verifier
+        .saved()
+        .iter()
+        .map(|n| serde_json::to_value(n).unwrap_or_default())
+        .collect()
+}
+
+/// A saved list, each entry as a value of its own, so that a restart reads
+/// each on its own.
+fn values<T: serde::Serialize>(of: &[T]) -> Vec<Value> {
+    of.iter()
+        // None of these fails to serialize; a null is dropped at a restart.
+        .map(|v| serde_json::to_value(v).unwrap_or_default())
+        .collect()
 }
 
 /// What is saved beside the jobs, by job id.
@@ -308,12 +384,10 @@ impl SavedState {
                 .as_ref()
                 .map(|c| serde_json::to_value(c).unwrap_or_default()),
             certificates: kept(&inner.issued),
-            nonces: inner
-                .verifier
-                .saved()
-                .iter()
-                .map(|n| serde_json::to_value(n).unwrap_or_default())
-                .collect(),
+            nonces: saved_nonces(&inner.verifier),
+            caller_nonces: saved_nonces(&inner.caller_nonces),
+            sessions: values(&inner.sessions),
+            signins: values(&inner.signins),
         }
     }
 
@@ -328,11 +402,14 @@ impl SavedState {
             && self.approvals == other.approvals
             && self.approvers == other.approvers
             && self.runs == other.runs
+            && self.sessions == other.sessions
+            && self.signins == other.signins
             && self.catalogs == other.catalogs
             && self.approve == other.approve
             && self.enroll == other.enroll
             && self.certificates == other.certificates
             && self.nonces == other.nonces
+            && self.caller_nonces == other.caller_nonces
     }
 
     /// The ids a restart asks the ledger about.
@@ -440,15 +517,22 @@ struct EnrollCeremony {
 pub struct Fail(StatusCode, ErrorReply);
 
 impl Fail {
-    fn new(status: StatusCode, code: &str, error: impl Into<String>) -> Self {
+    pub(crate) fn new(status: StatusCode, code: &str, error: impl Into<String>) -> Self {
         Fail(
             status,
             ErrorReply {
                 code: code.to_owned(),
                 error: error.into(),
                 until: None,
+                now: None,
             },
         )
+    }
+
+    /// With the daemon's Unix time, for a caller whose clock differs.
+    pub(crate) fn at_time(mut self, now: u64) -> Self {
+        self.1.now = Some(now);
+        self
     }
 
     fn internal(error: impl Into<String>) -> Self {
@@ -497,6 +581,7 @@ impl From<Refusal> for Fail {
                 code: code.to_owned(),
                 error: r.to_string(),
                 until: until.map(store::unix),
+                now: None,
             },
         )
     }
@@ -533,8 +618,13 @@ impl Daemon {
                 ));
             }
             if device.push_secret_sha256.is_none() {
+                let cannot = if config.callers.is_some() {
+                    "sign in with the phone app or register for notifications"
+                } else {
+                    "register for notifications"
+                };
                 host.log(&format!(
-                    "shoephoned: device {:?} has no push secret; it cannot register for notifications until it enrolls again",
+                    "shoephoned: device {:?} has no push secret; it cannot {cannot} until it enrolls again",
                     device.name
                 ));
             }
@@ -601,7 +691,31 @@ impl Daemon {
             );
             trusted.insert(record.project.clone(), record);
         }
-        let verifier = Verifier::new(config.runner_keys()?);
+        let runner_keys = Verifier::new(config.runner_keys()?);
+        let caller_keys = config.caller_keys()?.map(Verifier::callers);
+        // The used sign-ins are known to be complete only from a saved state
+        // that is taken up with every one of them read. Else a seal made
+        // before this start could open a second session, so no seal made
+        // before is taken: the key is replaced, or the daemon does not start.
+        let complete = saved.as_ref().is_some_and(|s| {
+            let readable = |v| <UsedSignin as serde::Deserialize>::deserialize(v).is_ok();
+            s.signins.iter().all(readable)
+        });
+        let seal = match caller_keys {
+            // Made here, so that no stranger's request is what writes it.
+            Some(_) if complete => Some(SealKey(storage.load_or_create_seal_key()?)),
+            Some(_) => Some(SealKey(storage.replace_seal_key().map_err(|e| {
+                format!(
+                    "the sign-in seal key cannot be replaced, so the daemon does not start: {e}"
+                )
+            })?)),
+            None => None,
+        };
+        if seal.is_some() {
+            host.log(
+                "shoephoned: [callers] is set: callers and runners must sign their requests, and the phone app and the web page must sign in",
+            );
+        }
         let notifier = config.notify.clone().map(Notifier::new);
         let apns = match config.apns.clone() {
             Some(c) => {
@@ -627,11 +741,17 @@ impl Daemon {
             host,
             notifier,
             apns,
+            runner_keys,
+            caller_keys,
+            seal,
+            queue_error_logged: AtomicBool::new(false),
+            announced: Mutex::default(),
             inner: Mutex::new(Inner {
                 grants,
                 devices,
                 approve: None,
                 enroll: None,
+                actor: None,
                 ledger_failed: None,
                 persisted_next_id: next_id,
                 held: Vec::new(),
@@ -646,7 +766,10 @@ impl Daemon {
                 approvals: HashMap::new(),
                 approvers: HashMap::new(),
                 trusted,
-                verifier,
+                verifier: Verifier::new(BTreeMap::new()),
+                caller_nonces: Verifier::callers(BTreeMap::new()),
+                sessions: Vec::new(),
+                signins: Vec::new(),
                 job_meta: HashMap::new(),
                 catalogs: BTreeMap::new(),
                 catalog_asked: BTreeMap::new(),
@@ -692,7 +815,9 @@ impl Daemon {
         let now = self.host.now();
         let pushes = self.drain_and_append(&mut inner, now);
         inner.held = pushes;
-        if restored || !inner.dead_blobs.is_empty() {
+        // With sign-in on, a state is written from the first start on: the
+        // next one replaces the seal key if it finds none.
+        if restored || !inner.dead_blobs.is_empty() || self.seal.is_some() {
             self.persist_state(&mut inner);
         }
         Ok(())
@@ -755,19 +880,29 @@ impl Daemon {
         self.restore_catalogs(inner, state.catalogs);
         self.restore_certificates(inner, state.certificates);
         self.restore_ceremonies(inner, state.approve, state.enroll);
-        let saved = state.nonces.len();
-        let nonces: Vec<_> = state
-            .nonces
-            .into_iter()
-            .filter_map(|n| serde_json::from_value(n).ok())
-            .collect();
-        let unreadable = saved - nonces.len();
-        let gone = unreadable + inner.verifier.restore(now, self.host.monotonic(), nonces);
-        if gone > 0 {
-            self.host.log(&format!(
-                "shoephoned: not restoring {gone} saved runner nonce(s): too old or unreadable"
-            ));
+        let monotonic = self.host.monotonic();
+        for (who, saved, cache) in [
+            ("runner", state.nonces, &mut inner.verifier),
+            ("caller", state.caller_nonces, &mut inner.caller_nonces),
+        ] {
+            let count = saved.len();
+            let nonces: Vec<_> = saved
+                .into_iter()
+                .filter_map(|n| serde_json::from_value(n).ok())
+                .collect();
+            let unreadable = count - nonces.len();
+            let gone = unreadable + cache.restore(now, monotonic, nonces);
+            if gone > 0 {
+                self.host.log(&format!(
+                    "shoephoned: not restoring {gone} saved {who} nonce(s): too old or unreadable"
+                ));
+            }
         }
+        // A session stands only while its device is enrolled.
+        inner.sessions = self.read_each("session", state.sessions);
+        let devices = &inner.devices;
+        inner.sessions.retain(|s| is_enrolled(devices, &s.device));
+        inner.signins = self.read_each("used sign-in", state.signins);
         // Drops what is kept beside a job that is no longer there.
         prune_jobs(inner, now);
 
@@ -798,6 +933,22 @@ impl Daemon {
                     ));
                     None
                 }
+            })
+            .collect()
+    }
+
+    /// The entries of a saved list, without the ones that cannot be read.
+    fn read_each<T: serde::de::DeserializeOwned>(&self, what: &str, saved: Vec<Value>) -> Vec<T> {
+        saved
+            .into_iter()
+            .filter_map(|value| {
+                let read = serde_json::from_value(value).ok();
+                if read.is_none() {
+                    self.host.log(&format!(
+                        "shoephoned: a saved {what} cannot be read; dropping it"
+                    ));
+                }
+                read
             })
             .collect()
     }
@@ -1088,6 +1239,51 @@ impl Daemon {
         &self.config
     }
 
+    /// The runner the configuration gives `job` to.
+    fn runner_for(&self, job: &Job) -> Option<&String> {
+        match job.kind {
+            JobKind::Recipe { .. } => self.config.recipes.get(&job.project).map(|r| &r.runner),
+            _ => self.config.projects.get(&job.project).map(|p| &p.runner),
+        }
+    }
+
+    pub(crate) fn now(&self) -> SystemTime {
+        self.host.now()
+    }
+
+    /// Whether sign-in is on: whether there is a `[callers]` table.
+    pub(crate) fn signs_callers(&self) -> bool {
+        self.caller_keys.is_some()
+    }
+
+    /// The keys that requests of one kind are checked against.
+    pub(crate) fn signer_keys(&self, signs: Signs) -> Option<&Verifier> {
+        match signs {
+            Signs::Runner => Some(&self.runner_keys),
+            Signs::Caller => self.caller_keys.as_ref(),
+        }
+    }
+
+    /// Remember the nonce of a request whose signature has verified. The
+    /// outer error is a failed storage commit, and the inner that the nonce
+    /// was already used. A state file that cannot be written does not refuse
+    /// the request: the write is tried again later.
+    pub(crate) fn record_nonce(
+        &self,
+        signs: Signs,
+        name: &str,
+        nonce: &str,
+        keep: Keep,
+    ) -> Result<Result<(), Refusal>, Fail> {
+        self.with(|inner| {
+            let cache = match signs {
+                Signs::Runner => &mut inner.verifier,
+                Signs::Caller => &mut inner.caller_nonces,
+            };
+            cache.record(self.host.now(), self.host.monotonic(), name, nonce, keep)
+        })
+    }
+
     pub fn device_names(&self) -> Vec<String> {
         self.inner
             .lock()
@@ -1212,6 +1408,61 @@ impl Daemon {
     pub fn reap_expired(&self) {
         // A failed commit is logged where it fails.
         let _ = self.with(|_| ());
+        self.announce();
+    }
+
+    /// Ledger and queue the removal of a device whose enrollment was
+    /// recorded and then failed.
+    fn record_removal(&self, inner: &mut Inner, name: &str, now: SystemTime) {
+        let change = Announcement::DeviceRemoved;
+        let line = LedgerEntry::device_change(change, name, now);
+        if let Err(e) = self.storage.append_ledger(&[line]) {
+            self.host.log(&format!("shoephoned: ledger: {e}"));
+            inner.ledger_failed = Some(e);
+        }
+        if let Err(e) = self.storage.queue_announcement(change) {
+            self.host.log(&format!("shoephoned: announcements: {e}"));
+        }
+    }
+
+    /// Send the device changes that wait to be announced: after an
+    /// enrollment, and on the timer for those made at the console, where
+    /// there is nothing to send with. Not at start, because a daemon is made
+    /// before there is anything to send with. They
+    /// are dropped only after the sender has them, so a stop between the two
+    /// sends them again rather than not at all.
+    fn announce(&self) {
+        // One run at a time, from the load to the drop: a second one would
+        // find the first one's alerts not yet with the sender and drop them.
+        // The daemon's own lock is not held while sending.
+        let mut announced = self.announced.lock().expect("announced lock");
+        let mut waiting = match self.storage.load_announcements() {
+            Ok(waiting) => waiting,
+            Err(e) => {
+                if !self.queue_error_logged.swap(true, Ordering::Relaxed) {
+                    self.host.log(&format!("shoephoned: announcements: {e}"));
+                }
+                return;
+            }
+        };
+        let sent: Vec<u64> = waiting.iter().map(|q| q.id).collect();
+        if sent.is_empty() {
+            return;
+        }
+        waiting.retain(|q| announced.insert(q.id));
+        let (targets, badge) = {
+            let mut inner = self.inner.lock().expect("daemon lock");
+            let now = self.host.now();
+            (push_targets(&inner), badge_count(&mut inner, now))
+        };
+        let pushes = waiting.iter().map(|q| push_for_device(q.change));
+        self.dispatch_pushes(pushes.collect(), targets, badge);
+        // All of them, so that one a drop failed for is tried again.
+        if let Err(e) = self.storage.drop_announcements(&sent)
+            && !waiting.is_empty()
+        {
+            self.host.log(&format!("shoephoned: announcements: {e}"));
+        }
     }
 
     /// Like [`Daemon::with`], but for calls that must refuse rather than
@@ -1348,13 +1599,19 @@ impl Daemon {
         let events = inner.grants.take_events();
         let job_events = inner.jobs.take_events();
         let attest_events = inner.attests.take_events();
+        let actor = inner.actor.take();
         if !events.is_empty() || !job_events.is_empty() || !attest_events.is_empty() {
-            let entries: Vec<LedgerEntry> = events
+            let mut entries: Vec<LedgerEntry> = events
                 .iter()
                 .map(LedgerEntry::from)
                 .chain(job_events.iter().map(LedgerEntry::from))
                 .chain(attest_events.iter().map(LedgerEntry::from))
                 .collect();
+            for entry in &mut entries {
+                if BY_A_CALLER.contains(&entry.kind.as_str()) {
+                    entry.caller.clone_from(&actor);
+                }
+            }
             if let Err(e) = self.storage.append_ledger(&entries) {
                 self.host.log(&format!("shoephoned: ledger: {e}"));
                 inner.ledger_failed = Some(e);
@@ -1398,6 +1655,7 @@ impl Daemon {
             for p in &pushes {
                 for (t, kinds) in &targets {
                     if let Some(kinds) = kinds
+                        && !p.is_for_everyone()
                         && !kinds.iter().any(|k| k == p.kind())
                     {
                         continue;
@@ -1435,75 +1693,69 @@ impl Daemon {
         }
     }
 
+    /// The router, one route for each entry of [`ROUTES`].
     pub fn router(self: Arc<Self>) -> Router {
-        let router = Router::new()
-            .route("/", get(page))
-            .route("/api/status", get(status))
-            .route("/api/request", post(request))
-            .route("/api/request/{id}", get(poll))
-            .route("/api/issue", post(issue))
-            .route(
-                "/api/trust",
-                post(trust).layer(DefaultBodyLimit::max(TRUST_BODY_LIMIT)),
-            )
-            .route(
-                "/api/apply",
-                post(apply).layer(DefaultBodyLimit::max(APPLY_BODY_LIMIT)),
-            )
-            .route(
-                "/api/run",
-                post(run).layer(DefaultBodyLimit::max(RUN_BODY_LIMIT)),
-            )
-            .route("/api/recipes", get(recipes))
-            .route("/api/job/{id}", get(job))
-            .route("/api/attest", post(attest))
-            .route("/api/attest/{id}", get(attest_poll))
-            .route("/api/runner/poll", post(runner_poll))
-            .route("/api/runner/archive/{id}", get(runner_archive))
-            .route(
-                "/api/runner/submit",
-                post(runner_submit).layer(DefaultBodyLimit::max(SUBMIT_BODY_LIMIT)),
-            )
-            .route(
-                "/api/runner/recipes",
-                post(runner_recipes).layer(DefaultBodyLimit::max(CATALOG_BODY_LIMIT)),
-            )
-            .route("/api/runner/refuse", post(runner_refuse))
-            .route("/api/runner/claim", post(runner_claim))
-            .route("/api/runner/finish", post(runner_finish))
-            .route("/api/kill", post(kill))
-            .route("/api/pending", get(pending))
-            .route("/api/approve/start", post(approve_start))
-            .route("/api/approve/finish", post(approve_finish))
-            .route("/api/decline", post(decline))
-            .route("/api/enroll/start", post(enroll_start))
-            .route("/api/enroll/finish", post(enroll_finish))
-            .route("/api/push/register", post(push_register))
-            .route("/api/push/activity", post(push_activity))
-            .route("/api/ledger", get(ledger));
-        #[cfg(feature = "test-hooks")]
-        let router = router
-            .route("/api/test/approve", post(test_approve))
-            .route("/api/test/approve_job", post(test_approve_job));
+        let mut router = Router::new();
+        for route in ROUTES {
+            // Without sign-in there is nothing to sign in to, and the path
+            // answers as any other that does not exist.
+            if route.path.starts_with(SIGNIN_PATHS) && self.seal.is_none() {
+                continue;
+            }
+            let checked = middleware::from_fn_with_state((self.clone(), route), sign_in);
+            let mut routed = handler(route).route_layer(checked);
+            // Outside the sign-in, so that it reads under the same limit.
+            if route.method == Method::POST {
+                routed = routed.route_layer(DefaultBodyLimit::max(route.body_limit));
+            }
+            router = router.route(route.path, routed);
+        }
         router.with_state(self)
     }
 }
 
-/// Request body limit for `trust`: the archive's base64 form plus JSON.
-const TRUST_BODY_LIMIT: usize = MAX_ARCHIVE_BYTES / 3 * 4 + 4 * 1024 + 4;
-
-/// Request body limit for `apply`: a manifest of 64 KiB can double in size
-/// once JSON-escaped, so leave room for that and the other fields.
-const APPLY_BODY_LIMIT: usize = MAX_MANIFEST_BYTES * 2 + 16 * 1024;
-
-/// Request body limit for `run`: one byte of parameters text can take six
-/// in JSON (a control character written `\u0001`), plus the other fields.
-/// So a parameters text within [`MAX_PARAMS_BYTES`] is never refused for
-/// how its sender escaped it.
-const RUN_BODY_LIMIT: usize = MAX_PARAMS_BYTES * 6 + 16 * 1024;
-
-/// Request body limit for a runner's catalog upload.
-const CATALOG_BODY_LIMIT: usize = 1024 * 1024;
+/// The handler of `route`. A route in the table with no arm here stops the
+/// daemon as it starts.
+fn handler(route: &Route) -> MethodRouter<Arc<Daemon>> {
+    match route.path {
+        "/" => get(page),
+        "/api/status" => get(status),
+        "/api/request" => post(request),
+        "/api/request/{id}" => get(poll),
+        "/api/issue" => post(issue),
+        "/api/trust" => post(trust),
+        "/api/apply" => post(apply),
+        "/api/run" => post(run),
+        "/api/recipes" => get(recipes),
+        "/api/job/{id}" => get(job),
+        "/api/attest" => post(attest),
+        "/api/attest/{id}" => get(attest_poll),
+        "/api/runner/poll" => post(runner_poll),
+        "/api/runner/archive/{id}" => get(runner_archive),
+        "/api/runner/submit" => post(runner_submit),
+        "/api/runner/recipes" => post(runner_recipes),
+        "/api/runner/refuse" => post(runner_refuse),
+        "/api/runner/claim" => post(runner_claim),
+        "/api/runner/finish" => post(runner_finish),
+        "/api/kill" => post(kill),
+        "/api/pending" => get(pending),
+        "/api/approve/start" => post(approve_start),
+        "/api/approve/finish" => post(approve_finish),
+        "/api/decline" => post(decline),
+        "/api/enroll/start" => post(enroll_start),
+        "/api/enroll/finish" => post(enroll_finish),
+        "/api/push/register" => post(push_register),
+        "/api/push/activity" => post(push_activity),
+        "/api/ledger" => get(ledger),
+        "/api/signin/start" => post(signin_start),
+        "/api/signin/finish" => post(signin_finish),
+        #[cfg(feature = "test-hooks")]
+        "/api/test/approve" => post(test_approve),
+        #[cfg(feature = "test-hooks")]
+        "/api/test/approve_job" => post(test_approve_job),
+        other => unreachable!("route {other} has no handler"),
+    }
+}
 
 type App = State<Arc<Daemon>>;
 
@@ -1541,6 +1793,14 @@ fn reap_activities(inner: &mut Inner, now: SystemTime) -> Vec<ActivityToken> {
     gone.iter()
         .filter_map(|id| inner.activities.remove(id))
         .collect()
+}
+
+/// What the phone is told of a change to the enrolled devices.
+fn push_for_device(change: Announcement) -> Push {
+    match change {
+        Announcement::DeviceAdded => Push::DeviceAdded,
+        Announcement::DeviceRemoved => Push::DeviceRemoved,
+    }
 }
 
 /// Every ledger event becomes a push; the device, not the daemon, keeps the
@@ -1617,6 +1877,261 @@ fn push_for_attest(event: &AttestEvent) -> Push {
     }
 }
 
+/// What the access middleware asks of the daemon about a device or a page.
+impl Daemon {
+    /// Whether the phone's two headers name an enrolled device and hold its
+    /// secret. Reads only; nothing is written or logged either way.
+    pub(crate) fn device_by_headers(
+        &self,
+        id: Option<&str>,
+        secret: Option<&str>,
+    ) -> Result<String, Fail> {
+        let refuse =
+            |code: &str, why: &str| Fail::new(StatusCode::UNAUTHORIZED, code, why.to_owned());
+        let reenroll = || refuse("reenroll_required", "this device has to be enrolled again");
+        let (id, secret) = match (id, secret) {
+            (Some(id), Some(secret)) => (id, secret),
+            (Some(_), None) => return Err(reenroll()),
+            (None, _) => return Err(refuse("bad_secret", "wrong device secret")),
+        };
+        let bytes = URL_SAFE_NO_PAD.decode(id).map_err(|_| reenroll())?;
+        let inner = self.inner.lock().expect("daemon lock");
+        let theirs = |device: &Device| {
+            check_push_secret(device.push_secret_sha256.as_deref(), secret).map_err(
+                |_| match device.push_secret_sha256 {
+                    Some(_) => refuse("bad_secret", "wrong device secret"),
+                    None => reenroll(),
+                },
+            )
+        };
+        self.usable_device(&inner.devices, &bytes, reenroll, theirs)?;
+        Ok(id.to_owned())
+    }
+
+    /// The enrolled device with this credential id, once `proof` shows the
+    /// request is from it. A synced credential enrolled while the
+    /// configuration took them is refused once it no longer does.
+    fn usable_device<'a>(
+        &self,
+        devices: &'a [Device],
+        id: &[u8],
+        unknown: impl FnOnce() -> Fail,
+        proof: impl FnOnce(&Device) -> Result<(), Fail>,
+    ) -> Result<&'a Device, Fail> {
+        let device = devices
+            .iter()
+            .find(|d| AsRef::<[u8]>::as_ref(d.key.cred_id()) == id)
+            .ok_or_else(unknown)?;
+        proof(device)?;
+        let cred = webauthn_rs::prelude::Credential::from(device.key.clone());
+        refuse_synced(
+            cred.backup_eligible,
+            cred.backup_state,
+            self.config.allow_synced_credentials,
+        )?;
+        Ok(device)
+    }
+
+    /// The device whose session `cookie` opens, while it is enrolled.
+    pub(crate) fn device_by_cookie(&self, cookie: &str) -> Result<String, Fail> {
+        let now = self.host.now();
+        let inner = self.inner.lock().expect("daemon lock");
+        let ended = || {
+            Fail::new(
+                StatusCode::UNAUTHORIZED,
+                "session_ended",
+                "the session has ended; sign in again",
+            )
+        };
+        let session = signin::session(&inner.sessions, cookie, now).ok_or_else(ended)?;
+        let id: &[u8] = session.device.as_ref();
+        // The session is the proof: it was opened by the device's key.
+        self.usable_device(&inner.devices, id, ended, |_| Ok(()))?;
+        Ok(URL_SAFE_NO_PAD.encode(id))
+    }
+
+    /// Whether the page's cookie is a `__Host-` one, sent over https only.
+    pub(crate) fn secure_cookie(&self) -> bool {
+        self.config.rp_origin.starts_with("https://")
+    }
+
+    /// Refuse what another site's page could have made the browser send: a
+    /// `POST` that is not JSON, or an `Origin` that is not the page's.
+    pub(crate) fn same_site(&self, method: &Method, headers: &HeaderMap) -> Result<(), Fail> {
+        let ours = Url::parse(&self.config.rp_origin)
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_default();
+        if headers
+            .get_all(header::ORIGIN)
+            .iter()
+            .any(|origin| origin.as_bytes() != ours.as_bytes())
+        {
+            return Err(Fail::new(
+                StatusCode::FORBIDDEN,
+                "bad_origin",
+                "the request is from another site",
+            ));
+        }
+        let json = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
+        if *method == Method::POST && !json {
+            return Err(Fail::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "bad_content_type",
+                "the request must be application/json",
+            ));
+        }
+        Ok(())
+    }
+
+    fn seal(&self) -> Result<&SealKey, Fail> {
+        self.seal
+            .as_ref()
+            .ok_or_else(|| Fail::internal("there is no sign-in without [callers]"))
+    }
+}
+
+/// Offer the page a challenge. It keeps nothing: what the finish needs comes
+/// back in `sealed`.
+async fn signin_start(State(d): App) -> Reply<serde_json::Value> {
+    let now = d.host.now();
+    let mut bytes = [0u8; 32];
+    ca::OsEntropy.fill(&mut bytes);
+    let nonce: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let devices = d.inner.lock().expect("daemon lock").devices.clone();
+    if devices.is_empty() {
+        return Err(Fail::new(
+            StatusCode::PRECONDITION_FAILED,
+            "no_devices",
+            "no device is enrolled",
+        ));
+    }
+    let (options, _) = d
+        .start_authentication(&devices, &signin::challenge(&nonce))
+        .map_err(Fail::internal)?;
+    let sealed = d.seal()?.seal(&nonce, store::unix(now + CEREMONY_TTL));
+    Ok(Json(
+        serde_json::json!({ "options": options, "sealed": sealed }),
+    ))
+}
+
+#[derive(serde::Deserialize)]
+struct SigninFinish {
+    sealed: String,
+    credential: PublicKeyCredential,
+}
+
+/// Verify the key's signature over the sealed nonce and open a session.
+/// Nothing is written until the signature has been verified.
+async fn signin_finish(State(d): App, Json(body): Json<SigninFinish>) -> Result<Response, Fail> {
+    let now = d.host.now();
+    let sealed = d.seal()?.open(&body.sealed).ok_or_else(|| {
+        Fail::new(
+            StatusCode::FORBIDDEN,
+            "bad_signin",
+            "this sign-in was not started here; start again",
+        )
+    })?;
+    if sealed.expires <= store::unix(now) {
+        return Err(Fail::new(
+            StatusCode::GONE,
+            "signin_expired",
+            "the sign-in took too long; start again",
+        ));
+    }
+    let used = || {
+        Fail::new(
+            StatusCode::CONFLICT,
+            "signin_used",
+            "this sign-in was already used; start again",
+        )
+    };
+    let devices = {
+        let inner = d.inner.lock().expect("daemon lock");
+        if inner.signins.iter().any(|s| s.nonce == sealed.nonce) {
+            return Err(used());
+        }
+        inner.devices.clone()
+    };
+    let rejected = |why: String| Fail::new(StatusCode::FORBIDDEN, "assertion_rejected", why);
+    let (_, auth) = d
+        .start_authentication(&devices, &signin::challenge(&sealed.nonce))
+        .map_err(rejected)?;
+    let result = d
+        .webauthn
+        .finish_securitykey_authentication(&body.credential, &auth)
+        .map_err(|e| rejected(e.to_string()))?;
+    refuse_synced(
+        result.backup_eligible(),
+        result.backup_state(),
+        d.config.allow_synced_credentials,
+    )?;
+    let mut bytes = [0u8; 32];
+    ca::OsEntropy.fill(&mut bytes);
+    let cookie = URL_SAFE_NO_PAD.encode(bytes);
+    let ends = now + signin::SESSION_TTL;
+    d.with(|inner| {
+        // Again, under the lock that records it.
+        inner.signins.retain(|s| store::unix(now) < s.expires);
+        if inner.signins.iter().any(|s| s.nonce == sealed.nonce) {
+            return Err(used());
+        }
+        if inner.signins.len() >= signin::MAX_SIGNINS {
+            return Err(Fail::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_signins",
+                "too many sign-ins at once; try again in a few minutes",
+            ));
+        }
+        let device = inner
+            .devices
+            .iter_mut()
+            .find(|x| x.key.cred_id() == result.cred_id())
+            .ok_or_else(|| {
+                Fail::new(
+                    StatusCode::FORBIDDEN,
+                    "unknown_device",
+                    "credential is not enrolled",
+                )
+            })?;
+        if device.key.update_credential(&result) == Some(true) {
+            d.storage
+                .save_devices(&inner.devices)
+                .map_err(Fail::internal)?;
+        }
+        let before = inner.sessions.clone();
+        inner.signins.push(UsedSignin {
+            nonce: sealed.nonce.clone(),
+            expires: sealed.expires,
+        });
+        signin::add_session(
+            &mut inner.sessions,
+            Session {
+                cookie_sha256: store::sha256_hex(&cookie),
+                device: result.cred_id().clone(),
+                ends,
+            },
+        );
+        // Nobody is signed in by a session that a restart would forget was
+        // ever signed for.
+        if !d.persist_state(inner) {
+            inner.sessions = before;
+            inner.signins.pop();
+            return Err(Daemon::state_unavailable());
+        }
+        Ok(())
+    })??;
+    let cookie = signin::set_cookie(d.secure_cookie(), &cookie);
+    Ok((
+        [(header::SET_COOKIE, cookie)],
+        Json(serde_json::json!({ "ends_at": store::unix(ends) })),
+    )
+        .into_response())
+}
+
 /// Each device's push token with the kinds it asked for; `None` means all.
 fn push_targets(inner: &Inner) -> Vec<(String, Option<Vec<String>>)> {
     inner
@@ -1644,6 +2159,7 @@ fn window_views(inner: &mut Inner, now: SystemTime) -> Vec<WindowView> {
 
 fn pending_view(p: &Pending, ttl: Duration) -> PendingView {
     PendingView {
+        caller: p.caller.clone(),
         id: p.id,
         host: p.scope.host.clone(),
         principal: p.scope.principal.clone(),
@@ -1753,8 +2269,14 @@ fn settle_lapsed(inner: &mut Inner, now: SystemTime, policy: &Policy) {
     inner.attests.tick(now, inner.grants.gate_mut(), policy);
 }
 
-async fn page() -> Html<&'static str> {
-    Html(PAGE)
+/// The page, which no other page may frame: a frame laid over a signed-in
+/// one could turn the approver's clicks into End or Decline.
+async fn page() -> ([(header::HeaderName, &'static str); 2], Html<&'static str>) {
+    let unframed = [
+        (header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'"),
+        (header::X_FRAME_OPTIONS, "DENY"),
+    ];
+    (unframed, Html(PAGE))
 }
 
 async fn status(State(d): App) -> Reply<StatusReply> {
@@ -1783,7 +2305,11 @@ async fn status(State(d): App) -> Reply<StatusReply> {
     }))
 }
 
-async fn request(State(d): App, Json(body): Json<RequestBody>) -> Reply<RequestReply> {
+async fn request(
+    State(d): App,
+    Extension(by): Extension<Identity>,
+    Json(body): Json<RequestBody>,
+) -> Reply<RequestReply> {
     let key = ca::canonical_public_key(&body.public_key)
         .map_err(|e| Fail::new(StatusCode::BAD_REQUEST, "bad_key", e.to_string()))?;
     let wanted = body
@@ -1795,7 +2321,7 @@ async fn request(State(d): App, Json(body): Json<RequestBody>) -> Reply<RequestR
     let p = d.audited(|inner| {
         settle_lapsed(inner, now, &policy);
         let mut entropy = ca::OsEntropy;
-        inner
+        let p = inner
             .grants
             .request(
                 now,
@@ -1807,7 +2333,12 @@ async fn request(State(d): App, Json(body): Json<RequestBody>) -> Reply<RequestR
                 body.context.as_deref(),
                 wanted,
             )
-            .map_err(Fail::from)
+            .map_err(Fail::from)?;
+        if let Some(caller) = by.caller() {
+            inner.grants.set_caller(p.id, caller);
+            inner.actor = Some(caller.to_owned());
+        }
+        Ok(p)
     })?;
     Ok(Json(RequestReply {
         id: p.id,
@@ -1936,11 +2467,16 @@ fn prune_issued_cache(inner: &mut Inner, now: SystemTime) {
     inner.issued.retain(|id, _| live.contains(id));
 }
 
-async fn kill(State(d): App, Json(body): Json<KillBody>) -> Reply<serde_json::Value> {
+async fn kill(
+    State(d): App,
+    Extension(by): Extension<Identity>,
+    Json(body): Json<KillBody>,
+) -> Reply<serde_json::Value> {
     let now = d.host.now();
     match (body.host, body.project) {
         (Some(host), None) => {
             d.with(|inner| {
+                inner.actor = by.caller().map(str::to_owned);
                 inner.grants.kill(now, &host)?;
                 // A ceremony for the request that kill just declined is stale.
                 if inner.grants.pending(now).is_none() {
@@ -1953,6 +2489,7 @@ async fn kill(State(d): App, Json(body): Json<KillBody>) -> Reply<serde_json::Va
         (None, Some(project)) => {
             let policy = d.config.policy();
             d.with(|inner| {
+                inner.actor = by.caller().map(str::to_owned);
                 inner
                     .jobs
                     .kill(now, inner.grants.gate_mut(), &policy, &project)
@@ -1998,6 +2535,7 @@ fn file_job(
     reason: &str,
     requester: &str,
     context: Option<&str>,
+    by: &Identity,
     check: impl FnOnce(&Inner, &Policy) -> Result<(), Fail>,
 ) -> Result<(Job, u64), Fail> {
     let now = d.host.now();
@@ -2043,6 +2581,10 @@ fn file_job(
             inner.archives.insert(id);
         }
         inner.job_meta.insert(id, meta);
+        if let Some(caller) = by.caller() {
+            inner.jobs.set_caller(id, caller);
+            inner.actor = Some(caller.to_owned());
+        }
         let expires = store::unix(job.created + policy.plan_timeout);
         Ok((job, expires))
     })
@@ -2070,6 +2612,8 @@ fn prune_jobs(inner: &mut Inner, now: SystemTime) {
         .approve
         .take_if(|c| c.over.started + CEREMONY_TTL <= now);
     inner.enroll.take_if(|c| c.started + CEREMONY_TTL <= now);
+    inner.sessions.retain(|s| now < s.ends);
+    inner.signins.retain(|s| store::unix(now) < s.expires);
     let ids: HashSet<u64> = inner
         .archives
         .iter()
@@ -2181,7 +2725,11 @@ fn precheck_job(d: &Daemon, project: &str) -> Result<(), Fail> {
     })
 }
 
-async fn trust(State(d): App, Json(body): Json<TrustBody>) -> Reply<JobReply> {
+async fn trust(
+    State(d): App,
+    Extension(by): Extension<Identity>,
+    Json(body): Json<TrustBody>,
+) -> Reply<JobReply> {
     precheck_job(&d, &body.project)?;
     // Bound the work before doing any of it: base64 grows data by 4/3.
     if body.archive.len() > MAX_ARCHIVE_BYTES.div_ceil(3) * 4 {
@@ -2204,6 +2752,7 @@ async fn trust(State(d): App, Json(body): Json<TrustBody>) -> Reply<JobReply> {
         &body.reason,
         &body.requester,
         body.context.as_deref(),
+        &by,
         |_, _| Ok(()),
     )?;
     Ok(Json(JobReply {
@@ -2213,7 +2762,11 @@ async fn trust(State(d): App, Json(body): Json<TrustBody>) -> Reply<JobReply> {
     }))
 }
 
-async fn apply(State(d): App, Json(body): Json<ApplyBody>) -> Reply<JobReply> {
+async fn apply(
+    State(d): App,
+    Extension(by): Extension<Identity>,
+    Json(body): Json<ApplyBody>,
+) -> Reply<JobReply> {
     precheck_job(&d, &body.project)?;
     if body.manifest.len() > MAX_MANIFEST_BYTES {
         return Err(too_large("manifest_too_large", "the manifest"));
@@ -2229,6 +2782,7 @@ async fn apply(State(d): App, Json(body): Json<ApplyBody>) -> Reply<JobReply> {
         &body.reason,
         &body.requester,
         body.context.as_deref(),
+        &by,
         |_, _| Ok(()),
     )?;
     Ok(Json(JobReply {
@@ -2278,13 +2832,18 @@ fn timeout_fits(timeout_minutes: u32, policy: &Policy) -> bool {
     Duration::from_secs(u64::from(timeout_minutes) * 60) < policy.claim_ttl
 }
 
-/// `POST /api/run`: ask for one run of a named recipe. Unauthenticated like
-/// `trust` and `apply`: it shares the gate, the body is bounded, and
-/// nothing runs without the approver's signature. Refused before anything
-/// is queued, ledgered or pushed: an unknown or unavailable recipe, then
-/// whatever admission and the gate refuse, then an oversized parameters
-/// text. The daemon does not read the parameters; the runner checks them.
-async fn run(State(d): App, Json(body): Json<RunBody>) -> Reply<JobReply> {
+/// `POST /api/run`: ask for one run of a named recipe. Without a
+/// `[callers]` table it is unauthenticated, like `trust` and `apply`: it
+/// shares the gate, the body is bounded, and nothing runs without the
+/// approver's signature. Refused before anything is queued, ledgered or
+/// pushed: an unknown or unavailable recipe, then whatever admission and
+/// the gate refuse, then an oversized parameters text. The daemon does not
+/// read the parameters; the runner checks them.
+async fn run(
+    State(d): App,
+    Extension(by): Extension<Identity>,
+    Json(body): Json<RunBody>,
+) -> Reply<JobReply> {
     let (now, policy) = (d.host.now(), d.config.policy());
     d.audited(|inner| {
         recipe_entry(&d, inner, &policy, &body.recipe)?;
@@ -2309,6 +2868,7 @@ async fn run(State(d): App, Json(body): Json<RunBody>) -> Reply<JobReply> {
         &body.reason,
         &body.requester,
         body.context.as_deref(),
+        &by,
         // Checked again where the job is filed: a catalog upload between
         // the check above and here may have unlisted the recipe.
         |inner, policy| recipe_entry(&d, inner, policy, &recipe).map(|_| ()),
@@ -2320,10 +2880,11 @@ async fn run(State(d): App, Json(body): Json<RunBody>) -> Reply<JobReply> {
     }))
 }
 
-/// `GET /api/recipes`: what an agent may ask for now. Unauthenticated and
-/// read-only. Built from the configuration and the runners' catalogs:
-/// names, descriptions, parameter declarations, digests. A catalog has no
-/// field for a secret's name or value, so none can appear here.
+/// `GET /api/recipes`: what an agent may ask for now. Read-only, and
+/// without a `[callers]` table unauthenticated. Built from the
+/// configuration and the runners' catalogs: names, descriptions, parameter
+/// declarations, digests. A catalog has no field for a secret's name or
+/// value, so none can appear here.
 async fn recipes(State(d): App) -> Reply<RecipesReply> {
     let policy = d.config.policy();
     let recipes = d.with(|inner| {
@@ -2410,7 +2971,13 @@ fn job_status(job: &Job, summary: Option<&SummaryView>, run: Option<&RunView>) -
     }
 }
 
-async fn job(State(d): App, Path(id): Path<u64>) -> Reply<JobStatus> {
+/// `GET /api/job/{id}`. With sign-in on, a runner that signed sees only its
+/// own jobs.
+async fn job(
+    State(d): App,
+    Extension(by): Extension<Identity>,
+    Path(id): Path<u64>,
+) -> Reply<JobStatus> {
     let now = d.host.now();
     let policy = d.config.policy();
     let status = d.with(|inner| {
@@ -2418,6 +2985,10 @@ async fn job(State(d): App, Path(id): Path<u64>) -> Reply<JobStatus> {
         inner
             .jobs
             .job(now, id)
+            .filter(|j| match &by {
+                Identity::Runner(name) => d.runner_for(j) == Some(name),
+                _ => true,
+            })
             .map(|j| job_status(j, inner.summaries.get(&j.id), inner.runs.get(&j.id)))
     })?;
     status
@@ -2483,10 +3054,15 @@ fn approver_key(device: &Device) -> Option<ApproverKey> {
 }
 
 /// `POST /api/attest`: an outside service's statement for the approver to
-/// sign. Unauthenticated like `request`: it is rate-capped by the shared
-/// gate, the service must be configured, and nothing comes of it without
-/// the approver's signature, which the service checks itself.
-async fn attest(State(d): App, Json(body): Json<AttestBody>) -> Reply<AttestReply> {
+/// sign. Without a `[callers]` table it is unauthenticated, like `request`:
+/// it is rate-capped by the shared gate, the service must be configured,
+/// and nothing comes of it without the approver's signature, which the
+/// service checks itself.
+async fn attest(
+    State(d): App,
+    Extension(by): Extension<Identity>,
+    Json(body): Json<AttestBody>,
+) -> Reply<AttestReply> {
     let (now, policy) = (d.host.now(), d.config.policy());
     let services = d.config.attest_services();
     let scope = AttestScope {
@@ -2513,6 +3089,10 @@ async fn attest(State(d): App, Json(body): Json<AttestBody>) -> Reply<AttestRepl
         )?;
         let taken = inner.grants.allocate_id();
         debug_assert_eq!(taken, id, "the id peeked is the id taken");
+        if let Some(caller) = by.caller() {
+            inner.attests.set_caller(id, caller);
+            inner.actor = Some(caller.to_owned());
+        }
         Ok(a)
     })?;
     Ok(Json(AttestReply {
@@ -2575,6 +3155,7 @@ fn attest_pending_view(
         nonce: a.nonce,
         match_code: a.match_code,
         requester: a.requester,
+        caller: a.caller,
         reason: a.reason,
         context: a.context,
         created: store::unix(a.created),
@@ -2633,6 +3214,7 @@ fn job_pending_view(
         nonce: nonce.clone(),
         reason: job.reason.clone(),
         requester: meta.map(|m| m.requester.clone()).unwrap_or_default(),
+        caller: job.caller.clone(),
         context: meta.and_then(|m| m.context.clone()),
         created: store::unix(job.created),
         expires: store::unix(*since + policy.approval_ttl),
@@ -2820,9 +3402,14 @@ async fn approve_finish(
     })
 }
 
-async fn decline(State(d): App, Json(body): Json<ById>) -> Reply<serde_json::Value> {
+async fn decline(
+    State(d): App,
+    Extension(by): Extension<Identity>,
+    Json(body): Json<ById>,
+) -> Reply<serde_json::Value> {
     let (now, policy) = (d.host.now(), d.config.policy());
     d.with(|inner| {
+        inner.actor = by.caller().map(str::to_owned);
         settle_lapsed(inner, now, &policy);
         let declined = if inner.jobs.waiting(now).is_some_and(|j| j.id == body.id) {
             inner
@@ -2858,7 +3445,10 @@ fn check_code(d: &Daemon, submitted: &str, now: SystemTime) -> Result<EnrollCode
             )
         })?;
     if code.expires_at <= store::unix(now) {
-        d.storage.clear_enroll_code().map_err(Fail::internal)?;
+        // With sign-in on, a stranger's request writes nothing.
+        if !d.signs_callers() {
+            d.storage.clear_enroll_code().map_err(Fail::internal)?;
+        }
         return Err(Fail::new(
             StatusCode::GONE,
             "enroll_expired",
@@ -2871,6 +3461,11 @@ fn check_code(d: &Daemon, submitted: &str, now: SystemTime) -> Result<EnrollCode
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .collect();
+    if store::sha256_hex(&normalized) != code.sha256 && d.signs_callers() {
+        // Too long to guess, so wrong guesses are not counted, and a
+        // stranger's cannot close the enrollment.
+        return Err(bad_enroll_code());
+    }
     if store::sha256_hex(&normalized) != code.sha256 {
         code.failures += 1;
         if code.failures >= EnrollCode::MAX_FAILURES {
@@ -2878,13 +3473,13 @@ fn check_code(d: &Daemon, submitted: &str, now: SystemTime) -> Result<EnrollCode
         } else {
             d.storage.save_enroll_code(&code).map_err(Fail::internal)?;
         }
-        return Err(Fail::new(
-            StatusCode::FORBIDDEN,
-            "bad_enroll_code",
-            "wrong code",
-        ));
+        return Err(bad_enroll_code());
     }
     Ok(code)
+}
+
+fn bad_enroll_code() -> Fail {
+    Fail::new(StatusCode::FORBIDDEN, "bad_enroll_code", "wrong code")
 }
 
 async fn enroll_start(
@@ -2892,6 +3487,11 @@ async fn enroll_start(
     Json(body): Json<EnrollStart>,
 ) -> Reply<CreationChallengeResponse> {
     let now = d.host.now();
+    // With sign-in on, a wrong code is turned away before the call that
+    // saves and ledgers what has come due.
+    if d.signs_callers() {
+        check_code(&d, &body.code, now)?;
+    }
     d.with(|inner| {
         // Under the lock: the failure counter is read-modify-write on disk,
         // and concurrent guesses must each cost a strike.
@@ -2923,17 +3523,23 @@ async fn enroll_start(
     })?
 }
 
-/// Finish enrollment. Transactional: the new device is written to disk
-/// before it is added to `inner.devices`, and the enrollment code is only
-/// consumed after that write succeeds, so a failure partway through cannot
-/// leave a live device the disk does not know about, nor a consumed code
-/// that is still valid with nothing enrolled to show for it.
+/// Finish enrollment. After every check, in this order: queue the
+/// announcement, write the ledger line, save the device list, clear the
+/// code, and only then add the device to `inner.devices`. A stop or a
+/// failure at any step can leave an enrollment recorded and announced that
+/// did not happen, and never a device that neither shows. A failure after
+/// the ledger line is followed by a removal, so that the record ends true,
+/// unless the old device list cannot be written back: then no removal is
+/// recorded and the `device_added` line stands.
 async fn enroll_finish(
     State(d): App,
     Json(body): Json<EnrollFinish<RegisterPublicKeyCredential>>,
 ) -> Reply<serde_json::Value> {
     let now = d.host.now();
-    d.with(|inner| {
+    if d.signs_callers() {
+        check_code(&d, &body.code, now)?;
+    }
+    let reply = d.with(|inner| {
         check_code(&d, &body.code, now)?;
         let ceremony = inner
             .enroll
@@ -2986,18 +3592,6 @@ async fn enroll_finish(
         let mut secret_bytes = [0u8; 32];
         ca::OsEntropy.fill(&mut secret_bytes);
         let secret: String = secret_bytes.iter().map(|b| format!("{b:02x}")).collect();
-        // Build the new device list and write it before touching
-        // `inner.devices`, and only consume the enrollment code once that
-        // write has landed. A failed write here must leave neither a live
-        // device the disk does not know about (if `inner.devices` were
-        // updated first and the save then failed, the device would work
-        // for the rest of this process's life but vanish on restart) nor a
-        // consumed code that is still valid (if the code were cleared
-        // before the save and the save then failed, the enrollment would
-        // be unrecoverable without minting a new code). If the code fails
-        // to clear after a successful save, the device is already durable,
-        // so this rolls the device list back rather than leave a device
-        // enrolled with no way to tell the operator it did not fully land.
         let mut devices = inner.devices.clone();
         devices.push(Device {
             name: ceremony.device_name.clone(),
@@ -3007,22 +3601,46 @@ async fn enroll_finish(
             push_kinds: None,
             push_secret_sha256: Some(store::sha256_hex(&secret)),
         });
-        d.storage.save_devices(&devices).map_err(Fail::internal)?;
-        if let Err(e) = d.storage.clear_enroll_code() {
-            if let Err(rollback) = d.storage.save_devices(&inner.devices) {
-                d.host.log(&format!(
-                    "shoephoned: enroll: failed to clear the code ({e}), and failed to roll back the device list ({rollback}); the state directory now disagrees with `inner.devices` until the next successful save"
-                ));
+        let name = &ceremony.device_name;
+        let change = Announcement::DeviceAdded;
+        d.storage
+            .queue_announcement(change)
+            .map_err(Fail::internal)?;
+        let line = LedgerEntry::device_change(change, name, now);
+        if let Err(e) = d.storage.append_ledger(&[line]) {
+            d.host.log(&format!("shoephoned: ledger: {e}"));
+            inner.ledger_failed = Some(e);
+            return Err(Daemon::ledger_unavailable());
+        }
+        // The device is enrolled only if the list is saved and the code
+        // consumed. A save that failed may still have written, so either
+        // failure writes the old list back.
+        let written = d
+            .storage
+            .save_devices(&devices)
+            .and_then(|()| d.storage.clear_enroll_code());
+        if let Err(e) = written {
+            // With the old list not written back the disk may still hold the
+            // device, so the record of it stands: recorded and not enrolled
+            // is the safe way to be wrong.
+            match d.storage.save_devices(&inner.devices) {
+                Ok(()) => d.record_removal(inner, name, now),
+                Err(rollback) => d.host.log(&format!(
+                    "shoephoned: enroll: {e}, and the device list could not be written back ({rollback}); the state directory may hold a device this daemon does not, until the next successful save"
+                )),
             }
             return Err(Fail::internal(e));
         }
         inner.devices = devices;
-        d.host.log(&format!("shoephoned: enrolled device {:?}", ceremony.device_name));
+        d.host.log(&format!("shoephoned: enrolled device {name:?}"));
         Ok(Json(serde_json::json!({
             "enrolled": ceremony.device_name,
             "push_secret": secret,
         })))
-    })?
+    });
+    // From the queue, so that a stop before this loses nothing.
+    d.announce();
+    reply?
 }
 
 /// Refuse a credential the authenticator marks as backup-eligible or backed
@@ -3172,20 +3790,6 @@ fn check_push_secret(stored: Option<&str>, submitted: &str) -> Result<(), Fail> 
     }
 }
 
-/// Constant-time byte comparison: XOR every corresponding byte and branch
-/// only once, on the accumulated result, so a wrong secret cannot be brute
-/// forced a byte at a time by timing how much of it matched.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 async fn ledger(State(d): App, Query(q): Query<LedgerQuery>) -> Reply<Vec<LedgerEntry>> {
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
     d.storage
@@ -3225,17 +3829,9 @@ async fn test_approve(State(d): App, Json(body): Json<ById>) -> Reply<serde_json
 // Runner endpoints
 // ---------------------------------------------------------------------
 
-/// Header carrying the request's Unix time in seconds.
-const TIMESTAMP_HEADER: &str = "shoephone-runner-timestamp";
-/// Header carrying the request's single-use nonce.
-const NONCE_HEADER: &str = "shoephone-runner-nonce";
-
-/// Request body limit for `submit`: a diff and a manifest in JSON.
-const SUBMIT_BODY_LIMIT: usize = 8 * 1024 * 1024;
-
 /// A runner refusal is a 401 whichever way the signature failed; the other
 /// meanings of these refusals keep their statuses elsewhere.
-fn runner_refusal(r: Refusal) -> Fail {
+pub(crate) fn runner_refusal(r: Refusal) -> Fail {
     match r {
         Refusal::WrongRunner => Fail::new(
             StatusCode::UNAUTHORIZED,
@@ -3251,60 +3847,20 @@ fn runner_refusal(r: Refusal) -> Fail {
     }
 }
 
-/// Verify a runner request and return the runner's name. `job` is the id
-/// the signature covers: the body's, the path's, or none.
-fn authenticate(
-    d: &Daemon,
-    headers: &HeaderMap,
-    method: &str,
-    path: &str,
-    body: &[u8],
-    job: Option<u64>,
-) -> Result<String, Fail> {
-    let unsigned = || {
-        Fail::new(
-            StatusCode::UNAUTHORIZED,
-            "unsigned",
-            "the request lacks a runner signature, timestamp or nonce",
-        )
-    };
-    let get = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    let runner = get(runner_auth::RUNNER_HEADER).ok_or_else(unsigned)?;
-    let signature = get(runner_auth::SIGNATURE_HEADER).ok_or_else(unsigned)?;
-    let nonce = get(NONCE_HEADER).ok_or_else(unsigned)?;
-    let timestamp: u64 = get(TIMESTAMP_HEADER)
-        .and_then(|t| t.parse().ok())
-        .ok_or_else(unsigned)?;
-    // A call that may change something keeps its nonce across a restart;
-    // the ones a runner repeats all day do not (see `Keep`).
-    let keep = if method == "GET" || path == "/api/runner/poll" {
-        Keep::Memory
-    } else {
-        Keep::Saved
-    };
-    d.with(|inner| {
-        inner.verifier.verify(
-            d.host.now(),
-            d.host.monotonic(),
-            runner,
-            signature,
-            (method, path, body, job, timestamp, nonce),
-            keep,
-        )
-    })?
-    .map_err(runner_refusal)?;
-    Ok(runner.to_owned())
+pub(crate) fn unsigned_runner() -> Fail {
+    Fail::new(
+        StatusCode::UNAUTHORIZED,
+        "unsigned",
+        "the request lacks a runner signature, timestamp or nonce",
+    )
 }
 
-/// The `id` a runner request body names, read before the signature is
-/// checked only so the signed message can be rebuilt. Nothing else in the
-/// body is looked at until the signature holds.
-fn body_id(body: &[u8]) -> Option<u64> {
-    #[derive(serde::Deserialize)]
-    struct Peek {
-        id: Option<u64>,
+/// The runner that signed, as [`crate::access`] found it.
+fn runner_of(who: Identity) -> Result<String, Fail> {
+    match who {
+        Identity::Runner(name) => Ok(name),
+        _ => Err(unsigned_runner()),
     }
-    serde_json::from_slice::<Peek>(body).ok().and_then(|p| p.id)
 }
 
 fn parse_body<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Fail> {
@@ -3741,13 +4297,13 @@ fn check_no_errors(f: &Failure, what: &str) -> Result<(), Fail> {
     }
 }
 
-/// Hold a recipe job's failure to a closed form before it is kept: it is
-/// served without authentication by `GET /api/job/{id}`, and nothing a
-/// command printed, and no parameter value, may reach it, whatever the
-/// runner sent. A refusal before the approver was asked (`ended` false)
-/// may name parameters, as the runner's own checks do, and carries no
-/// detail. A failed run (`ended` true) names nothing, and its detail is
-/// absent or an exit status in decimal.
+/// Hold a recipe job's failure to a closed form before it is kept: without
+/// a `[callers]` table `GET /api/job/{id}` serves it without
+/// authentication, and nothing a command printed, and no parameter value,
+/// may reach it, whatever the runner sent. A refusal before the approver
+/// was asked (`ended` false) may name parameters, as the runner's own
+/// checks do, and carries no detail. A failed run (`ended` true) names
+/// nothing, and its detail is absent or an exit status in decimal.
 fn check_recipe_failure(f: &Failure, ended: bool) -> Result<(), Fail> {
     check_no_errors(f, "a recipe job")?;
     if ended {
@@ -3895,10 +4451,9 @@ fn runner_job(job: &Job, trusted: &BTreeMap<String, TrustRecord>) -> RunnerJob {
 /// configured, and a runner that does not know it ignores it.
 async fn runner_poll(
     State(d): App,
-    headers: HeaderMap,
-    body: Bytes,
+    Extension(who): Extension<Identity>,
 ) -> Result<(HeaderMap, Json<Option<RunnerJob>>), Fail> {
-    let runner = authenticate(&d, &headers, "POST", "/api/runner/poll", &body, None)?;
+    let runner = runner_of(who)?;
     let (now, policy) = (d.host.now(), d.config.policy());
     d.audited(|inner| {
         refresh_trusted(&d, inner)?;
@@ -3987,8 +4542,12 @@ fn check_catalog(catalog: &CatalogBody) -> Result<(), Fail> {
 /// replace the listing of, another runner's recipe. The catalog is display
 /// data and an availability signal; the runner still checks every request
 /// against its own definition.
-async fn runner_recipes(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<CatalogReply> {
-    let runner = authenticate(&d, &headers, "POST", "/api/runner/recipes", &body, None)?;
+async fn runner_recipes(
+    State(d): App,
+    Extension(who): Extension<Identity>,
+    body: Bytes,
+) -> Reply<CatalogReply> {
+    let runner = runner_of(who)?;
     let catalog: CatalogBody = parse_body(&body)?;
     check_catalog(&catalog)?;
     let policy = d.config.policy();
@@ -4056,11 +4615,10 @@ async fn runner_recipes(State(d): App, headers: HeaderMap, body: Bytes) -> Reply
 
 async fn runner_archive(
     State(d): App,
+    Extension(who): Extension<Identity>,
     Path(id): Path<u64>,
-    headers: HeaderMap,
 ) -> Result<Response, Fail> {
-    let path = format!("/api/runner/archive/{id}");
-    let runner = authenticate(&d, &headers, "GET", &path, b"", Some(id))?;
+    let runner = runner_of(who)?;
     let (now, policy) = (d.host.now(), d.config.policy());
     let bytes = d.with(|inner| {
         settle_lapsed(inner, now, &policy);
@@ -4086,15 +4644,12 @@ async fn runner_archive(
     }
 }
 
-async fn runner_submit(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<serde_json::Value> {
-    let runner = authenticate(
-        &d,
-        &headers,
-        "POST",
-        "/api/runner/submit",
-        &body,
-        body_id(&body),
-    )?;
+async fn runner_submit(
+    State(d): App,
+    Extension(who): Extension<Identity>,
+    body: Bytes,
+) -> Reply<serde_json::Value> {
+    let runner = runner_of(who)?;
     let req: SubmitBody = parse_body(&body)?;
     check_consistency(&req.scope, &req.display)?;
     let summary = match &req.scope {
@@ -4145,15 +4700,12 @@ async fn runner_submit(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<
     })
 }
 
-async fn runner_refuse(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<serde_json::Value> {
-    let runner = authenticate(
-        &d,
-        &headers,
-        "POST",
-        "/api/runner/refuse",
-        &body,
-        body_id(&body),
-    )?;
+async fn runner_refuse(
+    State(d): App,
+    Extension(who): Extension<Identity>,
+    body: Bytes,
+) -> Reply<serde_json::Value> {
+    let runner = runner_of(who)?;
     let req: RefuseBody = parse_body(&body)?;
     let failure = failure_from_view(req.failure)?;
     let result = match req.result.as_str() {
@@ -4182,15 +4734,12 @@ async fn runner_refuse(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<
     })?
 }
 
-async fn runner_claim(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<ClaimReply> {
-    let runner = authenticate(
-        &d,
-        &headers,
-        "POST",
-        "/api/runner/claim",
-        &body,
-        body_id(&body),
-    )?;
+async fn runner_claim(
+    State(d): App,
+    Extension(who): Extension<Identity>,
+    body: Bytes,
+) -> Reply<ClaimReply> {
+    let runner = runner_of(who)?;
     let req: ById = parse_body(&body)?;
     let now = d.host.now();
     // The claim is saved before it is answered, so that a restart never
@@ -4232,15 +4781,12 @@ async fn runner_claim(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<C
     )
 }
 
-async fn runner_finish(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<serde_json::Value> {
-    let runner = authenticate(
-        &d,
-        &headers,
-        "POST",
-        "/api/runner/finish",
-        &body,
-        body_id(&body),
-    )?;
+async fn runner_finish(
+    State(d): App,
+    Extension(who): Extension<Identity>,
+    body: Bytes,
+) -> Reply<serde_json::Value> {
+    let runner = runner_of(who)?;
     let req: FinishBody = parse_body(&body)?;
     let result = match (req.result.as_str(), req.failure.clone()) {
         ("trusted", _) => JobResult::Trusted,
@@ -4284,12 +4830,13 @@ async fn runner_finish(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<
     }
 }
 
-/// Check the run report a finish carries, before anything changes. It is
-/// served without authentication by `GET /api/job/{id}`, so the daemon
-/// holds it to the runner's own limits whatever the runner sent: `ran`
-/// needs a report with exit status 0; `recipe_failed` may carry one but no
-/// fields; no other result may carry one at all. Each field name is a plain
-/// name and each value one readable line.
+/// Check the run report a finish carries, before anything changes. Without
+/// a `[callers]` table `GET /api/job/{id}` serves it without
+/// authentication, so the daemon holds it to the runner's own limits
+/// whatever the runner sent: `ran` needs a report with exit status 0;
+/// `recipe_failed` may carry one but no fields; no other result may carry
+/// one at all. Each field name is a plain name and each value one readable
+/// line.
 fn check_run(req: &FinishBody) -> Result<(), Fail> {
     let Some(run) = &req.run else {
         return match req.result.as_str() {
@@ -4644,15 +5191,6 @@ mod tests {
     #[test]
     fn the_stopgap_admits_synced_credentials() {
         assert!(refuse_synced(true, true, true).is_ok());
-    }
-
-    #[test]
-    fn ct_eq_is_exact() {
-        assert!(ct_eq(b"abc", b"abc"));
-        assert!(!ct_eq(b"abc", b"abd"));
-        assert!(!ct_eq(b"abc", b"ab"));
-        assert!(!ct_eq(b"", b"a"));
-        assert!(ct_eq(b"", b""));
     }
 
     #[test]

@@ -181,6 +181,10 @@ pub struct AttestPendingView {
     pub nonce: String,
     pub match_code: String,
     pub requester: String,
+    /// The verified name of the caller that signed the request, apart from
+    /// what `requester` claims.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
     pub reason: String,
     #[serde(default)]
     pub context: Option<String>,
@@ -218,6 +222,9 @@ pub struct ErrorReply {
     pub error: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<u64>,
+    /// The daemon's time, on a `clock_skew` refusal alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now: Option<u64>,
 }
 
 /// `GET /api/pending`, the approver's view.
@@ -238,6 +245,10 @@ pub struct PendingView {
     pub match_code: String,
     pub nonce: String,
     pub requester: String,
+    /// The verified name of the caller that signed the request, apart from
+    /// what `requester` claims.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
@@ -264,6 +275,10 @@ pub struct JobPendingView {
     pub nonce: String,
     pub reason: String,
     pub requester: String,
+    /// The verified name of the caller that signed the request, apart from
+    /// what `requester` claims.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
     pub created: u64,
@@ -606,12 +621,12 @@ pub struct JobStatus {
 
 /// Why a job did not complete, in the runner's words.
 ///
-/// For a recipe job the daemon takes a closed form only, because
-/// `GET /api/job/{id}` serves this without authentication and nothing a
-/// command printed, and no parameter value, may reach it. A refusal before
-/// the approver was asked (`refused`, `plan_failed`) may name parameters in
-/// `addresses`, each `^[a-z_][a-z0-9_]{0,63}$` and at most 32, and carries
-/// no `detail`. A `recipe_failed` carries no `addresses`, and its `detail`
+/// For a recipe job the daemon takes a closed form only, because without a
+/// `[callers]` table `GET /api/job/{id}` serves this without authentication,
+/// and nothing a command printed, and no parameter value, may reach it. A
+/// refusal before the approver was asked (`refused`, `plan_failed`) may name
+/// parameters in `addresses`, each `^[a-z_][a-z0-9_]{0,63}$` and at most 32,
+/// and carries no `detail`. A `recipe_failed` carries no `addresses`, and its `detail`
 /// is absent or an exit status in decimal (`^-?[0-9]{1,11}$`).
 ///
 /// `errors` is the one place Terraform's own words reach the agent, and

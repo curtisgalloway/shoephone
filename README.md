@@ -305,7 +305,8 @@ shoephoned enroll --name phone
 ```
 
 This prints a QR code and a one-time code, good for ten minutes or five wrong
-guesses. In the Shoephone app, scan the QR (or type the code) and pass Face
+guesses (with [sign-in](#7-sign-in-for-a-daemon-on-the-internet) on, a longer
+code whose wrong guesses are not counted). In the Shoephone app, scan the QR (or type the code) and pass Face
 ID. For a hardware security key instead, open `rp_origin` in a browser, enter
 the code, and tap the key.
 
@@ -313,6 +314,9 @@ A passkey made in Safari on an iPhone will not work: iOS makes only synced
 passkeys. To add a second device, enroll again with a different name. By
 default every enrolled device is notified when a window opens or is killed,
 so an approval on one shows up on the others.
+
+Each enrollment and removal is written to the history and pushed to the other
+devices.
 
 `shoephoned devices` lists enrolled devices; `shoephoned forget --id
 <handle>` removes one. Windows the device already opened stay open until they
@@ -333,6 +337,30 @@ Put that host's principal, and only that one, in
 `/etc/ssh/principals/agent-admin`, for example `agent-admin:web01`. A
 certificate for another host is then refused, no static key can sit beside
 it, and no other account trusts the CA.
+
+### 7. Sign-in, for a daemon on the internet
+
+Without a `[callers]` table, anyone who can reach the daemon can file a
+request, read what is waiting and the history, and decline or kill. Keep such
+a daemon on a private network. With the table, every request must show who
+sent it: the CLI and the runner sign theirs, the phone app sends the secret it
+got at enrollment, and the web page asks for one tap of the security key and
+stays signed in for 12 hours.
+
+Turn it on in this order, so that nothing is locked out on the way:
+
+1. Update the daemon.
+2. Update the phone app to 0.7.0 or later. A phone enrolled before the app
+   kept a secret has to enroll again.
+3. Update the runner.
+4. On every machine that runs the CLI, update it, run `shoephone keygen
+   --name <name>`, and add `caller = "<name>"` to
+   `~/.config/shoephone/config.toml`.
+5. Add each `[callers.<name>]` table that `keygen` printed to the daemon's
+   configuration and restart the daemon.
+
+To turn it off again, remove every `[callers]` table and restart the daemon.
+The other steps need no undoing.
 
 ## Building
 

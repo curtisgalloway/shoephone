@@ -170,6 +170,10 @@ pub struct Attest {
     pub state: AttestState,
     /// When it left `Waiting`.
     pub ended: Option<SystemTime>,
+    /// The caller that signed the request, verified by the daemon; `None`
+    /// when nothing signed it. Never part of a signed text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
 }
 
 /// What happened, for the ledger and the pushes.
@@ -361,6 +365,13 @@ impl Attests {
         self.all.keys().copied()
     }
 
+    /// Note the verified caller of request `id`.
+    pub fn set_caller(&mut self, id: u64, caller: &str) {
+        if let Some(a) = self.all.get_mut(&id) {
+            a.caller = Some(caller.to_owned());
+        }
+    }
+
     /// File a request under `id` (the daemon's shared id counter; the caller
     /// takes it only on success). `services` is the configured list. Refuses
     /// an unknown service, a malformed statement or an empty reason before
@@ -402,6 +413,7 @@ impl Attests {
             state: AttestState::Waiting,
             ended: None,
             scope,
+            caller: None,
         };
         self.events.push(AttestEvent::Requested {
             id,

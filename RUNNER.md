@@ -1033,8 +1033,9 @@ value, or any one line of 8 or more characters of a secret that has
 several lines (a PEM key, say), in plain form, with backslash escapes
 (`\"`, `\\`, `\/`, `\'`, `\n`, `\r`, `\t`, `\uXXXX`) or percent-encoded.
 Other encodings (base64, hex, other escapes) are not recognized. The accepted risk: a provider can echo a value inside an error message
-that is not one of the runner's secrets, and the daemon serves job status
-without authentication, so such a value would be readable there.
+that is not one of the runner's secrets, and a daemon with no `[callers]`
+table serves job status without authentication, so such a value would be
+readable there.
 
 ## Recipe runs
 

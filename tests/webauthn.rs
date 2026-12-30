@@ -340,6 +340,7 @@ async fn start_with(dir: &Path, policy: PolicyConfig) -> (Client, Arc<Daemon>) {
         allow_synced_credentials: false,
         apns: None,
         access: None,
+        callers: None,
         runners: Default::default(),
         projects: Default::default(),
         attest: [(

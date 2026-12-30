@@ -1530,8 +1530,31 @@ fn the_previous_release_starts_on_this_state() {
     };
     let blob = dir.join(format!("state/blobs/archive-{job}"));
     assert!(blob.exists());
+    // A page's session and a used sign-in, which the old release does not
+    // know of.
+    let state = dir.join("state/state.json");
+    let mut saved = read_json(&state);
+    saved["sessions"] = serde_json::json!([{
+        "cookie_sha256": "0".repeat(64),
+        "device": "AAAA",
+        "ends": { "secs_since_epoch": 4_000_000_000_u64, "nanos_since_epoch": 0 },
+    }]);
+    saved["signins"] = serde_json::json!([{ "nonce": "n", "expires": 4_000_000_000_u64 }]);
+    std::fs::write(&state, serde_json::to_vec(&saved).unwrap()).unwrap();
+    // A line naming the caller that signed, which the old release does not
+    // know of either, and a device change.
+    let ledger = dir.join("state/ledger.jsonl");
+    let mut lines = std::fs::read_to_string(&ledger).unwrap();
+    lines.push_str(
+        "{\"at\":1,\"kind\":\"killed\",\"host\":\"web09\",\"id\":999,\"caller\":\"agent\"}\n",
+    );
+    lines.push_str("{\"at\":1,\"kind\":\"device_added\",\"host\":\"phone\"}\n");
+    std::fs::write(&ledger, lines).unwrap();
     {
         let daemon = Program::start(&old, &dir, &base);
+        let (status, read) = daemon.call("/api/ledger", None);
+        assert_eq!(status, 200, "{read}");
+        assert!(read.to_string().contains("web09"), "{read}");
         assert_eq!(daemon.call(&format!("/api/job/{job}"), None).0, 404);
         let (status, reply) = daemon.request("web02");
         assert_eq!(status, 200, "{reply}");

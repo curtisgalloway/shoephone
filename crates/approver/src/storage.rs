@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 
 use crate::grant::LedgerFacts;
-use crate::store::{Device, EnrollCode, LedgerEntry, TrustRecord};
+use crate::store::{Announcement, Device, EnrollCode, LedgerEntry, Queued, TrustRecord};
 
 /// `name` if it is one a blob may have: 1 to 64 of `a-z`, `0-9` and `-`, so
 /// that no store can be led outside its own place by one.
@@ -93,6 +93,25 @@ pub trait Storage: Send + Sync {
 
     /// Remove the enrollment code. Only "already gone" is not an error.
     fn clear_enroll_code(&self) -> Result<(), String>;
+
+    /// The key that seals a sign-in in progress: 32 random bytes, private,
+    /// made on the first call and the same until it is replaced.
+    fn load_or_create_seal_key(&self) -> Result<[u8; 32], String>;
+
+    /// Make a new key in place of the old one, so that nothing sealed before
+    /// opens: for a daemon that does not know every sign-in that was used.
+    fn replace_seal_key(&self) -> Result<[u8; 32], String>;
+
+    /// Keep a device change to be announced by a daemon that can send it.
+    fn queue_announcement(&self, announcement: Announcement) -> Result<(), String>;
+
+    /// What waits to be announced, oldest first. It stays until
+    /// [`Storage::drop_announcements`], so a stop loses none.
+    fn load_announcements(&self) -> Result<Vec<Queued>, String>;
+
+    /// Forget the ones with these ids, which have been handed to the sender,
+    /// and no other.
+    fn drop_announcements(&self, ids: &[u64]) -> Result<(), String>;
 
     /// Run `f`, once, and keep all of its writes or none. A store with no
     /// transaction runs `f` directly.

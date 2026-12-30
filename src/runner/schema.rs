@@ -7,9 +7,9 @@
 //! the schema does not describe and returns the [`Canonical`] text: the exact
 //! bytes the approver's page and the daemon compare, key by key.
 //!
-//! Refusals name variables, never values. A `detail` is shown to the agent
-//! unauthenticated, so none of these failures carries one that could echo
-//! input.
+//! Refusals name variables, never values. A `detail` is shown to the agent,
+//! unauthenticated without a `[callers]` table, so none of these failures
+//! carries one that could echo input.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

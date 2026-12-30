@@ -13,7 +13,7 @@
 //!
 //! The parameter values are hostile text from an agent. Refusals name
 //! parameters, never values, and carry no detail, because a refusal is shown
-//! to the agent unauthenticated.
+//! to the agent, unauthenticated without a `[callers]` table.
 //!
 //! No shell is involved anywhere. An argument template element is either
 //! literal text or exactly `{name}`, and a value replaces that element

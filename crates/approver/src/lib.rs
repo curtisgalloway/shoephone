@@ -6,6 +6,7 @@
 //! wording of each push live here, so that every build of the daemon runs one
 //! copy of them.
 
+pub mod access;
 pub mod api;
 pub mod approver_key;
 pub mod attest;
@@ -16,9 +17,11 @@ pub mod grant;
 pub mod host;
 pub mod job;
 pub mod notify;
+pub mod request_auth;
 pub mod runner_auth;
 pub mod scope;
 pub mod server;
+pub mod signin;
 pub mod storage;
 pub mod store;
 pub mod text;

@@ -36,6 +36,7 @@ shoephone apply <project> --manifest FILE --reason "..." [--allow-destroy]
 shoephone recipes                    # list the recipes that can be asked for now
 shoephone run <recipe> [--param name=value ...] --reason "..."
 shoephone attest <service> --statement FILE --reason "..."   # FILE may be -
+shoephone keygen --name <name>       # make the key that signs requests
 shoephone --skill                    # print this document
 shoephone --version
 ```
@@ -51,6 +52,29 @@ host, and roughly what you will run. It is kept in the history.
 The request also carries a link to this session so the person can read the
 context. Inside Claude Code the link comes from the session id in the
 environment. `--context URL` overrides it (https only).
+
+## Signing requests
+
+A daemon with a `[callers]` table takes only signed requests, so that it can
+face the internet. `shoephone keygen --name <name>` writes a private key to
+`~/.local/state/shoephone/caller_ed25519`, readable only by you, and prints
+the `[callers.<name>]` table for the daemon's configuration. It never
+replaces a key that is there. The CLI signs every request once that file
+exists and `caller = "<name>"` is in `~/.config/shoephone/config.toml`. A
+daemon with no table ignores the signature.
+
+The operator adds the table; you do not. With it the phone app and the web
+page sign in too. The table goes in last: after the daemon, the phone app
+(0.7.0 or later), the runner, and a key on every machine that runs the CLI.
+
+A request the daemon will not take exits 11 with its code on stderr:
+`unsigned` (no key or no `caller` here), `wrong_caller` (the daemon does not
+know this key under this name), `clock_skew` (this machine's clock and the
+daemon's differ by more than 60 s; stderr says by how much) and
+`stale_signature` (the request was replayed or too old). A person has to fix
+these; do not retry.
+`shoephone doctor` shows whether requests are signed and whether the daemon
+takes the key.
 
 ## What a request does
 
@@ -265,7 +289,7 @@ the rate cap and the cooldown with SSH requests and jobs.
 | 3 | missing precondition | configure what stderr names: daemon address, ssh-agent, state dir. For `run`/`recipes`: the daemon does not serve recipes, or no runner can run that one now (`recipe_unavailable`, `recipe_timeout_too_long`); tell the person |
 | 4 | daemon unreachable | check DNS, route, TLS trust, and whether the daemon is up |
 | 10 | certificate issued but not loaded into the agent | use `ssh -i <key>` as stderr says, or fix ssh-agent |
-| 11 | a person must act (no open window; the request needs approval) | run `shoephone request <host>` if the task still needs admin |
+| 11 | a person must act (no open window; the request needs approval; the daemon will not take this machine's signature) | run `shoephone request <host>` if the task still needs admin; for a sign-in code see [Signing requests](#signing-requests) and tell the person |
 | 12 | denied: declined, timed out, or the key does not match the window; for `trust`/`apply`/`run` also `killed` | do not retry; the person saw the request and chose |
 | 20 | another request is pending | wait for it; a retry is free |
 | 22 | the daemon answered with an error or nonsense, or the connection failed after the request may have been sent; outcome unknown; for `trust`/`apply`/`run` also an unknown result, no result after the CLI's 8 hour backstop, or the daemon forgot the job before it was ever approved (nothing ran) | run `shoephone status` before retrying |

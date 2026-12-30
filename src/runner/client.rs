@@ -65,13 +65,13 @@ impl std::fmt::Debug for RunnerClient {
 }
 
 /// 128 random bits as hex.
-fn fresh_nonce() -> String {
+pub(crate) fn fresh_nonce() -> String {
     let mut bytes = [0u8; 16];
     OsRng.fill_bytes(&mut bytes);
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -278,16 +278,17 @@ impl RunnerClient {
             .map(drop)
     }
 
-    /// `GET /api/job/{id}`, the unauthenticated status the CLI reads. The
-    /// runner uses it to notice that a job it planned has ended without
+    /// `GET /api/job/{id}`, the status the CLI reads, signed for a daemon
+    /// whose callers sign; others ignore the signature. The runner uses it to notice that a job it planned has ended without
     /// coming back for a claim. `Ok(None)` when the daemon no longer knows
     /// the job.
     pub fn job(&self, id: u64) -> Result<Option<JobStatus>, Error> {
-        let resp = self
-            .agent
-            .get(format!("{}/api/job/{id}", self.base))
-            .call()?;
-        match decode(resp) {
+        let path = format!("/api/job/{id}");
+        let mut req = self.agent.get(format!("{}{path}", self.base));
+        for (k, v) in self.headers("GET", &path, b"", Some(id))? {
+            req = req.header(k, v);
+        }
+        match decode(req.call()?) {
             Ok(s) => Ok(Some(s)),
             Err(Error::Daemon { http: 404, .. }) => Ok(None),
             Err(e) => Err(e),

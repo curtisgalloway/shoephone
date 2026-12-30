@@ -85,6 +85,12 @@ pub enum Push {
     /// A recipe's command ran and failed, or could not be started after it
     /// was approved.
     RecipeFailed,
+    /// An approver device was enrolled. Every device is told, whatever
+    /// kinds it asked for.
+    DeviceAdded,
+    /// An approver device was removed. Every device that remains is told,
+    /// whatever kinds it asked for.
+    DeviceRemoved,
 }
 
 impl Push {
@@ -113,10 +119,12 @@ impl Push {
             Push::RecipeWaiting => "recipe_waiting",
             Push::RecipeRan => "recipe_ran",
             Push::RecipeFailed => "recipe_failed",
+            Push::DeviceAdded => "device_added",
+            Push::DeviceRemoved => "device_removed",
         }
     }
 
-    pub const ALL: [Push; 21] = [
+    pub const ALL: [Push; 23] = [
         Push::RequestWaiting,
         Push::WindowOpened,
         Push::WindowKilled,
@@ -138,7 +146,15 @@ impl Push {
         Push::RecipeWaiting,
         Push::RecipeRan,
         Push::RecipeFailed,
+        Push::DeviceAdded,
+        Push::DeviceRemoved,
     ];
+
+    /// Sent to a device whatever kinds it asked for: who may approve is not
+    /// something to turn off.
+    pub fn is_for_everyone(self) -> bool {
+        matches!(self, Push::DeviceAdded | Push::DeviceRemoved)
+    }
 
     /// The one sentence shown.
     pub fn body(self) -> &'static str {
@@ -164,6 +180,8 @@ impl Push {
             Push::RecipeWaiting => "A command is waiting for your approval.",
             Push::RecipeRan => "A command ran.",
             Push::RecipeFailed => "A command failed.",
+            Push::DeviceAdded => "An approver device was added.",
+            Push::DeviceRemoved => "An approver device was removed.",
         }
     }
 
@@ -201,7 +219,9 @@ impl Push {
             | Push::JobKilled
             | Push::ApplyFailed
             | Push::RecipeFailed
-            | Push::OutcomeUnknown => "active",
+            | Push::OutcomeUnknown
+            | Push::DeviceAdded
+            | Push::DeviceRemoved => "active",
             Push::CertificateIssued
             | Push::RequestDeclined
             | Push::RequestTimedOut
@@ -238,6 +258,8 @@ impl Push {
             Push::RecipeWaiting => "scroll",
             Push::RecipeRan => "checkered_flag",
             Push::RecipeFailed => "rotating_light",
+            Push::DeviceAdded => "iphone",
+            Push::DeviceRemoved => "no_mobile_phones",
         }
     }
 }

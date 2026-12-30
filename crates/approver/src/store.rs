@@ -188,6 +188,90 @@ pub fn export_approver_keys(devices: &[Device]) -> (String, Vec<String>) {
     (out, skipped)
 }
 
+/// A change to the enrolled devices that the others are to be told of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Announcement {
+    DeviceAdded,
+    DeviceRemoved,
+}
+
+/// One change waiting to be announced. `id` is its own, so that what was
+/// sent can be dropped and nothing that was queued meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Queued {
+    pub id: u64,
+    pub change: Announcement,
+}
+
+/// Remove the device with `handle`, at the console: how many remain, or
+/// `None` if no device has it.
+///
+/// The announcement is queued first, so that no removal goes untold, then
+/// the list is saved, then the ledger line written. A lost phone has to go
+/// even with a disk that will take nothing new, so a queue or a ledger that
+/// cannot be written stops nothing; it is reported after the removal. A list
+/// that was not saved for sure is an error that says so: the device may or
+/// may not be gone, and running it again settles it.
+pub fn forget_device(
+    storage: &dyn Storage,
+    handle: &str,
+    now: SystemTime,
+) -> Result<Option<usize>, String> {
+    let devices = storage.load_devices()?;
+    let Some(gone) = devices.iter().find(|d| d.handle() == handle) else {
+        return Ok(None);
+    };
+    let kept: Vec<Device> = devices
+        .iter()
+        .filter(|d| d.handle() != handle)
+        .cloned()
+        .collect();
+    let change = Announcement::DeviceRemoved;
+    let queued = storage.queue_announcement(change);
+    storage.save_devices(&kept).map_err(|e| {
+        format!("it is uncertain whether the device was removed; run forget again: {e}")
+    })?;
+    let line = LedgerEntry::device_change(change, &gone.name, now);
+    let ledgered = storage.append_ledger(&[line]);
+    ledgered.and(queued).map_err(|e| {
+        format!(
+            "the device was removed, but it could not be recorded or queued to be announced: {e}"
+        )
+    })?;
+    Ok(Some(kept.len()))
+}
+
+impl Announcement {
+    /// The ledger's `kind` for the change.
+    pub fn kind(self) -> &'static str {
+        match self {
+            Announcement::DeviceAdded => "device_added",
+            Announcement::DeviceRemoved => "device_removed",
+        }
+    }
+}
+
+impl LedgerEntry {
+    /// The line for a change to the enrolled devices: `host` holds the
+    /// device's name.
+    pub fn device_change(change: Announcement, name: &str, at: SystemTime) -> Self {
+        LedgerEntry {
+            seq: None,
+            at: unix(at),
+            kind: change.kind().to_owned(),
+            host: name.to_owned(),
+            id: None,
+            serial: None,
+            until: None,
+            reason: None,
+            context: None,
+            category: None,
+            caller: None,
+        }
+    }
+}
+
 /// A one-time enrollment code minted at the console by `shoephoned enroll`.
 /// Only the SHA-256 of the code is stored, so reading the file does not
 /// reveal it. It expires and is deleted on first use or after a few wrong
@@ -234,6 +318,10 @@ pub struct LedgerEntry {
     /// Why a job ended without a scope, on the `plan_refused` line only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
+    /// The verified caller behind a request, a decline or a kill. Last, so
+    /// that a line without one is what it always was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
 }
 
 impl From<&Event> for LedgerEntry {
@@ -281,6 +369,7 @@ impl From<&Event> for LedgerEntry {
                 _ => None,
             },
             category: None,
+            caller: None,
         }
     }
 }
@@ -390,6 +479,7 @@ impl From<&JobEvent> for LedgerEntry {
                 JobEvent::Refused { category, .. } => Some(category.clone()),
                 _ => None,
             },
+            caller: None,
         }
     }
 }
@@ -425,6 +515,7 @@ impl From<&crate::attest::AttestEvent> for LedgerEntry {
                 _ => None,
             },
             category: None,
+            caller: None,
         }
     }
 }
@@ -499,6 +590,19 @@ mod tests {
     }
 
     #[test]
+    fn a_ledger_line_without_a_caller_is_byte_identical_to_before() {
+        let entry = LedgerEntry::from(&Event::Killed {
+            id: 7,
+            host: "web01".into(),
+            at: UNIX_EPOCH + Duration::from_secs(1_000),
+        });
+        assert_eq!(
+            serde_json::to_string(&entry).unwrap(),
+            r#"{"at":1000,"kind":"killed","host":"web01","id":7}"#
+        );
+    }
+
+    #[test]
     fn reconcile_drops_trust_without_a_ledger_entry() {
         let entry = |kind: &str, project: &str, id: u64| LedgerEntry {
             seq: None,
@@ -511,6 +615,7 @@ mod tests {
             reason: None,
             context: None,
             category: None,
+            caller: None,
         };
         let mut with = record("web", "d");
         with.job = 7;
