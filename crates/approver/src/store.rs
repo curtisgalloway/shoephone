@@ -1,11 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Curtis Galloway
 // SPDX-License-Identifier: Apache-2.0
-//! What survives a restart: enrolled devices, the console-minted enrollment
-//! code, and the ledger. These are their forms and the rules about them;
-//! where they are kept is [`crate::storage::Storage`]'s business.
+//! The forms of the enrolled devices, the console-minted enrollment code,
+//! the ledger and the trust records, and the rules about them; where they
+//! are kept is [`crate::storage::Storage`]'s business.
 //!
-//! Windows, nonces and counters deliberately do not persist; a restart
-//! fails closed and acts as a soft kill switch.
+//! These are not all that survives a restart. The daemon also saves open
+//! windows, pending requests, jobs, attest requests, recipe catalogs and the
+//! gate's counters in its state (see [`crate::server`]), and restores them
+//! as far as the ledger backs them, so a restart is not a kill switch.
+//! WebAuthn ceremonies, the signed-certificate cache and runners' request
+//! nonces stay in memory.
 
 use crate::host::{SystemTime, UNIX_EPOCH};
 

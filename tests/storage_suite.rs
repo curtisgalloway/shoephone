@@ -105,6 +105,7 @@ mod storage_suite {
                 approved: only_one.clone(),
                 ended: only_one.clone(),
                 killed: only_one,
+                ..LedgerFacts::default()
             }
         );
         assert_eq!(
@@ -397,16 +398,9 @@ impl Storage for Memory {
     fn ledger_facts(&self, ids: &BTreeSet<u64>) -> Result<LedgerFacts, String> {
         let mut facts = LedgerFacts::default();
         for entry in &self.kept().ledger {
-            let Some(id) = entry.id.filter(|id| ids.contains(id)) else {
-                continue;
-            };
-            match entry.kind.as_str() {
-                "requested" => facts.requested.insert(id),
-                "approved" => facts.approved.insert(id),
-                "declined" | "timed_out" => facts.ended.insert(id),
-                "killed" => facts.killed.insert(id),
-                _ => false,
-            };
+            if entry.id.is_some_and(|id| ids.contains(&id)) {
+                facts.record(entry);
+            }
         }
         Ok(facts)
     }

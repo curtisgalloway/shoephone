@@ -61,7 +61,7 @@ fn opt_digest(s: &Option<String>) -> bool {
 }
 
 /// What the approver trusts when they approve a Terraform code change.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TrustScope {
     pub project: String,
     /// Digest of the previously trusted candidate, if any.
@@ -122,7 +122,7 @@ impl TrustScope {
 ///
 /// `args` is the digest of the rendered argument list and `tree` the digest of
 /// the pinned source tree, or `None` for a recipe that has none.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RecipeScope {
     pub recipe: String,
     pub definition: String,
@@ -167,7 +167,7 @@ impl RecipeScope {
 }
 
 /// Whether the previously applied state is known to match the baseline.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BaselineStatus {
     None,
     Applied,
@@ -185,7 +185,7 @@ impl BaselineStatus {
 }
 
 /// Planned changes by kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Counts {
     pub create: u32,
     pub update: u32,
@@ -194,7 +194,7 @@ pub struct Counts {
 }
 
 /// What the approver permits when they approve a Terraform apply.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ApplyScope {
     pub project: String,
     pub revision: String,

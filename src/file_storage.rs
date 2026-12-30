@@ -119,8 +119,8 @@ impl FileStorage {
         write_atomic(&self.next_id_path(), next_id.to_string().as_bytes())
     }
 
-    /// What the ledger says about the grant ids in `ids`, for checking a
-    /// saved state against (see [`crate::grant::Grants::restore`]). Streams
+    /// What the ledger says about the ids in `ids`, for checking a saved
+    /// state against (see [`crate::grant::Grants::restore`]). Streams
     /// the file, so memory is bounded by the number of ids, not the ledger's
     /// size.
     ///
@@ -141,17 +141,9 @@ impl FileStorage {
             let Ok(entry) = serde_json::from_str::<LedgerEntry>(&line) else {
                 continue;
             };
-            let Some(id) = entry.id else { continue };
-            if !ids.contains(&id) {
-                continue;
+            if entry.id.is_some_and(|id| ids.contains(&id)) {
+                facts.record(&entry);
             }
-            match entry.kind.as_str() {
-                "requested" => facts.requested.insert(id),
-                "approved" => facts.approved.insert(id),
-                "declined" | "timed_out" => facts.ended.insert(id),
-                "killed" => facts.killed.insert(id),
-                _ => false,
-            };
         }
         Ok(facts)
     }

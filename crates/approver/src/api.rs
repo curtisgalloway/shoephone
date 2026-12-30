@@ -522,7 +522,7 @@ pub struct CatalogReply {
 
 /// Response header on a runner's poll: present, with the value
 /// [`CATALOG_WANTED`], while the daemon has recipes configured for that
-/// runner and holds no catalog from it (it restarted, or none was sent).
+/// runner and holds no catalog from it, or only one that lacks some of them.
 pub const CATALOG_HEADER: &str = "shoephone-recipe-catalog";
 pub const CATALOG_WANTED: &str = "wanted";
 
@@ -920,8 +920,9 @@ pub struct FinishBody {
     pub result: String,
     #[serde(default)]
     pub failure: Option<FailureView>,
-    /// Needed only when the daemon no longer knows the job (it restarted
-    /// mid-apply), so an `outcome_unknown` can still be recorded. For a
+    /// Needed only when the daemon no longer knows the job (it lost it, or
+    /// dropped it at a restart), so an `outcome_unknown` can still be
+    /// recorded. For a
     /// recipe job, the recipe's name.
     #[serde(default)]
     pub project: Option<String>,

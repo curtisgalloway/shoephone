@@ -844,12 +844,14 @@ async fn result_for_a_job_the_restarted_daemon_forgot_is_ledgered_outcome_unknow
     let id = fx.apply(r#"{"region":"west"}"#).await;
     let runner = step(runner).await;
     fx.approve(id).await;
-    // The apply runs; its finish never arrives, and the daemon restarts.
+    // The apply runs; its finish never arrives, and the daemon restarts
+    // having lost its state.
     runner.test_hooks_fault("/api/runner/finish", Fault::Unreachable);
     let (runner, r) = try_step(runner).await;
     assert!(r.is_err());
     assert_eq!(count(&fx.record(), "arg:apply"), 1);
     drop(runner);
+    std::fs::remove_file(fx.root.join("daemon/state.json")).unwrap();
     fx.restart_daemon().await;
 
     let _runner = fx.runner().await;

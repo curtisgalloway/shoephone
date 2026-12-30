@@ -24,8 +24,14 @@
 use crate::host::{Duration, SystemTime};
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
 use crate::gate::{Gate, Occupant};
-use crate::grant::{Entropy, Policy, Refusal, constant_time_eq, hex_nonce, match_code, printable};
+use crate::grant::{
+    Entropy, LedgerFacts, Policy, Refusal, constant_time_eq, hex_nonce, match_code, printable,
+};
+use crate::job::Dropped;
 use crate::scope::{challenge_of, clean, slug};
 
 /// The first line of every attest statement.
@@ -42,7 +48,7 @@ pub const RESULT_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_FINISHED: usize = 32;
 
 /// The statement an approver signs, minus the daemon's nonce.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttestScope {
     /// The configured service the statement is for.
     pub service: String,
@@ -124,7 +130,7 @@ impl AttestScope {
 }
 
 /// Where an attest request stands.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AttestState {
     /// Shown to the approver; holds the gate's slot.
     Waiting,
@@ -150,7 +156,7 @@ impl AttestState {
 }
 
 /// One attest request.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Attest {
     pub id: u64,
     pub scope: AttestScope,
@@ -193,6 +199,33 @@ pub enum AttestEvent {
     },
 }
 
+/// Every attest request in the form that outlives the process, each as a
+/// value of its own, so that one that cannot be read is dropped without the
+/// others.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AttestsSnapshot {
+    #[serde(default)]
+    pub attests: Vec<Value>,
+}
+
+impl AttestsSnapshot {
+    /// The ids [`Attests::restore`] asks the ledger about.
+    pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.attests.iter().filter_map(|a| a.get("id")?.as_u64())
+    }
+}
+
+/// Whether the ledger shows what `a`'s state claims.
+fn backed(a: &Attest, ledger: &LedgerFacts) -> bool {
+    let filed = ledger.attest_requested.get(&a.id) == Some(&a.scope.service);
+    let approved = ledger.attest_approved.contains(&a.id);
+    match a.state {
+        AttestState::Waiting => filed && !approved && !ledger.attest_ended.contains(&a.id),
+        AttestState::Approved { .. } => filed && approved,
+        AttestState::Declined | AttestState::TimedOut => true,
+    }
+}
+
 /// Every attest request the daemon remembers: at most one waiting, and the
 /// finished ones for [`RESULT_TTL`].
 #[derive(Debug, Default)]
@@ -204,6 +237,83 @@ pub struct Attests {
 impl Attests {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// What [`Attests::restore`] needs to bring the requests back.
+    pub fn snapshot(&self) -> AttestsSnapshot {
+        AttestsSnapshot {
+            attests: self
+                .all
+                .values()
+                // Nothing in a request fails to serialize; a null is
+                // dropped at the next start.
+                .map(|a| serde_json::to_value(a).unwrap_or_default())
+                .collect(),
+        }
+    }
+
+    /// Take up where a snapshot left off, keeping only what the audit ledger
+    /// stands behind: a waiting request was filed for its service and has no
+    /// verdict, an approved one was filed and approved. A declined or timed
+    /// out one hands out nothing and needs no line. Call it once, on a fresh
+    /// instance. It returns what it left out.
+    pub fn restore(&mut self, snapshot: AttestsSnapshot, ledger: &LedgerFacts) -> Vec<Dropped> {
+        let mut dropped = Vec::new();
+        for value in snapshot.attests {
+            let id = value.get("id").and_then(Value::as_u64);
+            let why = match serde_json::from_value::<Attest>(value) {
+                Err(_) => "it cannot be read",
+                Ok(a) if self.all.contains_key(&a.id) => "its id is saved twice",
+                Ok(a) if !a.scope.is_well_formed() => "its statement cannot be signed",
+                Ok(a) if !backed(&a, ledger) => "the ledger does not back it",
+                Ok(a) => {
+                    self.all.insert(a.id, a);
+                    continue;
+                }
+            };
+            dropped.push(Dropped {
+                what: "attest request",
+                id,
+                why,
+            });
+        }
+        dropped
+    }
+
+    /// Drop the requests for a service the configuration no longer names.
+    pub fn keep_services(&mut self, services: &BTreeSet<String>) -> Vec<Dropped> {
+        self.drop_unless("its service is no longer configured", |a| {
+            services.contains(&a.scope.service)
+        })
+    }
+
+    /// [`Jobs::drop_unslotted`](crate::job::Jobs::drop_unslotted) for a
+    /// waiting request.
+    pub fn drop_unslotted(&mut self, holder: Option<Occupant>) -> Vec<Dropped> {
+        self.drop_unless("it does not hold the slot it waits in", |a| {
+            a.state != AttestState::Waiting || holder == Some(Occupant::Attest(a.id))
+        })
+    }
+
+    fn drop_unless(&mut self, why: &'static str, keep: impl Fn(&Attest) -> bool) -> Vec<Dropped> {
+        let mut dropped = Vec::new();
+        self.all.retain(|&id, a| {
+            let kept = keep(a);
+            if !kept {
+                dropped.push(Dropped {
+                    what: "attest request",
+                    id: Some(id),
+                    why,
+                });
+            }
+            kept
+        });
+        dropped
+    }
+
+    /// The ids of the requests held.
+    pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.all.keys().copied()
     }
 
     /// File a request under `id` (the daemon's shared id counter; the caller
@@ -655,5 +765,105 @@ mod tests {
                 .is_some()
         );
         assert!(a.get(t(1) + RESULT_TTL, &mut gate, &p, 1).is_none());
+    }
+
+    mod restore {
+        use super::*;
+
+        fn facts(events: &[AttestEvent]) -> LedgerFacts {
+            let mut facts = LedgerFacts::default();
+            for event in events {
+                facts.record(&crate::store::LedgerEntry::from(event));
+            }
+            facts
+        }
+
+        /// A request under id 7, approved or still waiting.
+        fn filed(approve: bool) -> (Attests, Vec<AttestEvent>) {
+            let (mut attests, mut gate, policy) = (Attests::new(), Gate::new(), Policy::default());
+            let services = BTreeSet::from(["board".to_owned()]);
+            let scope = AttestScope {
+                service: "board".into(),
+                fields: vec![("action".into(), "delete".into())],
+                service_nonce: "0123456789abcdef".into(),
+            };
+            let a = attests
+                .request(
+                    t(0),
+                    &mut gate,
+                    &policy,
+                    &mut Counter(0),
+                    &services,
+                    7,
+                    scope,
+                    "laptop",
+                    "tidy up",
+                    None,
+                )
+                .unwrap();
+            if approve {
+                attests
+                    .approve(
+                        t(1),
+                        &mut gate,
+                        &policy,
+                        7,
+                        &a.nonce,
+                        &a.scope,
+                        serde_json::json!({ "id": "x" }),
+                        "phone",
+                    )
+                    .unwrap();
+            }
+            let events = attests.take_events();
+            (attests, events)
+        }
+
+        fn restored(before: &Attests, facts: &LedgerFacts) -> (Attests, Vec<Dropped>) {
+            let text = serde_json::to_string(&before.snapshot()).unwrap();
+            let mut after = Attests::new();
+            let dropped = after.restore(serde_json::from_str(&text).unwrap(), facts);
+            (after, dropped)
+        }
+
+        fn held(a: &Attests) -> Option<&Attest> {
+            a.all.get(&7)
+        }
+
+        #[test]
+        fn waiting() {
+            let (before, events) = filed(false);
+            let (after, dropped) = restored(&before, &facts(&events));
+            assert_eq!(dropped, []);
+            assert_eq!(held(&after), held(&before));
+
+            let mut verdict = facts(&events);
+            verdict.attest_approved.insert(7);
+            let mut ended = facts(&events);
+            ended.attest_ended.insert(7);
+            for wrong in [LedgerFacts::default(), verdict, ended] {
+                let (after, dropped) = restored(&before, &wrong);
+                assert_eq!(dropped.len(), 1, "{wrong:?}");
+                assert_eq!(held(&after), None);
+            }
+        }
+
+        #[test]
+        fn approved() {
+            let (before, events) = filed(true);
+            let (after, dropped) = restored(&before, &facts(&events));
+            assert_eq!(dropped, []);
+            assert_eq!(held(&after), held(&before));
+
+            let mut unapproved = facts(&events);
+            unapproved.attest_approved.clear();
+            let mut unfiled = facts(&events);
+            unfiled.attest_requested.clear();
+            for wrong in [unapproved, unfiled] {
+                let (after, dropped) = restored(&before, &wrong);
+                assert_eq!(dropped.len(), 1, "{wrong:?}");
+                assert_eq!(held(&after), None);
+            }
+        }
     }
 }

@@ -36,17 +36,20 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
+use serde_json::Value;
 use webauthn_rs::prelude::*;
 
 use crate::VERSION;
 use crate::api::*;
-use crate::attest::{AttestEvent, AttestScope, AttestState, Attests};
+use crate::attest::{AttestEvent, AttestScope, AttestState, Attests, AttestsSnapshot};
 use crate::ca::{self, UserCa};
 use crate::config::Config;
+use crate::gate::Occupant;
 use crate::grant::{self, Approval, Entropy, Event, Grants, Pending, Policy, Refusal, Scope};
 use crate::host::{Duration, Host, Secrets, SystemTime};
 use crate::job::{
-    Failure, Job, JobEvent, JobKind, JobResult, JobScope, JobState, Jobs, TrustedRevision,
+    Dropped, Failure, Job, JobEvent, JobKind, JobResult, JobScope, JobState, Jobs, JobsSnapshot,
+    TrustedRevision,
 };
 use crate::notify::{Apns, Notifier, Push};
 use crate::runner_auth::{self, Verifier};
@@ -124,7 +127,7 @@ struct Inner {
     /// The approver's assertion for each approved recipe job, by job id,
     /// with the job's nonce, for the runner to check for itself. Set only
     /// by a verified ceremony, handed out once with the claim, and dropped
-    /// when the job is no longer approved. In memory only, like jobs; never
+    /// when the job is no longer approved. Saved with the job; never
     /// ledgered or pushed. It is not secret.
     approvals: HashMap<u64, ApprovalWire>,
     /// What each project currently trusts; mirrors `trusted.json`.
@@ -135,15 +138,18 @@ struct Inner {
     job_meta: HashMap<u64, JobMeta>,
     /// What each runner says it can run, by runner name, as it last
     /// uploaded it and already checked. Only entries for recipes the
-    /// configuration gives that runner are kept. In memory only: after a
-    /// restart the daemon asks each runner again (see [`CATALOG_HEADER`]).
+    /// configuration gives that runner are kept.
     catalogs: BTreeMap<String, Vec<CatalogRecipe>>,
+    /// The runners whose restored catalog lacks a recipe the configuration
+    /// gives them, to be asked again (see [`CATALOG_HEADER`]) while what
+    /// they sent before stays listed.
+    catalog_wanted: BTreeSet<String>,
     /// What each finished recipe run reported, by job id, for
     /// `GET /api/job`: an exit status, a duration and the declared result
     /// fields. Never ledgered or pushed. Dropped with the job.
     runs: HashMap<u64, RunView>,
     /// Attest requests: the one waiting, and finished ones for a while so
-    /// their requester can collect the result. In memory only, like jobs.
+    /// their requester can collect the result.
     attests: Attests,
     /// The state as last written to `state.json`, so it is written again
     /// only when it has changed. `None` until the first write, and after a
@@ -175,11 +181,20 @@ impl Inner {
             verifier: Verifier::new(BTreeMap::new()),
             job_meta: HashMap::new(),
             catalogs: BTreeMap::new(),
+            catalog_wanted: BTreeSet::new(),
             runs: HashMap::new(),
             attests: Attests::new(),
             saved: None,
         }
     }
+}
+
+/// SHA-256 of `bytes`, in lowercase hex.
+fn sha256(bytes: &[u8]) -> String {
+    scope::challenge_of(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// The blob that holds trust job `id`'s archive.
@@ -195,17 +210,47 @@ fn display_blob(id: u64) -> String {
 /// The format of `state.json`. A file with any other number is ignored.
 const STATE_VERSION: u32 = 1;
 
-/// What the daemon saves so a restart keeps the open windows: the grant
-/// state, and the Live Activity token of each window so its `end` push can
-/// still be sent. Terraform and recipe jobs, the runners' recipe catalogs,
-/// WebAuthn ceremonies in progress and the signed-certificate cache are not
-/// saved; a restart drops those, as before.
+/// What the daemon saves so a restart loses no request: the grant state, the
+/// Live Activity token of each window so its `end` push can still be sent,
+/// the jobs and attest requests with what is kept beside them, and the
+/// runners' recipe catalogs. WebAuthn ceremonies in progress and the
+/// signed-certificate cache are not saved; a restart drops those.
+///
+/// Each job's entry in a map is a value of its own, read one by one at a
+/// restart, so that one that cannot be read costs only that job. The file can
+/// hold recipe parameters and Terraform variables.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct SavedState {
     version: u32,
     grants: grant::Snapshot,
     #[serde(default)]
     activities: HashMap<u64, ActivityToken>,
+    #[serde(default)]
+    jobs: JobsSnapshot,
+    #[serde(default)]
+    attests: AttestsSnapshot,
+    #[serde(default)]
+    meta: Kept,
+    #[serde(default)]
+    summaries: Kept,
+    #[serde(default)]
+    claimed: Kept,
+    #[serde(default)]
+    approvals: Kept,
+    #[serde(default)]
+    runs: Kept,
+    #[serde(default)]
+    catalogs: BTreeMap<String, Value>,
+}
+
+/// What is saved beside the jobs, by job id.
+type Kept = BTreeMap<u64, Value>;
+
+fn kept<'a, T: serde::Serialize + 'a>(of: impl IntoIterator<Item = (&'a u64, &'a T)>) -> Kept {
+    of.into_iter()
+        // None of these fails to serialize; a null is dropped at a restart.
+        .map(|(&id, v)| (id, serde_json::to_value(v).unwrap_or_default()))
+        .collect()
 }
 
 impl SavedState {
@@ -214,16 +259,45 @@ impl SavedState {
             version: STATE_VERSION,
             grants: inner.grants.snapshot(),
             activities: inner.activities.clone(),
+            jobs: inner.jobs.snapshot(),
+            attests: inner.attests.snapshot(),
+            meta: kept(&inner.job_meta),
+            summaries: kept(&inner.summaries),
+            claimed: kept(&inner.claimed),
+            approvals: kept(&inner.approvals),
+            runs: kept(&inner.runs),
+            catalogs: inner
+                .catalogs
+                .iter()
+                .map(|(runner, c)| (runner.clone(), serde_json::to_value(c).unwrap_or_default()))
+                .collect(),
         }
     }
 
     fn same_state(&self, other: &SavedState) -> bool {
-        self.grants.same_state(&other.grants) && self.activities == other.activities
+        self.grants.same_state(&other.grants)
+            && self.activities == other.activities
+            && self.jobs.same_state(&other.jobs)
+            && self.attests == other.attests
+            && self.meta == other.meta
+            && self.summaries == other.summaries
+            && self.claimed == other.claimed
+            && self.approvals == other.approvals
+            && self.runs == other.runs
+            && self.catalogs == other.catalogs
+    }
+
+    /// The ids a restart asks the ledger about.
+    fn ids(&self) -> BTreeSet<u64> {
+        let mut ids = self.grants.ids();
+        ids.extend(self.jobs.ids());
+        ids.extend(self.attests.ids());
+        ids
     }
 }
 
 /// The display-only fields of a job request, already sanitized.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct JobMeta {
     requester: String,
     context: Option<String>,
@@ -378,51 +452,41 @@ impl Daemon {
             }
         }
         let next_id = storage.load_next_id()?;
-        let mut grants = Grants::new(config.policy(), config.principals.clone(), next_id);
-        let mut activities = HashMap::new();
-        let mut restored = false;
+        let grants = Grants::new(config.policy(), config.principals.clone(), next_id);
         let saved = match storage.load_state()? {
             Some(json) => match serde_json::from_str::<SavedState>(&json) {
                 Ok(state) => Some(state),
                 Err(e) => {
+                    // Where, and not what: the error can quote a value, and
+                    // the file holds recipe parameters.
                     host.log(&format!(
-                        "shoephoned: ignoring {}, starting with nothing open: {e}",
-                        config.state_dir.join("state.json").display()
+                        "shoephoned: ignoring {}, starting with nothing open: it does not parse at line {}, column {}",
+                        config.state_dir.join("state.json").display(),
+                        e.line(),
+                        e.column()
                     ));
                     None
                 }
             },
             None => None,
         };
-        match saved {
+        let saved = match saved {
             // A saved state is honored only by a daemon that can still write
             // one. If the file cannot be rewritten now, a kill may not have
             // been recorded either (see `persist_state`), so nothing in it
             // is trusted and the daemon starts with nothing open.
-            Some(state)
-                if state.version == STATE_VERSION
-                    && Self::rewritable(storage.as_ref(), host.as_ref(), &state) =>
-            {
-                let facts = storage.ledger_facts(&state.grants.ids())?;
-                for dropped in grants.restore(state.grants, &facts) {
-                    host.log(&format!("shoephoned: not restoring {dropped}"));
-                }
-                activities = state.activities;
-                restored = true;
-                let open = grants.windows(host.now()).len();
-                if open > 0 {
-                    host.log(&format!(
-                        "shoephoned: restored {open} open window(s) from saved state"
-                    ));
-                }
+            Some(state) if state.version == STATE_VERSION => {
+                Self::rewritable(storage.as_ref(), host.as_ref(), &state).then_some(state)
             }
-            Some(state) if state.version != STATE_VERSION => host.log(&format!(
-                "shoephoned: ignoring saved state of version {}; starting with nothing open",
-                state.version
-            )),
-            Some(_) => {}
-            None => {}
-        }
+            Some(state) => {
+                host.log(&format!(
+                    "shoephoned: ignoring saved state of version {}; starting with nothing open",
+                    state.version
+                ));
+                None
+            }
+            None => None,
+        };
         let jobs = Jobs::new(
             config
                 .projects
@@ -483,7 +547,7 @@ impl Daemon {
                 ledger_failed: None,
                 persisted_next_id: next_id,
                 issued: HashMap::new(),
-                activities,
+                activities: HashMap::new(),
                 jobs,
                 archives: BTreeSet::new(),
                 displays: BTreeSet::new(),
@@ -495,23 +559,29 @@ impl Daemon {
                 verifier,
                 job_meta: HashMap::new(),
                 catalogs: BTreeMap::new(),
+                catalog_wanted: BTreeSet::new(),
                 runs: HashMap::new(),
                 attests: Attests::new(),
                 saved: None,
             }),
         };
-        daemon.settle_start(restored);
+        daemon.settle_start(saved)?;
         Ok(daemon)
     }
 
-    /// Save what was restored, then remove the blobs no restored job needs.
+    /// Restore `saved`, save the result, then remove the blobs no restored
+    /// job needs.
     ///
     /// These are writes made outside [`Storage::atomic`], and a stop between
     /// any two is safe: the state is written whole, so a next start either
     /// reads the old one and decides the same again or reads the new one,
     /// and a blob it did not get to is still unneeded then.
-    fn settle_start(&self, restored: bool) {
+    fn settle_start(&self, saved: Option<SavedState>) -> Result<(), String> {
         let mut inner = self.inner.lock().expect("daemon lock");
+        let restored = saved.is_some();
+        if let Some(state) = saved {
+            self.restore(&mut inner, state)?;
+        }
         let needed: HashSet<String> = inner
             .archives
             .iter()
@@ -526,6 +596,169 @@ impl Daemon {
         }
         if restored || !inner.dead_blobs.is_empty() {
             self.persist_state(&mut inner);
+        }
+        Ok(())
+    }
+
+    /// Bring back what `state` holds, as far as the ledger and the
+    /// configuration stand behind it, and log what they do not.
+    fn restore(&self, inner: &mut Inner, state: SavedState) -> Result<(), String> {
+        let facts = self.storage.ledger_facts(&state.ids())?;
+        let now = self.host.now();
+        let mut dropped = inner.jobs.restore(state.jobs, &facts);
+        dropped.extend(inner.attests.restore(state.attests, &facts));
+        dropped.extend(inner.attests.keep_services(&self.config.attest_services()));
+
+        inner.job_meta = self.read_kept("requester notes", state.meta);
+        inner.summaries = self.read_kept("summary", state.summaries);
+        inner.claimed = self.read_kept("claimed scope", state.claimed);
+        inner.approvals = self.read_kept("approval", state.approvals);
+        inner.runs = self.read_kept("run report", state.runs);
+        dropped.extend(self.restore_blobs(inner));
+
+        // The slot goes to what waits for a verdict, if it is what held it.
+        let other = state.grants.gate.busy().filter(|&holder| match holder {
+            Occupant::Ssh(_) => false,
+            Occupant::Job(id) => inner.jobs.waits_in_slot(id),
+            Occupant::Attest(id) => inner.attests.is_waiting(id),
+        });
+        for d in inner.grants.restore_beside(state.grants, &facts, other) {
+            self.host.log(&format!("shoephoned: not restoring {d}"));
+        }
+        let holder = inner.grants.gate_mut().busy();
+        dropped.extend(inner.jobs.drop_unslotted(holder));
+        dropped.extend(inner.attests.drop_unslotted(holder));
+        for d in &dropped {
+            self.host.log(&format!("shoephoned: not restoring {d}"));
+        }
+        if let Some(used) = inner
+            .jobs
+            .all()
+            .map(|j| j.id)
+            .chain(inner.attests.ids())
+            .max()
+        {
+            inner.grants.skip_ids(used);
+        }
+        inner.activities = state.activities;
+        self.restore_catalogs(inner, state.catalogs);
+        // Drops what is kept beside a job that is no longer there.
+        prune_jobs(inner, now);
+
+        let open = inner.grants.windows(now).len();
+        if open > 0 {
+            self.host.log(&format!(
+                "shoephoned: restored {open} open window(s) from saved state"
+            ));
+        }
+        let (jobs, attests) = (inner.jobs.all().count(), inner.attests.ids().count());
+        if jobs + attests > 0 {
+            self.host.log(&format!(
+                "shoephoned: restored {jobs} job(s) and {attests} attest request(s) from saved state"
+            ));
+        }
+        Ok(())
+    }
+
+    /// One of the saved maps beside the jobs, without the entries that
+    /// cannot be read.
+    fn read_kept<T: serde::de::DeserializeOwned>(&self, what: &str, kept: Kept) -> HashMap<u64, T> {
+        kept.into_iter()
+            .filter_map(|(id, value)| match serde_json::from_value(value) {
+                Ok(v) => Some((id, v)),
+                Err(_) => {
+                    self.host.log(&format!(
+                        "shoephoned: job {id}: the saved {what} cannot be read; dropping it"
+                    ));
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Take up the blobs the restored jobs need, and drop the jobs whose
+    /// blob or claimed scope is missing or does not match them.
+    fn restore_blobs(&self, inner: &mut Inner) -> Vec<Dropped> {
+        let mut lacking = Vec::new();
+        for job in inner.jobs.all() {
+            let why = match (&job.state, &job.kind) {
+                (
+                    JobState::Queued | JobState::Working { .. },
+                    JobKind::Trust { archive_sha256 },
+                ) => {
+                    let found = self.storage.load_blob(&archive_blob(job.id));
+                    if matches!(&found, Ok(Some(b)) if sha256(b) == *archive_sha256) {
+                        inner.archives.insert(job.id);
+                        None
+                    } else {
+                        Some("its archive is missing or is not the one filed")
+                    }
+                }
+                (JobState::Waiting { scope, .. }, _) => {
+                    let backs = self.load_display(job.id).is_some_and(|display| {
+                        check_consistency(&scope_to_wire(scope), &display).is_ok()
+                    });
+                    if backs {
+                        inner.displays.insert(job.id);
+                        None
+                    } else {
+                        Some("its display text is missing or does not back its scope")
+                    }
+                }
+                (JobState::Claimed, JobKind::Trust { .. }) => {
+                    let has_scope = inner
+                        .claimed
+                        .get(&job.id)
+                        .is_some_and(|s| s.is_well_formed() && s.project == job.project);
+                    (!has_scope).then_some("the scope it was claimed with is missing")
+                }
+                _ => None,
+            };
+            if let Some(why) = why {
+                lacking.push(Dropped {
+                    what: "job",
+                    id: Some(job.id),
+                    why,
+                });
+            }
+        }
+        for id in lacking.iter().filter_map(|d| d.id) {
+            inner.jobs.discard(id);
+        }
+        lacking
+    }
+
+    /// Take up each runner's catalog, holding it to what an upload is held
+    /// to, under the configuration as it is now.
+    fn restore_catalogs(&self, inner: &mut Inner, saved: BTreeMap<String, Value>) {
+        for (runner, value) in saved {
+            let configured = || {
+                self.config
+                    .recipes
+                    .iter()
+                    .filter(|(_, r)| r.runner == runner)
+                    .map(|(name, _)| name)
+            };
+            if configured().next().is_none() {
+                continue;
+            }
+            let catalog = serde_json::from_value(value)
+                .ok()
+                .map(|recipes| CatalogBody { recipes })
+                .filter(|catalog| check_catalog(catalog).is_ok());
+            let Some(mut catalog) = catalog else {
+                self.host.log(&format!(
+                    "shoephoned: the saved recipe catalog of runner {runner:?} cannot be used; asking again"
+                ));
+                continue;
+            };
+            catalog
+                .recipes
+                .retain(|r| configured().any(|name| *name == r.name));
+            if configured().any(|name| !catalog.recipes.iter().any(|r| r.name == *name)) {
+                inner.catalog_wanted.insert(runner.clone());
+            }
+            inner.catalogs.insert(runner, catalog.recipes);
         }
     }
 
@@ -660,9 +893,8 @@ impl Daemon {
     ///
     /// A failed write is not an error to the caller: a kill must take
     /// effect in memory whatever the disk does. The stale file is removed
-    /// instead, so the next start has nothing open, which is what a restart
-    /// meant before state was saved at all, and every later call and the
-    /// reaper's timer try the write again.
+    /// instead, so the next start has nothing open or waiting, and every
+    /// later call and the reaper's timer try the write again.
     ///
     /// If the removal fails too, an older file stays behind, and three
     /// things stand between it and a window that was killed since:
@@ -695,7 +927,7 @@ impl Daemon {
             }
             Err(e) => {
                 self.host.log(&format!(
-                    "shoephoned: saving state: {e}; a restart will close every open window"
+                    "shoephoned: saving state: {e}; a restart will close every open window and drop every job and request"
                 ));
                 inner.saved = None;
                 if let Err(e) = self.storage.clear_state() {
@@ -1648,10 +1880,7 @@ async fn trust(State(d): App, Json(body): Json<TrustBody>) -> Reply<JobReply> {
     if bytes.len() > MAX_ARCHIVE_BYTES {
         return Err(too_large("archive_too_large", "the archive"));
     }
-    let digest = scope::challenge_of(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
+    let digest = sha256(&bytes);
     let (job, expires) = file_job(
         &d,
         &body.project,
@@ -3347,7 +3576,9 @@ async fn runner_poll(
         let job = inner.jobs.poll(now, inner.grants.gate_mut(), &runner);
         let mut out = HeaderMap::new();
         let serves_recipes = d.config.recipes.values().any(|r| r.runner == runner);
-        if serves_recipes && !inner.catalogs.contains_key(&runner) {
+        if serves_recipes
+            && (!inner.catalogs.contains_key(&runner) || inner.catalog_wanted.contains(&runner))
+        {
             out.insert(
                 CATALOG_HEADER,
                 axum::http::HeaderValue::from_static(CATALOG_WANTED),
@@ -3474,7 +3705,10 @@ async fn runner_recipes(State(d): App, headers: HeaderMap, body: Bytes) -> Reply
             "shoephoned: runner {runner:?} did not list configured recipe {name:?}; requests for it are refused"
         ));
     }
-    d.with(|inner| inner.catalogs.insert(runner, kept))?;
+    d.with(|inner| {
+        inner.catalog_wanted.remove(&runner);
+        inner.catalogs.insert(runner, kept);
+    })?;
     Ok(Json(reply))
 }
 

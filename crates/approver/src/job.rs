@@ -27,12 +27,17 @@
 use crate::host::{Duration, SystemTime, UNIX_EPOCH};
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
 use crate::gate::{Gate, Occupant};
-use crate::grant::{Entropy, Policy, Refusal, constant_time_eq, hex_nonce, match_code, printable};
+use crate::grant::{
+    Entropy, LedgerFacts, Policy, Refusal, constant_time_eq, hex_nonce, match_code, printable,
+};
 use crate::scope::{ApplyScope, RecipeScope, TrustScope};
 
 /// What a job asks for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobKind {
     /// Trust a code change, identified by the digest of its archive.
     Trust { archive_sha256: String },
@@ -63,7 +68,7 @@ impl JobKind {
 }
 
 /// The scope the approver signs, as the daemon enforces it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobScope {
     Trust(TrustScope),
     Apply(ApplyScope),
@@ -113,7 +118,7 @@ impl JobScope {
 /// `errors` is Terraform's own error text, cleaned and bounded by the
 /// runner, and only ever set on a failed plan of a Terraform job (see
 /// [`crate::text::MAX_FAILURE_ERRORS`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Failure {
     pub category: String,
     pub addresses: Vec<String>,
@@ -122,7 +127,7 @@ pub struct Failure {
 }
 
 /// How a job ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobResult {
     Trusted,
     Applied,
@@ -143,7 +148,7 @@ pub enum JobResult {
 }
 
 /// Where a job is in its life.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum JobState {
     /// Filed, not yet picked up by the project's runner.
     Queued,
@@ -166,7 +171,7 @@ pub enum JobState {
     Done(JobResult),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Job {
     pub id: u64,
     pub project: String,
@@ -264,9 +269,18 @@ pub enum JobEvent {
     },
 }
 
+/// Whether `scope` is one that [`Jobs::submit`] would have taken for `job`.
+fn scope_fits(scope: &JobScope, job: &Job) -> bool {
+    scope.is_well_formed() && scope.matches(&job.kind) && scope.project() == job.project
+}
+
+fn is_hex(s: &str) -> bool {
+    s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// A job plus what the policy said when it was filed. `approve` takes no
 /// policy, so the two limits it enforces travel with the job.
-#[derive(Debug)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Entry {
     job: Job,
     /// When the scope was submitted, i.e. how old the plan is.
@@ -490,6 +504,76 @@ enum Class {
     Recipe,
 }
 
+/// Every job, in the form that outlives the process: what [`Jobs::snapshot`]
+/// gives and [`Jobs::restore`] takes. Each job is kept as a value of its own,
+/// so that one that cannot be read is dropped without the others.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobsSnapshot {
+    #[serde(default)]
+    pub jobs: Vec<Value>,
+    /// The latest time the instance had seen.
+    #[serde(default = "epoch")]
+    pub high_water: SystemTime,
+}
+
+fn epoch() -> SystemTime {
+    UNIX_EPOCH
+}
+
+impl Default for JobsSnapshot {
+    fn default() -> Self {
+        JobsSnapshot {
+            jobs: Vec::new(),
+            high_water: UNIX_EPOCH,
+        }
+    }
+}
+
+/// One job as saved: the job, its limits, and the runner that served it then.
+#[derive(Serialize, Deserialize)]
+struct SavedJob {
+    runner: String,
+    entry: Entry,
+}
+
+/// The id in a saved job, read without reading the rest of it.
+fn saved_id(job: &Value) -> Option<u64> {
+    job.pointer("/entry/job/id")?.as_u64()
+}
+
+impl JobsSnapshot {
+    /// The ids [`Jobs::restore`] asks the ledger about.
+    pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.jobs.iter().filter_map(saved_id)
+    }
+
+    /// Whether `other` holds the same jobs. The high-water mark is left out,
+    /// as in [`crate::grant::Snapshot::same_state`].
+    pub fn same_state(&self, other: &JobsSnapshot) -> bool {
+        self.jobs == other.jobs
+    }
+}
+
+/// A saved job or attest request that was not brought back, for the daemon to
+/// log. It names the id and the reason and nothing the job held.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dropped {
+    /// `job` or `attest request`.
+    pub what: &'static str,
+    /// `None` when the saved text does not give one.
+    pub id: Option<u64>,
+    pub why: &'static str,
+}
+
+impl std::fmt::Display for Dropped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.id {
+            Some(id) => write!(f, "{} {id}: {}", self.what, self.why),
+            None => write!(f, "a saved {}: {}", self.what, self.why),
+        }
+    }
+}
+
 /// Every job this instance has seen, and the rules for moving them along.
 #[derive(Debug)]
 pub struct Jobs {
@@ -517,6 +601,135 @@ impl Jobs {
             events: Vec::new(),
             high_water: UNIX_EPOCH,
         }
+    }
+
+    /// What [`Jobs::restore`] needs to bring the jobs back.
+    pub fn snapshot(&self) -> JobsSnapshot {
+        let saved = |entry: &Entry| {
+            let runner = self.runner_for(&entry.job).unwrap_or_default().to_owned();
+            serde_json::to_value(SavedJob {
+                runner,
+                entry: entry.clone(),
+            })
+            // Nothing in a job fails to serialize; a null is dropped at
+            // the next start.
+            .unwrap_or_default()
+        };
+        JobsSnapshot {
+            jobs: self.entries.iter().map(saved).collect(),
+            high_water: self.high_water,
+        }
+    }
+
+    /// Take up where a snapshot left off, keeping only what the audit ledger
+    /// and the configuration both stand behind. Call it once, on a fresh
+    /// instance that already has its projects and recipes. It returns what
+    /// it left out.
+    ///
+    /// A job comes back only if the ledger shows, for its id, what its state
+    /// claims: a job not yet over was filed (with this kind, for this
+    /// project or recipe) and has not ended, one still to be decided has no
+    /// approval, and an approved or claimed one has. A finished job can
+    /// grant nothing and needs no line. A job whose project or recipe now
+    /// has another runner, or none, is dropped whatever its state.
+    pub fn restore(&mut self, snapshot: JobsSnapshot, ledger: &LedgerFacts) -> Vec<Dropped> {
+        let mut dropped = Vec::new();
+        for value in snapshot.jobs {
+            let id = saved_id(&value);
+            // The parse error could quote what the job holds, so it goes no
+            // further than this.
+            let why = match serde_json::from_value::<SavedJob>(value) {
+                Err(_) => "it cannot be read",
+                Ok(saved) => match self.refusal(&saved, ledger) {
+                    Some(why) => why,
+                    None => {
+                        self.entries.push(saved.entry);
+                        continue;
+                    }
+                },
+            };
+            dropped.push(Dropped {
+                what: "job",
+                id,
+                why,
+            });
+        }
+        self.high_water = self.high_water.max(snapshot.high_water);
+        dropped
+    }
+
+    /// Why a saved job may not come back, if it may not.
+    fn refusal(&self, saved: &SavedJob, ledger: &LedgerFacts) -> Option<&'static str> {
+        let job = &saved.entry.job;
+        if self.index(job.id).is_some() {
+            return Some("its id is saved twice");
+        }
+        if self.runner_for(job) != Some(saved.runner.as_str()) {
+            return Some("its project or recipe has another runner now, or none");
+        }
+        let fits = match &job.state {
+            JobState::Working { runner } => *runner == saved.runner,
+            JobState::Waiting { scope, nonce, .. } => {
+                scope_fits(scope, job) && nonce.len() == 64 && is_hex(nonce)
+            }
+            JobState::Approved { scope } => scope_fits(scope, job),
+            JobState::Queued | JobState::Claimed | JobState::Done(_) => true,
+        };
+        if !fits {
+            return Some("its saved state does not fit it");
+        }
+        let approved = match job.state {
+            JobState::Done(_) => return None,
+            JobState::Queued | JobState::Working { .. } | JobState::Waiting { .. } => false,
+            JobState::Approved { .. } | JobState::Claimed => true,
+        };
+        let filed = ledger
+            .job_requested
+            .get(&job.id)
+            .is_some_and(|(kind, name)| kind == job.kind.name() && *name == job.project);
+        if !filed {
+            Some("the ledger does not show it filed")
+        } else if ledger.job_ended.contains(&job.id) {
+            Some("the ledger shows it over")
+        } else if ledger.job_approved.contains(&job.id) != approved {
+            Some("the ledger does not agree about its approval")
+        } else {
+            None
+        }
+    }
+
+    /// Whether job `id` awaits a verdict, and so holds the gate's slot.
+    pub fn waits_in_slot(&self, id: u64) -> bool {
+        self.index(id).is_some_and(|i| self.entries[i].awaiting())
+    }
+
+    /// Every job this instance holds.
+    pub fn all(&self) -> impl Iterator<Item = &Job> {
+        self.entries.iter().map(|e| &e.job)
+    }
+
+    /// Forget a restored job that lacks something it needs to go on.
+    pub fn discard(&mut self, id: u64) {
+        self.entries.retain(|e| e.job.id != id);
+    }
+
+    /// Drop each job that awaits a verdict without holding the gate's slot,
+    /// which would let a second request in beside it. The state is written
+    /// whole, so this is a file that was edited or damaged.
+    pub fn drop_unslotted(&mut self, holder: Option<Occupant>) -> Vec<Dropped> {
+        let mut dropped = Vec::new();
+        self.entries.retain(|e| {
+            let keep = !e.awaiting() || holder == Some(Occupant::Job(e.job.id));
+            if !keep {
+                dropped.push(Dropped {
+                    what: "job",
+                    id: Some(e.job.id),
+                    why: "it does not hold the slot it waits in",
+                });
+            }
+            keep
+        });
+        dropped
     }
 
     /// Set the recipes this instance knows, replacing any set before. A
@@ -1030,7 +1243,7 @@ impl Jobs {
     }
 
     /// The runner reports how a claimed job ended. A result for an id this
-    /// instance does not know (the daemon restarted mid-apply) is accepted
+    /// instance does not know (the daemon lost it mid-apply) is accepted
     /// only as `OutcomeUnknown`, and recorded as a bare event for `project`, which the runner
     /// must serve.
     pub fn finish(
@@ -3205,5 +3418,218 @@ mod tests {
             Ok(()),
             "the runner's re-sent result for the forgotten job is recorded"
         );
+    }
+
+    /// A job `web` of `kind` brought to `state`, the ledger lines that go
+    /// with it, and the fresh instance's verdict on restoring it.
+    mod restore {
+        use super::*;
+
+        fn facts(entries: &[JobEvent]) -> LedgerFacts {
+            let mut facts = LedgerFacts::default();
+            for event in entries {
+                facts.record(&crate::store::LedgerEntry::from(event));
+            }
+            facts
+        }
+
+        /// The job, brought to the named state by the ordinary calls, with
+        /// the events those calls produced.
+        fn at(state: &str, id: u64, rig: &mut Rig) -> Vec<JobEvent> {
+            rig.request(t(0), id, trust_kind()).unwrap();
+            if state != "queued" {
+                rig.jobs.poll(t(1), &mut rig.gate, "runner-a").unwrap();
+            }
+            if matches!(state, "waiting" | "approved" | "claimed" | "done") {
+                rig.submit(t(2), id, trust_scope()).unwrap();
+            }
+            if matches!(state, "approved" | "claimed" | "done") {
+                let JobState::Waiting { nonce, scope, .. } =
+                    rig.jobs.job(t(2), id).unwrap().state.clone()
+                else {
+                    panic!("not waiting");
+                };
+                rig.jobs
+                    .approve(t(3), &mut rig.gate, &rig.policy, id, &nonce, &scope)
+                    .unwrap();
+            }
+            if matches!(state, "claimed" | "done") {
+                rig.jobs.claim(t(4), "runner-a", id).unwrap();
+            }
+            if state == "done" {
+                rig.jobs
+                    .finish(t(5), "runner-a", "web", id, JobResult::Trusted)
+                    .unwrap();
+            }
+            rig.jobs.take_events()
+        }
+
+        fn restored(rig: &Rig, facts: &LedgerFacts) -> (Jobs, Vec<Dropped>) {
+            let text = serde_json::to_string(&rig.jobs.snapshot()).unwrap();
+            let mut after = jobs();
+            let dropped = after.restore(serde_json::from_str(&text).unwrap(), facts);
+            (after, dropped)
+        }
+
+        /// Kept as it was with the events its life produced; dropped with no
+        /// ledger at all, and with each contradiction.
+        fn row(state: &str, contradictions: &[JobEvent], needs_approval: Option<bool>) {
+            let mut rig = Rig::new();
+            let events = at(state, 7, &mut rig);
+            let (mut after, dropped) = restored(&rig, &facts(&events));
+            assert_eq!(dropped, [], "{state}");
+            assert_eq!(after.job(t(6), 7), rig.jobs.job(t(6), 7), "{state}");
+
+            let unrequested: Vec<JobEvent> = events
+                .iter()
+                .filter(|e| !matches!(e, JobEvent::Requested { .. }))
+                .cloned()
+                .collect();
+            let mut wrong = vec![unrequested];
+            if needs_approval == Some(true) {
+                wrong.push(
+                    events
+                        .iter()
+                        .filter(|e| !matches!(e, JobEvent::Approved { .. }))
+                        .cloned()
+                        .collect(),
+                );
+            }
+            for extra in contradictions {
+                let mut all = events.clone();
+                all.push(extra.clone());
+                wrong.push(all);
+            }
+            for events in wrong {
+                let (mut after, dropped) = restored(&rig, &facts(&events));
+                assert_eq!(dropped.len(), 1, "{state}: {events:?}");
+                assert_eq!(dropped[0].id, Some(7));
+                assert!(after.job(t(6), 7).is_none(), "{state}");
+            }
+        }
+
+        fn approved() -> JobEvent {
+            JobEvent::Approved {
+                id: 7,
+                project: "web".into(),
+                at: t(3),
+            }
+        }
+
+        fn ended() -> [JobEvent; 3] {
+            let (id, at) = (7, t(5));
+            let project = || "web".to_owned();
+            [
+                JobEvent::Declined {
+                    id,
+                    project: project(),
+                    at,
+                },
+                JobEvent::Killed {
+                    id,
+                    project: project(),
+                    at,
+                },
+                JobEvent::OutcomeUnknown {
+                    id,
+                    project: project(),
+                    at,
+                },
+            ]
+        }
+
+        fn verdict_or_end() -> Vec<JobEvent> {
+            let mut all = vec![approved()];
+            all.extend(ended());
+            all
+        }
+
+        #[test]
+        fn queued() {
+            row("queued", &verdict_or_end(), None);
+        }
+
+        #[test]
+        fn working() {
+            row("working", &verdict_or_end(), None);
+        }
+
+        #[test]
+        fn waiting() {
+            row("waiting", &verdict_or_end(), None);
+        }
+
+        #[test]
+        fn approved_job() {
+            row("approved", &ended(), Some(true));
+        }
+
+        #[test]
+        fn claimed() {
+            row("claimed", &ended(), Some(true));
+        }
+
+        #[test]
+        fn done_needs_nothing() {
+            let mut rig = Rig::new();
+            at("done", 7, &mut rig);
+            let (mut after, dropped) = restored(&rig, &LedgerFacts::default());
+            assert_eq!(dropped, []);
+            assert_eq!(after.job(t(6), 7), rig.jobs.job(t(6), 7));
+        }
+
+        #[test]
+        fn a_line_for_another_project_or_kind_does_not_back_a_job() {
+            let mut rig = Rig::new();
+            let events = at("waiting", 7, &mut rig);
+            for change in [("db", "trust"), ("web", "apply")] {
+                let mut facts = facts(&events);
+                facts
+                    .job_requested
+                    .insert(7, (change.1.to_owned(), change.0.to_owned()));
+                assert_eq!(restored(&rig, &facts).1.len(), 1, "{change:?}");
+            }
+        }
+
+        #[test]
+        fn one_of_two_jobs_is_dropped_and_the_other_kept() {
+            let mut rig = Rig::new();
+            let mut events = at("claimed", 7, &mut rig);
+            rig.jobs
+                .request(
+                    t(10),
+                    &mut rig.gate,
+                    &rig.policy,
+                    &mut rig.entropy,
+                    8,
+                    "backup",
+                    recipe_kind(),
+                    "back it up",
+                )
+                .unwrap();
+            events.extend(rig.jobs.take_events());
+            let mut both = facts(&events);
+            both.job_approved.remove(&7);
+            let (mut after, dropped) = restored(&rig, &both);
+            assert_eq!(dropped.len(), 1, "{dropped:?}");
+            assert_eq!(dropped[0].id, Some(7));
+            assert!(after.job(t(11), 8).is_some());
+        }
+
+        #[test]
+        fn a_saved_job_that_cannot_be_read_is_dropped_alone() {
+            let mut rig = Rig::new();
+            let events = at("claimed", 7, &mut rig);
+            let mut snapshot = rig.jobs.snapshot();
+            let mut unknown = snapshot.jobs[0].clone();
+            unknown["entry"]["job"]["id"] = 9.into();
+            unknown["entry"]["job"]["state"] = "Paused".into();
+            snapshot.jobs.push(unknown);
+            let mut after = jobs();
+            let dropped = after.restore(snapshot, &facts(&events));
+            assert_eq!(dropped.len(), 1, "{dropped:?}");
+            assert_eq!(dropped[0].id, Some(9));
+            assert!(after.job(t(6), 7).is_some());
+        }
     }
 }
