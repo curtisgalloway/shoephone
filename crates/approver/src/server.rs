@@ -693,16 +693,22 @@ impl Daemon {
         }
         let runner_keys = Verifier::new(config.runner_keys()?);
         let caller_keys = config.caller_keys()?.map(Verifier::callers);
-        // A used sign-in that cannot be read is one a seal may still open, so
-        // no seal made before this start is taken: the key is replaced.
-        let forgotten = saved.as_ref().is_some_and(|s| {
-            let unreadable = |v| <UsedSignin as serde::Deserialize>::deserialize(v).is_err();
-            s.signins.iter().any(unreadable)
+        // The used sign-ins are known to be complete only from a saved state
+        // that is taken up with every one of them read. Else a seal made
+        // before this start could open a second session, so no seal made
+        // before is taken: the key is replaced, or the daemon does not start.
+        let complete = saved.as_ref().is_some_and(|s| {
+            let readable = |v| <UsedSignin as serde::Deserialize>::deserialize(v).is_ok();
+            s.signins.iter().all(readable)
         });
         let seal = match caller_keys {
             // Made here, so that no stranger's request is what writes it.
-            Some(_) if forgotten => Some(SealKey(storage.replace_seal_key()?)),
-            Some(_) => Some(SealKey(storage.load_or_create_seal_key()?)),
+            Some(_) if complete => Some(SealKey(storage.load_or_create_seal_key()?)),
+            Some(_) => Some(SealKey(storage.replace_seal_key().map_err(|e| {
+                format!(
+                    "the sign-in seal key cannot be replaced, so the daemon does not start: {e}"
+                )
+            })?)),
             None => None,
         };
         if seal.is_some() {
@@ -809,7 +815,9 @@ impl Daemon {
         let now = self.host.now();
         let pushes = self.drain_and_append(&mut inner, now);
         inner.held = pushes;
-        if restored || !inner.dead_blobs.is_empty() {
+        // With sign-in on, a state is written from the first start on: the
+        // next one replaces the seal key if it finds none.
+        if restored || !inner.dead_blobs.is_empty() || self.seal.is_some() {
             self.persist_state(&mut inner);
         }
         Ok(())

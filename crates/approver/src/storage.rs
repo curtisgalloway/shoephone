@@ -99,7 +99,7 @@ pub trait Storage: Send + Sync {
     fn load_or_create_seal_key(&self) -> Result<[u8; 32], String>;
 
     /// Make a new key in place of the old one, so that nothing sealed before
-    /// opens: for a daemon that cannot read which sign-ins were used.
+    /// opens: for a daemon that does not know every sign-in that was used.
     fn replace_seal_key(&self) -> Result<[u8; 32], String>;
 
     /// Keep a device change to be announced by a daemon that can send it.

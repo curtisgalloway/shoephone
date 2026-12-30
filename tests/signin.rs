@@ -1352,3 +1352,67 @@ async fn enrollment_needs_no_lock_for_the_announcement_queue() {
     })
     .await;
 }
+
+/// Start a sign-in, do `to_state` to the saved state, start again and finish
+/// it.
+async fn finished_after(name: &str, to_state: fn(&Path)) -> (u16, String) {
+    let s = setup(name, true);
+    let base = serve(&s.config, &s.host).await;
+    let (s, unused) = blocking(move || {
+        let mut phone = enroll(&s.dir, &base, "phone");
+        let unused = phone.signing_in(&base);
+        (s, unused)
+    })
+    .await;
+    to_state(&s.dir.join("state.json"));
+    let base = serve(&s.config, &s.host).await;
+    blocking(move || post(&base, "/api/signin/finish", &Vec::new(), unused).refusal()).await
+}
+
+#[tokio::test]
+async fn a_seal_holds_over_a_restart_only_with_the_whole_saved_state() {
+    let intact = finished_after("state-intact", |_| {}).await;
+    assert_eq!(intact.0, 200, "{intact:?}");
+    let missing = finished_after("state-missing", |path| {
+        std::fs::remove_file(path).unwrap();
+    })
+    .await;
+    let unparsable = finished_after("state-unparsable", |path| {
+        std::fs::write(path, b"{\"version\": 1,").unwrap();
+    })
+    .await;
+    let version = finished_after("state-version", |path| {
+        let mut saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        saved["version"] = json!(999);
+        std::fs::write(path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    })
+    .await;
+    for got in [missing, unparsable, version] {
+        assert_eq!(got, refusal(403, "bad_signin"));
+    }
+}
+
+#[test]
+fn a_first_start_leaves_what_the_next_one_keeps_the_seal_key_by() {
+    let s = setup("first-start", true);
+    drop(daemon(&s.config, &s.host));
+    let key = std::fs::read(s.dir.join("seal.key")).unwrap();
+    drop(daemon(&s.config, &s.host));
+    assert_eq!(std::fs::read(s.dir.join("seal.key")).unwrap(), key);
+}
+
+#[test]
+fn a_seal_key_that_cannot_be_replaced_stops_the_start() {
+    let s = setup("key-stuck", true);
+    // No saved state, so the key is to be replaced, and cannot be.
+    std::fs::create_dir(s.dir.join("seal.key")).unwrap();
+    let secrets = Secrets {
+        ca_key: std::fs::read_to_string(&s.config.ca_key).unwrap(),
+        apns_key: None,
+    };
+    let storage = Box::new(FileStorage::new(&s.dir));
+    let why = Daemon::new(s.config.clone(), secrets, storage, s.host.clone())
+        .err()
+        .expect("no start");
+    assert!(why.contains("does not start"), "{why}");
+}
