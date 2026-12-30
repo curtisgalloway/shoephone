@@ -1170,6 +1170,7 @@ async fn repeating_or_failing_an_approval_writes_the_state_once() {
     // Each write is a new file renamed into place.
     let file = || std::fs::metadata(&path).unwrap().ino();
     let finish = format!("{}/api/approve/finish", f.base);
+    let decline = format!("{}/api/decline", f.base);
 
     let before = file();
     let options = f.post("/api/approve/start", json!({ "id": id })).await;
@@ -1186,6 +1187,10 @@ async fn repeating_or_failing_an_approval_writes_the_state_once() {
         let (status, _) = http("POST", finish.clone(), Some(body)).await;
         assert_ne!(status, 200);
         assert_eq!(file(), started, "a finish for {wrong} that fails");
+        let body = json!({ "id": id + 1 });
+        let (status, _) = http("POST", decline.clone(), Some(body)).await;
+        assert_ne!(status, 200);
+        assert_eq!(file(), started, "a decline of another id");
     }
     // Past half its time, a start begins again, so that there is always time
     // to answer.
