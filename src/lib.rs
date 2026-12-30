@@ -11,11 +11,13 @@
 //! enforces the window, the per-host principal, the rate cap and the nonce,
 //! and treats every byte the CLI sends as untrusted.
 
+pub mod ca;
 pub mod client;
 pub mod exit;
+pub mod native;
 pub mod runner;
 pub mod session;
 
 pub use shoephone_approver::{
-    api, attest, ca, config, gate, grant, job, notify, runner_auth, scope, server, store, text,
+    api, attest, config, gate, grant, host, job, notify, runner_auth, scope, server, store, text,
 };

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use shoephone::api::{ApplyBody, TrustBody};
+use shoephone::ca::UserCaFiles as _;
 use shoephone::client::Error;
 use shoephone::exit::Status;
 

@@ -34,3 +34,5 @@ webauthn-rs = { version = "0.5.5", features = [
     # the daemon reads to refuse synced passkeys.
     "danger-credential-internals",
 ] }
+# std's own clock types on a normal machine; the browser's on WebAssembly.
+web-time = "1"

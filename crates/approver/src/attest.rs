@@ -21,8 +21,8 @@
 //! and it counts against the rate cap like any other request. A decline or
 //! a timeout costs the usual cooldown.
 
+use crate::host::{Duration, SystemTime};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, SystemTime};
 
 use crate::gate::{Gate, Occupant};
 use crate::grant::{Entropy, Policy, Refusal, constant_time_eq, hex_nonce, match_code, printable};

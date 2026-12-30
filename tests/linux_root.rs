@@ -53,6 +53,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use shoephone::api::{ApplyBody, TrustBody};
+use shoephone::ca::UserCaFiles as _;
 use shoephone::client::Client;
 use shoephone::runner::approval::public_key_text;
 use shoephone::runner::config::{ApprovalConfig, ApproverConfig, RecipeConfig, RunnerConfig};

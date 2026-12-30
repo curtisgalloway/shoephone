@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shoephone::api::{ErrorReply, RequestBody, RequestState};
-use shoephone::ca::UserCa;
+use shoephone::ca::{UserCa, UserCaFiles as _};
 use shoephone::client::Error;
 use shoephone::exit::Status;
 use shoephone::notify::NotifyConfig;

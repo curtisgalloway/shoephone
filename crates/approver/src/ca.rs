@@ -9,7 +9,6 @@
 //! makes a policy decision.
 
 use std::fmt;
-use std::path::Path;
 
 use ssh_key::certificate::{Builder, CertType};
 use ssh_key::rand_core::{OsRng, RngCore};
@@ -91,14 +90,9 @@ impl fmt::Debug for UserCa {
 }
 
 impl UserCa {
-    /// Load the CA from an unencrypted OpenSSH private key file. The daemon
-    /// runs headless, so the file must not carry a passphrase; the disk
-    /// encryption under it is the protection at rest.
-    pub fn from_openssh_file(path: &Path) -> Result<Self, Error> {
-        let pem = std::fs::read(path).map_err(Error::Io)?;
-        Self::from_openssh(&pem)
-    }
-
+    /// Load the CA from an unencrypted OpenSSH private key. The daemon runs
+    /// headless, so the key must not carry a passphrase; the disk
+    /// encryption under its file is the protection at rest.
     pub fn from_openssh(pem: &[u8]) -> Result<Self, Error> {
         let key = PrivateKey::from_openssh(pem)?;
         if key.is_encrypted() {
@@ -123,11 +117,9 @@ impl UserCa {
         Ok(Self { key })
     }
 
-    /// Write the private key, unencrypted, for the enrollment command. The
-    /// caller is responsible for the file's mode and owner.
-    pub fn write_openssh_file(&self, path: &Path) -> Result<(), Error> {
-        let pem = self.key.to_openssh(LineEnding::LF)?;
-        write_new_private(path, pem.as_bytes())
+    /// The private key, unencrypted, for the enrollment command to write.
+    pub fn private_key_text(&self) -> Result<impl std::ops::Deref<Target = String> + use<>, Error> {
+        Ok(self.key.to_openssh(LineEnding::LF)?)
     }
 
     /// The line that goes in every host's `TrustedUserCAKeys` file.
@@ -168,26 +160,8 @@ impl UserCa {
     }
 }
 
-/// Create a private key file that did not exist before, mode 0600, never
-/// following a symlink and never truncating. A check-then-write with a
-/// truncating open has a window in which a planted symlink or a racing
-/// second run replaces the key; `create_new` closes it.
-pub fn write_new_private(path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    use std::io::Write;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut f = options.open(path).map_err(Error::Io)?;
-    f.write_all(bytes).map_err(Error::Io)?;
-    f.sync_all().map_err(Error::Io)
-}
-
-fn unix(t: std::time::SystemTime) -> u64 {
-    t.duration_since(std::time::UNIX_EPOCH)
+fn unix(t: crate::host::SystemTime) -> u64 {
+    t.duration_since(crate::host::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }
@@ -195,6 +169,7 @@ fn unix(t: std::time::SystemTime) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use std::time::{Duration, UNIX_EPOCH};
 
     fn subject() -> PrivateKey {
@@ -272,42 +247,5 @@ mod tests {
             std::fs::write(dir.join("ca.pub"), ca.public_key_line().unwrap()).unwrap();
             std::fs::write(dir.join("id-cert.pub"), text).unwrap();
         }
-    }
-
-    #[test]
-    fn ca_file_round_trips_and_rejects_the_wrong_material() {
-        let ca = UserCa::generate("shoephone user CA").unwrap();
-        let dir = std::env::temp_dir().join(format!("shoephone-ca-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("user_ca");
-        ca.write_openssh_file(&path).unwrap();
-        let again = UserCa::from_openssh_file(&path).unwrap();
-        assert_eq!(again.fingerprint(), ca.fingerprint());
-        assert!(
-            matches!(ca.write_openssh_file(&path), Err(Error::Io(ref e)) if e.kind() == std::io::ErrorKind::AlreadyExists),
-            "never overwrites an existing key"
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
-        assert_eq!(
-            again.public_key_line().unwrap(),
-            ca.public_key_line().unwrap()
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
-
-        assert!(matches!(
-            UserCa::from_openssh_file(Path::new("/nonexistent/user_ca")),
-            Err(Error::Io(_))
-        ));
-        assert!(matches!(
-            UserCa::from_openssh(b"not a key"),
-            Err(Error::Key(_))
-        ));
     }
 }

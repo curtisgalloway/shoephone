@@ -11,9 +11,9 @@
 //! the phone fetches the state from the daemon. A forged or replayed push
 //! at worst opens the page onto an empty list.
 
+use crate::host::{Duration, SystemTime};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
 
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde::{Deserialize, Serialize};
@@ -345,10 +345,9 @@ const RECORD_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const APPLE_REFERENCE_DATE: i64 = 978_307_200;
 
 impl Apns {
-    pub fn new(config: ApnsConfig) -> Result<Self, String> {
-        let pem = std::fs::read(&config.key_file)
-            .map_err(|e| format!("apns key_file {}: {e}", config.key_file.display()))?;
-        let key = EncodingKey::from_ec_pem(&pem)
+    /// `pem` is the text of `config.key_file`.
+    pub fn new(config: ApnsConfig, pem: &str) -> Result<Self, String> {
+        let key = EncodingKey::from_ec_pem(pem.as_bytes())
             .map_err(|e| format!("apns key_file {}: {e}", config.key_file.display()))?;
         // reqwest is built without a crypto provider so that it shares
         // ring with ureq instead of dragging in a second one; someone has
@@ -679,16 +678,14 @@ mod tests {
     const TEST_P8: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg+oKoPfDu7DflZp9l\nfOKPyvzrLjlwKeVXUXXgQCY5nr2hRANCAAS5mnKOiUa2BySN8XGctQKpHZYocfQ/\nWsawjDiBH7HeZz2NDpnF/f3x2j2+VT0soQ250J0rZngMDhnfYg2YrC2H\n-----END PRIVATE KEY-----\n";
 
     fn apns(dir: &std::path::Path) -> Apns {
-        let key_file = dir.join("apns.p8");
-        std::fs::write(&key_file, TEST_P8).unwrap();
-        Apns::new(ApnsConfig {
-            key_file,
+        let config = ApnsConfig {
+            key_file: dir.join("apns.p8"),
             key_id: "ABC123DEFG".into(),
             team_id: "TEAM000000".into(),
             topic: "example.app".into(),
             sandbox: true,
-        })
-        .unwrap()
+        };
+        Apns::new(config, TEST_P8).unwrap()
     }
 
     fn b64url_json(part: &str) -> serde_json::Value {

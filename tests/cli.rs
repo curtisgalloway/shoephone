@@ -8,6 +8,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use shoephone::ca::UserCaFiles as _;
 use shoephone::client::Client;
 use shoephone::exit::Status;
 use shoephone::session::Session;

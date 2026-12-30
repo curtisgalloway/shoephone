@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use shoephone::api::{CATALOG_HEADER, CATALOG_WANTED, MAX_PARAMS_BYTES};
+use shoephone::ca::UserCaFiles as _;
 use shoephone::client::Client;
 use shoephone::config::{Config, RecipeConfig};
 use shoephone::runner::recipe::args_digest;

@@ -6,9 +6,9 @@
 //! principal table is the only place hosts are named; a request for a host
 //! that is not in it is refused before anything else happens.
 
+use crate::host::Duration;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::path::PathBuf;
 
 use serde::Deserialize;
 use ssh_key::{Algorithm, PublicKey};
@@ -85,6 +85,26 @@ pub struct Config {
     pub recipes: BTreeMap<String, RecipeConfig>,
 }
 
+/// Why a configuration text was refused.
+#[derive(Debug)]
+pub enum Error {
+    /// It is not the TOML this expects.
+    Parse(toml::de::Error),
+    /// It parses and says something the daemon will not do.
+    Invalid(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Parse(e) => e.fmt(f),
+            Error::Invalid(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
 /// One recipe, as the daemon knows it.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -137,18 +157,6 @@ pub struct AccessConfig {
     pub client_secret_file: Option<PathBuf>,
 }
 
-impl AccessConfig {
-    pub fn secret(&self) -> Result<String, String> {
-        match (&self.client_secret, &self.client_secret_file) {
-            (Some(s), None) => Ok(s.clone()),
-            (None, Some(path)) => std::fs::read_to_string(path)
-                .map(|s| s.trim().to_owned())
-                .map_err(|e| format!("access client_secret_file {}: {e}", path.display())),
-            _ => Err("[access] needs exactly one of client_secret and client_secret_file".into()),
-        }
-    }
-}
-
 /// Overrides for [`Policy`], in minutes. Anything omitted keeps the default.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -179,12 +187,10 @@ fn default_rp_name() -> String {
 }
 
 impl Config {
-    pub fn from_file(path: &Path) -> Result<Self, String> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| format!("reading {}: {e}", path.display()))?;
-        let config: Config =
-            toml::from_str(&text).map_err(|e| format!("parsing {}: {e}", path.display()))?;
-        config.validate()?;
+    /// The configuration in `text`, checked.
+    pub fn from_toml(text: &str) -> Result<Self, Error> {
+        let config: Config = toml::from_str(text).map_err(Error::Parse)?;
+        config.validate().map_err(Error::Invalid)?;
         Ok(config)
     }
 
@@ -387,6 +393,20 @@ rp_origin = "https://approve.example.internal"
 [principals]
 web01 = "agent-admin:web01"
 "#;
+
+    #[test]
+    fn a_config_parses_from_text() {
+        let c = Config::from_toml(MINIMAL).unwrap();
+        assert_eq!(c.principals["web01"], "agent-admin:web01");
+        assert!(matches!(
+            Config::from_toml("surprise = 1"),
+            Err(Error::Parse(_))
+        ));
+        let bad = MINIMAL.replace("https://", "http://");
+        let err = Config::from_toml(&bad).unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)), "{err}");
+        assert!(err.to_string().contains("https"), "{err}");
+    }
 
     #[test]
     fn minimal_config_parses_with_defaults() {

@@ -26,7 +26,7 @@ use shoephone::api::{
     ApproverState, AttestBody, AttestField, AttestStatus, ErrorReply, RequestBody, RequestState,
     StatusReply,
 };
-use shoephone::ca::UserCa;
+use shoephone::ca::{UserCa, UserCaFiles as _};
 use shoephone::client::Client;
 use shoephone::config::{AttestServiceConfig, Config, PolicyConfig};
 use shoephone::server::Daemon;
@@ -350,7 +350,7 @@ async fn start_with(dir: &Path, policy: PolicyConfig) -> (Client, Arc<Daemon>) {
         .into(),
         recipes: Default::default(),
     };
-    let daemon = Arc::new(Daemon::new(config).unwrap());
+    let daemon = Arc::new(shoephone::native::daemon(config).unwrap());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = daemon.clone().router();

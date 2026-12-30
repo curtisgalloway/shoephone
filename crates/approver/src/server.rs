@@ -26,9 +26,9 @@
 //! [`Grants::approve`] when the assertion verifies. A request that changed
 //! underneath the ceremony is rejected there too.
 
+use crate::host::{Duration, Host, Secrets, SystemTime};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -71,6 +71,7 @@ pub struct Daemon {
     ca: UserCa,
     webauthn: Webauthn,
     store: Store,
+    host: Arc<dyn Host>,
     notifier: Option<Arc<Notifier>>,
     apns: Option<Arc<Apns>>,
     inner: Mutex<Inner>,
@@ -325,8 +326,8 @@ impl From<Refusal> for Fail {
 type Reply<T> = Result<Json<T>, Fail>;
 
 impl Daemon {
-    pub fn new(config: Config) -> Result<Self, String> {
-        let ca = UserCa::from_openssh_file(&config.ca_key).map_err(|e| e.to_string())?;
+    pub fn new(config: Config, secrets: Secrets, host: Arc<dyn Host>) -> Result<Self, String> {
+        let ca = UserCa::from_openssh(secrets.ca_key.as_bytes()).map_err(|e| e.to_string())?;
         let origin = Url::parse(&config.rp_origin).map_err(|e| format!("rp_origin: {e}"))?;
         let webauthn = WebauthnBuilder::new(&config.rp_id, &origin)
             .map_err(|e| format!("webauthn: {e}"))?
@@ -343,16 +344,16 @@ impl Daemon {
                 } else {
                     "will be refused at approval"
                 };
-                eprintln!(
+                host.log(&format!(
                     "shoephoned: device {:?} is a synced credential (backup-eligible); {verb}",
                     device.name
-                );
+                ));
             }
             if device.push_secret_sha256.is_none() {
-                eprintln!(
+                host.log(&format!(
                     "shoephoned: device {:?} has no push secret; it cannot register for notifications until it enrolls again",
                     device.name
-                );
+                ));
             }
         }
         let next_id = store.load_next_id()?;
@@ -363,20 +364,25 @@ impl Daemon {
             // one. If the file cannot be rewritten now, a kill may not have
             // been recorded either (see `persist_state`), so nothing in it
             // is trusted and the daemon starts with nothing open.
-            Some(state) if state.version == STATE_VERSION && Self::rewritable(&store, &state) => {
+            Some(state)
+                if state.version == STATE_VERSION
+                    && Self::rewritable(&store, host.as_ref(), &state) =>
+            {
                 for dropped in grants.restore(state.grants, &store.ledger_facts()?) {
-                    eprintln!("shoephoned: not restoring {dropped}");
+                    host.log(&format!("shoephoned: not restoring {dropped}"));
                 }
                 activities = state.activities;
-                let open = grants.windows(SystemTime::now()).len();
+                let open = grants.windows(host.now()).len();
                 if open > 0 {
-                    eprintln!("shoephoned: restored {open} open window(s) from saved state");
+                    host.log(&format!(
+                        "shoephoned: restored {open} open window(s) from saved state"
+                    ));
                 }
             }
-            Some(state) if state.version != STATE_VERSION => eprintln!(
+            Some(state) if state.version != STATE_VERSION => host.log(&format!(
                 "shoephoned: ignoring saved state of version {}; starting with nothing open",
                 state.version
-            ),
+            )),
             Some(_) => {}
             None => {}
         }
@@ -391,10 +397,10 @@ impl Daemon {
         jobs.set_recipes(config.recipe_infos());
         let mut trusted = BTreeMap::new();
         for dropped in store.reconcile_trusted()? {
-            eprintln!(
+            host.log(&format!(
                 "shoephoned: dropping trust for {:?} (job {}): no matching entry in the ledger",
                 dropped.project, dropped.job
-            );
+            ));
         }
         for record in store.load_trusted()? {
             jobs.set_trusted(
@@ -410,12 +416,16 @@ impl Daemon {
         let notifier = config.notify.clone().map(|n| Arc::new(Notifier::new(n)));
         let apns = match config.apns.clone() {
             Some(c) => {
-                let a = Apns::new(c)?;
-                eprintln!(
+                let pem = secrets
+                    .apns_key
+                    .as_deref()
+                    .ok_or("apns is configured but no key was provided")?;
+                let a = Apns::new(c, pem)?;
+                host.log(&format!(
                     "shoephoned: APNs push through {} for topic {}",
                     a.gateway(),
                     a.topic()
-                );
+                ));
                 Some(Arc::new(a))
             }
             None => None,
@@ -425,6 +435,7 @@ impl Daemon {
             ca,
             webauthn,
             store,
+            host,
             notifier,
             apns,
             inner: Mutex::new(Inner {
@@ -455,13 +466,13 @@ impl Daemon {
 
     /// Whether `state`, just read from the state directory, can be written
     /// back to it.
-    fn rewritable(store: &Store, state: &SavedState) -> bool {
+    fn rewritable(store: &Store, host: &dyn Host, state: &SavedState) -> bool {
         match store.save_state(state) {
             Ok(()) => true,
             Err(e) => {
-                eprintln!(
+                host.log(&format!(
                     "shoephoned: the saved state cannot be rewritten ({e}); starting with nothing open"
-                );
+                ));
                 false
             }
         }
@@ -493,8 +504,8 @@ impl Daemon {
         let out = f(&mut inner);
         let pushes = self.drain_and_append(&mut inner);
         let targets = push_targets(&inner);
-        let badge = badge_count(&mut inner, SystemTime::now());
-        let reaped = reap_activities(&mut inner, SystemTime::now());
+        let badge = badge_count(&mut inner, self.host.now());
+        let reaped = reap_activities(&mut inner, self.host.now());
         self.persist_state(&mut inner);
         drop(inner);
         self.dispatch_pushes(pushes, targets, badge);
@@ -539,10 +550,14 @@ impl Daemon {
         match self.store.save_state(&current) {
             Ok(()) => inner.saved = Some(current),
             Err(e) => {
-                eprintln!("shoephoned: saving state: {e}; a restart will close every open window");
+                self.host.log(&format!(
+                    "shoephoned: saving state: {e}; a restart will close every open window"
+                ));
                 inner.saved = None;
                 if let Err(e) = self.store.clear_state() {
-                    eprintln!("shoephoned: {e}; a restart may load an older saved state");
+                    self.host.log(&format!(
+                        "shoephoned: {e}; a restart may load an older saved state"
+                    ));
                 }
             }
         }
@@ -554,26 +569,13 @@ impl Daemon {
     pub fn reap_expired(&self) {
         let reaped = {
             let mut inner = self.inner.lock().expect("daemon lock");
-            let reaped = reap_activities(&mut inner, SystemTime::now());
+            let reaped = reap_activities(&mut inner, self.host.now());
             // Also the retry for a write that failed earlier; it is a no-op
             // when nothing changed since the last successful one.
             self.persist_state(&mut inner);
             reaped
         };
         self.dispatch_activity_ends(reaped);
-    }
-
-    /// Check for expired windows every [`REAP_INTERVAL`] for as long as the
-    /// runtime lives. Needs a tokio runtime.
-    pub fn spawn_reaper(self: &Arc<Self>) {
-        let d = self.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(REAP_INTERVAL);
-            loop {
-                tick.tick().await;
-                d.reap_expired();
-            }
-        });
     }
 
     /// Like [`Daemon::with`], but for calls that must refuse rather than
@@ -622,8 +624,8 @@ impl Daemon {
             Err(e) => Err(e),
         };
         let targets = push_targets(&inner);
-        let badge = badge_count(&mut inner, SystemTime::now());
-        let reaped = reap_activities(&mut inner, SystemTime::now());
+        let badge = badge_count(&mut inner, self.host.now());
+        let reaped = reap_activities(&mut inner, self.host.now());
         self.persist_state(&mut inner);
         drop(inner);
         self.dispatch_pushes(pushes, targets, badge);
@@ -663,7 +665,7 @@ impl Daemon {
                 .chain(attest_events.iter().map(LedgerEntry::from))
                 .collect();
             if let Err(e) = self.store.append_ledger(&entries) {
-                eprintln!("shoephoned: ledger: {e}");
+                self.host.log(&format!("shoephoned: ledger: {e}"));
                 inner.ledger_failed = Some(e);
             }
         }
@@ -672,7 +674,7 @@ impl Daemon {
             match self.store.save_next_id(next_id) {
                 Ok(()) => inner.persisted_next_id = next_id,
                 Err(e) => {
-                    eprintln!("shoephoned: next_id: {e}");
+                    self.host.log(&format!("shoephoned: next_id: {e}"));
                     inner.ledger_failed = Some(e);
                 }
             }
@@ -703,10 +705,11 @@ impl Daemon {
         {
             let n = n.clone();
             let pushes = pushes.clone();
+            let host = self.host.clone();
             let push = move || {
                 for p in pushes {
                     if let Err(e) = n.send(p) {
-                        eprintln!("shoephoned: {e}");
+                        host.log(&format!("shoephoned: {e}"));
                     }
                 }
             };
@@ -725,6 +728,7 @@ impl Daemon {
             && let Ok(h) = tokio::runtime::Handle::try_current()
         {
             let a = a.clone();
+            let host = self.host.clone();
             h.spawn(async move {
                 for p in &pushes {
                     for (t, kinds) in &targets {
@@ -735,10 +739,8 @@ impl Daemon {
                         }
                         match a.send(*p, t, badge).await {
                             Delivery::Sent => {}
-                            Delivery::Unregistered => eprintln!(
-                                "shoephoned: apns rejected a device token as unregistered; the app re-registers on launch"
-                            ),
-                            Delivery::Failed(e) => eprintln!("shoephoned: {e}"),
+                            Delivery::Unregistered => host.log("shoephoned: apns rejected a device token as unregistered; the app re-registers on launch"),
+                            Delivery::Failed(e) => host.log(&format!("shoephoned: {e}")),
                         }
                     }
                 }
@@ -756,14 +758,13 @@ impl Daemon {
             && let Ok(h) = tokio::runtime::Handle::try_current()
         {
             let a = a.clone();
+            let host = self.host.clone();
             h.spawn(async move {
                 for r in &reaped {
                     match a.end_activity(&r.token, r.ends_at).await {
                         Delivery::Sent => {}
-                        Delivery::Unregistered => eprintln!(
-                            "shoephoned: apns rejected a Live Activity token as unregistered; dropped"
-                        ),
-                        Delivery::Failed(e) => eprintln!("shoephoned: {e}"),
+                        Delivery::Unregistered => host.log("shoephoned: apns rejected a Live Activity token as unregistered; dropped"),
+                        Delivery::Failed(e) => host.log(&format!("shoephoned: {e}")),
                     }
                 }
             });
@@ -842,12 +843,8 @@ const CATALOG_BODY_LIMIT: usize = 1024 * 1024;
 
 type App = State<Arc<Daemon>>;
 
-fn now() -> SystemTime {
-    SystemTime::now()
-}
-
 /// How often the server looks for windows that expired on their own.
-const REAP_INTERVAL: Duration = Duration::from_secs(15);
+pub const REAP_INTERVAL: Duration = Duration::from_secs(15);
 
 /// What the app icon should read: the things waiting on the person, a
 /// pending request plus a waiting job. Open windows do not count; the Live
@@ -1055,7 +1052,7 @@ async fn page() -> Html<&'static str> {
 }
 
 async fn status(State(d): App) -> Reply<StatusReply> {
-    let now = now();
+    let now = d.host.now();
     let policy = d.config.policy();
     let (devices, windows, job, approvers) = d.with(|inner| {
         settle_lapsed(inner, now, &policy);
@@ -1086,7 +1083,7 @@ async fn request(State(d): App, Json(body): Json<RequestBody>) -> Reply<RequestR
     let wanted = body
         .window_minutes
         .map(|m| Duration::from_secs(m.saturating_mul(60)));
-    let now = now();
+    let now = d.host.now();
     let policy = d.config.policy();
     let ttl = policy.pending_ttl;
     let p = d.audited(|inner| {
@@ -1117,7 +1114,7 @@ async fn request(State(d): App, Json(body): Json<RequestBody>) -> Reply<RequestR
 }
 
 async fn poll(State(d): App, Path(id): Path<u64>) -> Reply<RequestState> {
-    let now = now();
+    let now = d.host.now();
     let state = d.with(|inner| {
         if inner.grants.pending(now).is_some_and(|p| p.id == id) {
             return RequestState::Pending;
@@ -1135,7 +1132,7 @@ async fn poll(State(d): App, Path(id): Path<u64>) -> Reply<RequestState> {
 async fn issue(State(d): App, Json(body): Json<IssueBody>) -> Reply<IssueReply> {
     let key = ca::canonical_public_key(&body.public_key)
         .map_err(|e| Fail::new(StatusCode::BAD_REQUEST, "bad_key", e.to_string()))?;
-    let now = now();
+    let now = d.host.now();
     let (window_id, outcome) = d.audited(|inner| {
         let outcome = inner
             .grants
@@ -1235,7 +1232,7 @@ fn prune_issued_cache(inner: &mut Inner, now: SystemTime) {
 }
 
 async fn kill(State(d): App, Json(body): Json<KillBody>) -> Reply<serde_json::Value> {
-    let now = now();
+    let now = d.host.now();
     match (body.host, body.project) {
         (Some(host), None) => {
             d.with(|inner| {
@@ -1298,7 +1295,7 @@ fn file_job(
     context: Option<&str>,
     check: impl FnOnce(&Inner, &Policy) -> Result<(), Fail>,
 ) -> Result<(Job, u64), Fail> {
-    let now = now();
+    let now = d.host.now();
     let policy = d.config.policy();
     let meta = JobMeta {
         requester: grant::printable(requester, 64),
@@ -1433,7 +1430,7 @@ fn apply_summary(scope: &ApplyScopeWire, display: &DisplayWire) -> SummaryView {
 /// Refuse a request the daemon would refuse anyway before spending any work
 /// on its payload. Read-only; `file_job` still decides, under the lock.
 fn precheck_job(d: &Daemon, project: &str) -> Result<(), Fail> {
-    let (now, policy) = (now(), d.config.policy());
+    let (now, policy) = (d.host.now(), d.config.policy());
     d.audited(|inner| {
         // Settle anything that has timed out first, as `file_job` does, so a
         // lapsed job does not make this say `busy`.
@@ -1553,7 +1550,7 @@ fn timeout_fits(timeout_minutes: u32, policy: &Policy) -> bool {
 /// whatever admission and the gate refuse, then an oversized parameters
 /// text. The daemon does not read the parameters; the runner checks them.
 async fn run(State(d): App, Json(body): Json<RunBody>) -> Reply<JobReply> {
-    let (now, policy) = (now(), d.config.policy());
+    let (now, policy) = (d.host.now(), d.config.policy());
     d.audited(|inner| {
         recipe_entry(&d, inner, &policy, &body.recipe)?;
         settle_lapsed(inner, now, &policy);
@@ -1679,7 +1676,7 @@ fn job_status(job: &Job, summary: Option<&SummaryView>, run: Option<&RunView>) -
 }
 
 async fn job(State(d): App, Path(id): Path<u64>) -> Reply<JobStatus> {
-    let now = now();
+    let now = d.host.now();
     let policy = d.config.policy();
     let status = d.with(|inner| {
         settle_lapsed(inner, now, &policy);
@@ -1755,7 +1752,7 @@ fn approver_key(device: &Device) -> Option<ApproverKey> {
 /// gate, the service must be configured, and nothing comes of it without
 /// the approver's signature, which the service checks itself.
 async fn attest(State(d): App, Json(body): Json<AttestBody>) -> Reply<AttestReply> {
-    let (now, policy) = (now(), d.config.policy());
+    let (now, policy) = (d.host.now(), d.config.policy());
     let services = d.config.attest_services();
     let scope = AttestScope {
         service: body.service,
@@ -1793,7 +1790,7 @@ async fn attest(State(d): App, Json(body): Json<AttestBody>) -> Reply<AttestRepl
 /// `GET /api/attest/{id}`: where an attest request stands, and once it is
 /// approved, the assertion for the service.
 async fn attest_poll(State(d): App, Path(id): Path<u64>) -> Reply<AttestStatus> {
-    let (now, policy) = (now(), d.config.policy());
+    let (now, policy) = (d.host.now(), d.config.policy());
     let status =
         d.with(
             |inner| match inner.attests.get(now, inner.grants.gate_mut(), &policy, id) {
@@ -1851,7 +1848,7 @@ fn attest_pending_view(
 }
 
 async fn pending(State(d): App) -> Reply<ApproverState> {
-    let (now, policy) = (now(), d.config.policy());
+    let (now, policy) = (d.host.now(), d.config.policy());
     let ttl = policy.pending_ttl;
     let state = d.with(|inner| {
         settle_lapsed(inner, now, &policy);
@@ -1903,7 +1900,7 @@ fn job_pending_view(inner: &mut Inner, now: SystemTime, policy: &Policy) -> Opti
 }
 
 async fn approve_start(State(d): App, Json(body): Json<ById>) -> Reply<RequestChallengeResponse> {
-    let (now, policy) = (now(), d.config.policy());
+    let (now, policy) = (d.host.now(), d.config.policy());
     d.with(|inner| {
         if inner.devices.is_empty() {
             return Err(Fail::new(
@@ -1966,7 +1963,7 @@ async fn approve_finish(
     State(d): App,
     Json(body): Json<ApproveFinish<PublicKeyCredential>>,
 ) -> Reply<serde_json::Value> {
-    let (now, policy) = (now(), d.config.policy());
+    let (now, policy) = (d.host.now(), d.config.policy());
     d.audited(|inner| {
         let ceremony = inner
             .approve
@@ -2078,7 +2075,7 @@ async fn approve_finish(
 }
 
 async fn decline(State(d): App, Json(body): Json<ById>) -> Reply<serde_json::Value> {
-    let (now, policy) = (now(), d.config.policy());
+    let (now, policy) = (d.host.now(), d.config.policy());
     d.with(|inner| {
         inner.approve = None;
         settle_lapsed(inner, now, &policy);
@@ -2143,7 +2140,7 @@ async fn enroll_start(
     State(d): App,
     Json(body): Json<EnrollStart>,
 ) -> Reply<CreationChallengeResponse> {
-    let now = now();
+    let now = d.host.now();
     d.with(|inner| {
         // Under the lock: the failure counter is read-modify-write on disk,
         // and concurrent guesses must each cost a strike.
@@ -2182,7 +2179,7 @@ async fn enroll_finish(
     State(d): App,
     Json(body): Json<EnrollFinish<RegisterPublicKeyCredential>>,
 ) -> Reply<serde_json::Value> {
-    let now = now();
+    let now = d.host.now();
     d.with(|inner| {
         check_code(&d, &body.code, now)?;
         let ceremony = inner
@@ -2260,14 +2257,14 @@ async fn enroll_finish(
         d.store.save_devices(&devices).map_err(Fail::internal)?;
         if let Err(e) = d.store.clear_enroll_code() {
             if let Err(rollback) = d.store.save_devices(&inner.devices) {
-                eprintln!(
+                d.host.log(&format!(
                     "shoephoned: enroll: failed to clear the code ({e}), and failed to roll back the device list ({rollback}); the state directory now disagrees with `inner.devices` until the next successful save"
-                );
+                ));
             }
             return Err(Fail::internal(e));
         }
         inner.devices = devices;
-        eprintln!("shoephoned: enrolled device {:?}", ceremony.device_name);
+        d.host.log(&format!("shoephoned: enrolled device {:?}", ceremony.device_name));
         Ok(Json(serde_json::json!({
             "enrolled": ceremony.device_name,
             "push_secret": secret,
@@ -2335,7 +2332,9 @@ async fn push_register(State(d): App, Json(body): Json<PushRegister>) -> Reply<s
         d.store
             .save_devices(&inner.devices)
             .map_err(Fail::internal)?;
-        eprintln!("shoephoned: push token registered for device {name:?}");
+        d.host.log(&format!(
+            "shoephoned: push token registered for device {name:?}"
+        ));
         Ok(Json(serde_json::json!({ "registered": name })))
     })
 }
@@ -2378,7 +2377,7 @@ async fn push_activity(
         check_push_secret(device.push_secret_sha256.as_deref(), &body.secret)?;
         let ends_at = inner
             .grants
-            .windows(now())
+            .windows(d.host.now())
             .iter()
             .find(|w| w.id == body.window_id)
             .map(|w| w.scope.ends_at)
@@ -2447,7 +2446,7 @@ async fn ledger(State(d): App, Query(q): Query<LedgerQuery>) -> Reply<Vec<Ledger
 /// and deployed builds must not.
 #[cfg(feature = "test-hooks")]
 async fn test_approve(State(d): App, Json(body): Json<ById>) -> Reply<serde_json::Value> {
-    let (now, policy) = (now(), d.config.policy());
+    let (now, policy) = (d.host.now(), d.config.policy());
     d.audited(|inner| {
         let Some(p) = inner
             .grants
@@ -2525,8 +2524,8 @@ fn authenticate(
         .ok_or_else(unsigned)?;
     d.with(|inner| {
         inner.verifier.verify(
-            now(),
-            Instant::now(),
+            d.host.now(),
+            d.host.monotonic(),
             runner,
             signature,
             (method, path, body, job, timestamp, nonce),
@@ -3092,7 +3091,7 @@ fn sync_trusted(d: &Daemon, inner: &mut Inner, records: Vec<TrustRecord>) {
 /// out of date.
 fn refresh_trusted(d: &Daemon, inner: &mut Inner) -> Result<(), Fail> {
     let records = d.store.load_trusted().map_err(|e| {
-        eprintln!("shoephoned: trusted: {e}");
+        d.host.log(&format!("shoephoned: trusted: {e}"));
         Fail::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "trust_unreadable",
@@ -3139,7 +3138,7 @@ async fn runner_poll(
     body: Bytes,
 ) -> Result<(HeaderMap, Json<Option<RunnerJob>>), Fail> {
     let runner = authenticate(&d, &headers, "POST", "/api/runner/poll", &body, None)?;
-    let (now, policy) = (now(), d.config.policy());
+    let (now, policy) = (d.host.now(), d.config.policy());
     d.audited(|inner| {
         refresh_trusted(&d, inner)?;
         settle_lapsed(inner, now, &policy);
@@ -3237,12 +3236,12 @@ async fn runner_recipes(State(d): App, headers: HeaderMap, body: Bytes) -> Reply
             None => Some("not_configured"),
             Some(configured) if configured.runner != runner => Some("other_runner"),
             Some(_) if !timeout_fits(entry.timeout_minutes, &policy) => {
-                eprintln!(
+                d.host.log(&format!(
                     "shoephoned: not listing recipe {:?} from runner {runner:?}: its timeout of {} min is not below the claim lifetime of {} min",
                     entry.name,
                     entry.timeout_minutes,
                     policy.claim_ttl.as_secs() / 60
-                );
+                ));
                 Some("timeout_too_long")
             }
             Some(_) => None,
@@ -3270,9 +3269,9 @@ async fn runner_recipes(State(d): App, headers: HeaderMap, body: Bytes) -> Reply
         .map(|(name, _)| name.clone())
         .collect();
     for name in &reply.missing {
-        eprintln!(
+        d.host.log(&format!(
             "shoephoned: runner {runner:?} did not list configured recipe {name:?}; requests for it are refused"
-        );
+        ));
     }
     d.with(|inner| inner.catalogs.insert(runner, kept));
     Ok(Json(reply))
@@ -3285,7 +3284,7 @@ async fn runner_archive(
 ) -> Result<Response, Fail> {
     let path = format!("/api/runner/archive/{id}");
     let runner = authenticate(&d, &headers, "GET", &path, b"", Some(id))?;
-    let (now, policy) = (now(), d.config.policy());
+    let (now, policy) = (d.host.now(), d.config.policy());
     let bytes = d.with(|inner| {
         settle_lapsed(inner, now, &policy);
         prune_jobs(inner, now);
@@ -3325,7 +3324,7 @@ async fn runner_submit(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<
         JobScopeWire::Trust(_) | JobScopeWire::Recipe(_) => None,
     };
     let scope = scope_from_wire(req.scope)?;
-    let now = now();
+    let now = d.host.now();
     d.audited(|inner| {
         // An apply is judged against the trust now on disk, so an
         // `untrust` since the plan started counts.
@@ -3367,7 +3366,7 @@ async fn runner_refuse(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<
         "plan_failed" => JobResult::PlanFailed(failure),
         other => return Err(bad_request(format!("unknown result {other:?}"))),
     };
-    let now = now();
+    let now = d.host.now();
     d.with(|inner| {
         if inner
             .jobs
@@ -3395,7 +3394,7 @@ async fn runner_claim(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<C
         body_id(&body),
     )?;
     let req: ById = parse_body(&body)?;
-    let now = now();
+    let now = d.host.now();
     d.audited(|inner| {
         refresh_trusted(&d, inner)?;
         let scope = inner.jobs.claim(now, &runner, req.id)?;
@@ -3442,7 +3441,7 @@ async fn runner_finish(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<
         (other, _) => return Err(bad_request(format!("unknown result {other:?}"))),
     };
     check_run(&req)?;
-    let now = now();
+    let now = d.host.now();
     // Only `trusted` goes through `audited`: it changes what a project may
     // apply from, so it is refused up front (`ledger_unavailable`, before
     // any state changes) once the ledger cannot be trusted, and if the
@@ -3655,7 +3654,7 @@ fn finish_trusted(
         (Some(records.clone()), records)
     });
     let records = written.map_err(|e| {
-        eprintln!("shoephoned: trusted: {e}");
+        d.host.log(&format!("shoephoned: trusted: {e}"));
         Fail::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "trust_save_failed",
@@ -3714,7 +3713,8 @@ fn restore_trusted_file(d: &Daemon, undo: &TrustUndo) -> bool {
         (Some(records), ())
     });
     if let Err(e) = restored {
-        eprintln!("shoephoned: trusted: rolling back: {e}");
+        d.host
+            .log(&format!("shoephoned: trusted: rolling back: {e}"));
         return false;
     }
     true
@@ -3772,7 +3772,7 @@ fn approve_waiting_job(
 /// Only compiled with `test-hooks`.
 #[cfg(feature = "test-hooks")]
 async fn test_approve_job(State(d): App, Json(body): Json<ById>) -> Reply<serde_json::Value> {
-    let (now, policy) = (now(), d.config.policy());
+    let (now, policy) = (d.host.now(), d.config.policy());
     d.audited(|inner| approve_waiting_job(&d, inner, now, &policy, body.id))
 }
 

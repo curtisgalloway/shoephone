@@ -22,9 +22,9 @@
 //! - The rate cap and the cooldown are keyed on nothing the requester chooses.
 //! - Every outcome is appended to an event list for the approver's device.
 
+use crate::host::{Duration, SystemTime, UNIX_EPOCH};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 

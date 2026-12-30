@@ -12,8 +12,8 @@
 //! recorded only after the signature verifies, so a caller without a key
 //! cannot fill the cache.
 
+use crate::host::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::collections::{BTreeMap, VecDeque};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;

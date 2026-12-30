@@ -9,8 +9,8 @@
 //! asked two questions at once. Like [`crate::grant`], it has no clock of its
 //! own: every method takes the time it should act as of.
 
+use crate::host::SystemTime;
 use std::collections::VecDeque;
-use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 

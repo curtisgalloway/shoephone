@@ -13,6 +13,7 @@ pub mod ca;
 pub mod config;
 pub mod gate;
 pub mod grant;
+pub mod host;
 pub mod job;
 pub mod notify;
 pub mod runner_auth;
