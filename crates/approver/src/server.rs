@@ -29,6 +29,7 @@
 //! underneath the ceremony is rejected there too.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
@@ -92,6 +93,12 @@ pub struct Daemon {
     caller_keys: Option<Verifier>,
     /// What seals a sign-in in progress; there when the page can sign in.
     seal: Option<SealKey>,
+    /// Set once the announcement queue has failed to load and that is
+    /// logged, so that the timer does not log it on every tick.
+    queue_error_logged: AtomicBool,
+    /// Announcements sent, by id: one the queue would not drop is not sent
+    /// again by this process.
+    announced: Mutex<HashSet<u64>>,
     inner: Mutex<Inner>,
 }
 
@@ -715,6 +722,8 @@ impl Daemon {
             runner_keys,
             caller_keys,
             seal,
+            queue_error_logged: AtomicBool::new(false),
+            announced: Mutex::default(),
             inner: Mutex::new(Inner {
                 grants,
                 devices,
@@ -1382,14 +1391,23 @@ impl Daemon {
     /// are dropped only after the sender has them, so a stop between the two
     /// sends them again rather than not at all.
     fn announce(&self) {
-        let waiting = match self.storage.load_announcements() {
-            Ok(waiting) if !waiting.is_empty() => waiting,
-            Ok(_) => return,
+        let mut waiting = match self.storage.load_announcements() {
+            Ok(waiting) => waiting,
             Err(e) => {
-                self.host.log(&format!("shoephoned: announcements: {e}"));
+                if !self.queue_error_logged.swap(true, Ordering::Relaxed) {
+                    self.host.log(&format!("shoephoned: announcements: {e}"));
+                }
                 return;
             }
         };
+        let sent: Vec<u64> = waiting.iter().map(|q| q.id).collect();
+        if sent.is_empty() {
+            return;
+        }
+        {
+            let mut announced = self.announced.lock().expect("announced lock");
+            waiting.retain(|q| announced.insert(q.id));
+        }
         let (targets, badge) = {
             let mut inner = self.inner.lock().expect("daemon lock");
             let now = self.host.now();
@@ -1397,8 +1415,10 @@ impl Daemon {
         };
         let pushes = waiting.iter().map(|q| push_for_device(q.change));
         self.dispatch_pushes(pushes.collect(), targets, badge);
-        let sent: Vec<u64> = waiting.iter().map(|q| q.id).collect();
-        if let Err(e) = self.storage.drop_announcements(&sent) {
+        // All of them, so that one a drop failed for is tried again.
+        if let Err(e) = self.storage.drop_announcements(&sent)
+            && !waiting.is_empty()
+        {
             self.host.log(&format!("shoephoned: announcements: {e}"));
         }
     }
@@ -3520,12 +3540,15 @@ async fn enroll_finish(
             .save_devices(&devices)
             .and_then(|()| d.storage.clear_enroll_code());
         if let Err(e) = written {
-            if let Err(rollback) = d.storage.save_devices(&inner.devices) {
-                d.host.log(&format!(
+            // With the old list not written back the disk may still hold the
+            // device, so the record of it stands: recorded and not enrolled
+            // is the safe way to be wrong.
+            match d.storage.save_devices(&inner.devices) {
+                Ok(()) => d.record_removal(inner, name, now),
+                Err(rollback) => d.host.log(&format!(
                     "shoephoned: enroll: {e}, and the device list could not be written back ({rollback}); the state directory may hold a device this daemon does not, until the next successful save"
-                ));
+                )),
             }
-            d.record_removal(inner, name, now);
             return Err(Fail::internal(e));
         }
         inner.devices = devices;

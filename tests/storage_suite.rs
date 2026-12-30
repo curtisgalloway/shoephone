@@ -435,7 +435,14 @@ impl Storage for Faulty {
     }
     fn save_devices(&self, devices: &[Device]) -> Result<(), String> {
         self.failing.take("save_devices")?;
-        self.inner.save_devices(devices)
+        self.inner.save_devices(devices)?;
+        // A write that lands and reports failure, on a disk that then takes
+        // no other.
+        if self.failing.take("save_devices_landed").is_err() {
+            self.failing.fail_next("save_devices");
+            return Err("save_devices: injected failure after writing".into());
+        }
+        Ok(())
     }
     fn load_trusted(&self) -> Result<Vec<TrustRecord>, String> {
         self.inner.load_trusted()
@@ -740,9 +747,9 @@ fn files_written_by_the_last_release_load() {
     assert_eq!(pending["pending"]["host"], "web02", "{pending}");
 }
 
-/// The system's clocks, and what was pushed.
+/// The system's clocks, what was pushed and what was logged.
 #[derive(Default)]
-struct Recording(Mutex<Vec<String>>);
+struct Recording(Mutex<Vec<String>>, Mutex<Vec<String>>);
 
 impl Host for Recording {
     fn now(&self) -> SystemTime {
@@ -753,7 +760,9 @@ impl Host for Recording {
         Instant::now()
     }
 
-    fn log(&self, _line: &str) {}
+    fn log(&self, line: &str) {
+        self.1.lock().unwrap().push(line.to_owned());
+    }
 
     fn deliver(&self, batch: Vec<PushRequest>) {
         let bodies = batch
@@ -926,4 +935,138 @@ fn a_stop_or_a_failure_at_any_step_of_a_removal() {
     assert_eq!(found.devices, 0);
     assert_eq!(found.ledger, ["device_removed"]);
     assert!(found.removed);
+}
+
+#[test]
+fn an_enrollment_that_cannot_be_taken_back_stays_recorded() {
+    let (http, found) = enroll_with("landed", |f| f.fail_next("save_devices_landed"));
+    assert!(http >= 500, "{http}");
+    assert_eq!(found.devices, 1);
+    assert_eq!(found.ledger, ["device_added"]);
+    assert!(found.added && !found.removed);
+}
+
+/// A queue file in `dir` that cannot be parsed, and its bytes.
+fn unparsable_queue(dir: &Path) -> &'static [u8] {
+    let bytes = b"[{\"id\": 1, \"cha";
+    std::fs::write(dir.join("announcements.json"), bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn only_queuing_replaces_a_queue_that_cannot_be_parsed() {
+    let dir = common::scratch("storage-queue-parse");
+    let storage = FileStorage::new(&dir);
+    let bytes = unparsable_queue(&dir);
+    assert!(storage.load_announcements().is_err());
+    assert!(storage.drop_announcements(&[1]).is_err());
+    assert_eq!(
+        std::fs::read(dir.join("announcements.json")).unwrap(),
+        bytes
+    );
+    storage
+        .queue_announcement(Announcement::DeviceRemoved)
+        .unwrap();
+    assert_eq!(storage.load_announcements().unwrap().len(), 1);
+}
+
+#[test]
+fn a_queue_that_cannot_be_read_is_left_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = common::scratch("storage-queue-read");
+    let storage = FileStorage::new(&dir);
+    storage
+        .queue_announcement(Announcement::DeviceAdded)
+        .unwrap();
+    let path = dir.join("announcements.json");
+    let mode = |mode| {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o000);
+    if std::fs::read(&path).is_ok() {
+        return; // Root reads it whatever it says.
+    }
+    assert!(
+        storage
+            .queue_announcement(Announcement::DeviceRemoved)
+            .is_err()
+    );
+    assert!(storage.drop_announcements(&[]).is_err());
+    mode(0o600);
+    let waiting = storage.load_announcements().unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].change, Announcement::DeviceAdded);
+}
+
+/// A daemon over `storage` that records its log and pushes.
+fn recording_daemon(dir: &Path, storage: Box<dyn Storage>) -> (Daemon, Arc<Recording>) {
+    let ca_key = dir.join("user_ca");
+    UserCa::generate("test CA")
+        .unwrap()
+        .write_openssh_file(&ca_key)
+        .unwrap();
+    let mut config = common::test_config(dir, &ca_key, None, &[], &[]);
+    config.notify = Some(shoephone::notify::NotifyConfig {
+        url: "http://127.0.0.1:9/topic".to_owned(),
+        token: None,
+        click: None,
+    });
+    let secrets = Secrets {
+        ca_key: std::fs::read_to_string(&ca_key).unwrap(),
+        apns_key: None,
+    };
+    let host = Arc::new(Recording::default());
+    let daemon = Daemon::new(config, secrets, storage, host.clone()).unwrap();
+    (daemon, host)
+}
+
+#[test]
+fn an_unparsable_queue_is_logged_once() {
+    let dir = common::scratch("storage-queue-log");
+    let (daemon, host) = recording_daemon(&dir, Box::new(FileStorage::new(&dir)));
+    let bytes = unparsable_queue(&dir);
+    for _ in 0..3 {
+        daemon.reap_expired();
+    }
+    let logged = host.1.lock().unwrap();
+    let about = logged
+        .iter()
+        .filter(|l| l.contains("announcements"))
+        .count();
+    assert_eq!(about, 1, "{logged:?}");
+    assert_eq!(
+        std::fs::read(dir.join("announcements.json")).unwrap(),
+        bytes
+    );
+}
+
+#[test]
+fn an_alert_the_queue_will_not_drop_is_sent_once() {
+    let dir = common::scratch("storage-queue-drop");
+    let failing = Failing::default();
+    let storage = Box::new(Faulty {
+        inner: Box::new(FileStorage::new(&dir)),
+        failing: failing.clone(),
+    });
+    let (daemon, host) = recording_daemon(&dir, storage);
+    FileStorage::new(&dir)
+        .queue_announcement(Announcement::DeviceRemoved)
+        .unwrap();
+    failing.fail_next("drop_announcements");
+    daemon.reap_expired();
+    daemon.reap_expired();
+    assert_eq!(host.0.lock().unwrap().len(), 1);
+    // And the second tick dropped it.
+    let waiting = FileStorage::new(&dir).load_announcements().unwrap();
+    assert!(waiting.is_empty());
+}
+
+#[test]
+fn a_queue_that_cannot_be_read_stops_an_enrollment_and_not_a_removal() {
+    let (http, found) = enroll_with("queue-unread", |f| f.fail_next("queue_announcement"));
+    assert!(http >= 500, "{http}");
+    assert_eq!((found.devices, found.ledger.len()), (0, 0));
+    let (done, found) = forget_with("queue-unread", |f| f.fail_next("queue_announcement"));
+    assert!(done.is_err(), "reported");
+    assert_eq!(found.devices, 0);
 }

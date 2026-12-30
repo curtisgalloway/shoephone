@@ -409,22 +409,37 @@ impl FileStorage {
         }
     }
 
-    pub fn load_announcements(&self) -> Result<Vec<Queued>, String> {
+    /// The queue, `Ok(Err(why))` if the file is there and cannot be parsed,
+    /// and `Err` if it cannot be read at all.
+    fn read_announcements(&self) -> Result<Result<Vec<Queued>, String>, String> {
         let path = self.announcements_path();
         match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|e| format!("parsing {}: {e}", path.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)
+                .map_err(|e| format!("parsing {}: {e}", path.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Ok(Vec::new())),
             Err(e) => Err(format!("reading {}: {e}", path.display())),
         }
     }
 
+    pub fn load_announcements(&self) -> Result<Vec<Queued>, String> {
+        self.read_announcements()?
+    }
+
     /// Change the queue under a lock of its own, which the console and the
     /// daemon both take, so that neither writes over what the other added.
-    fn update_announcements(&self, f: impl FnOnce(&mut Vec<Queued>)) -> Result<(), String> {
+    /// `unparsable` says what to start from if the file cannot be parsed. A
+    /// file that cannot be read is left alone: it may hold what was never
+    /// sent.
+    fn update_announcements(
+        &self,
+        unparsable: impl FnOnce(String) -> Result<Vec<Queued>, String>,
+        f: impl FnOnce(&mut Vec<Queued>),
+    ) -> Result<(), String> {
         let _lock = self.locked("announcements.lock")?;
-        // A file that cannot be read is replaced: what is new must get out.
-        let mut waiting = self.load_announcements().unwrap_or_default();
+        let mut waiting = match self.read_announcements()? {
+            Ok(waiting) => waiting,
+            Err(why) => unparsable(why)?,
+        };
         f(&mut waiting);
         let json = serde_json::to_vec(&waiting).map_err(|e| e.to_string())?;
         write_atomic_private(&self.announcements_path(), &json)
@@ -432,11 +447,16 @@ impl FileStorage {
 
     pub fn queue_announcement(&self, change: Announcement) -> Result<(), String> {
         let id = OsRng.next_u64();
-        self.update_announcements(|waiting| waiting.push(Queued { id, change }))
+        // What is new must get out, so a queue nobody can read is replaced.
+        let replace = |why| {
+            eprintln!("shoephoned: replacing the announcement queue: {why}");
+            Ok(Vec::new())
+        };
+        self.update_announcements(replace, |waiting| waiting.push(Queued { id, change }))
     }
 
     pub fn drop_announcements(&self, ids: &[u64]) -> Result<(), String> {
-        self.update_announcements(|waiting| waiting.retain(|q| !ids.contains(&q.id)))
+        self.update_announcements(Err, |waiting| waiting.retain(|q| !ids.contains(&q.id)))
     }
 
     pub fn load_enroll_code(&self) -> Result<Option<EnrollCode>, String> {
