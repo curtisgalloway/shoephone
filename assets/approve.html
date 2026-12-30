@@ -57,6 +57,7 @@
   <p class="code" id="match"></p>
   <dl class="kv">
     <dt>from</dt><dd id="requester"></dd>
+    <dt id="callerlabel" class="hidden">signed by</dt><dd id="caller" class="hidden"></dd>
     <dt>key</dt><dd id="fingerprint"></dd>
     <dt>principal</dt><dd id="principal"></dd>
     <dt>expires</dt><dd id="expires"></dd>
@@ -78,6 +79,7 @@
   <div id="jobbody"></div>
   <dl class="kv">
     <dt>from</dt><dd id="jobrequester"></dd>
+    <dt id="jobcallerlabel" class="hidden">signed by</dt><dd id="jobcaller" class="hidden"></dd>
     <dt>expires</dt><dd id="jobexpires"></dd>
   </dl>
   <div class="row">
@@ -145,6 +147,7 @@ async function refresh() {
     $('reason').textContent = visible(p.reason);
     setLink($('context'), p.context);
     $('requester').textContent = visible(p.requester || '(unnamed)');
+    setCaller('', p.caller);
     $('fingerprint').textContent = p.fingerprint;
     $('principal').textContent = p.principal;
     $('expires').textContent = `request expires ${when(p.expires)}`;
@@ -167,7 +170,7 @@ async function refresh() {
       const li = document.createElement('li');
       const t = document.createElement('time'); t.textContent = when(e.at);
       const s = document.createElement('span');
-      s.textContent = visible(`${String(e.kind).replace(/_/g, ' ')} ${e.host}`) + (e.until ? ` until ${when(e.until)}` : '') + (e.serial ? ` #${e.serial}` : '');
+      s.textContent = visible(`${String(e.kind).replace(/_/g, ' ')} ${e.host}`) + (e.until ? ` until ${when(e.until)}` : '') + (e.serial ? ` #${e.serial}` : '') + (e.caller ? ` (signed by ${visible(e.caller)})` : '');
       li.append(t, s); return li;
     }));
   } catch (e) {}
@@ -552,6 +555,13 @@ async function verifyJob(job) {
   return bytes;
 }
 
+// The caller's name, which the daemon verified, apart from what the request
+// says of its sender. Hidden when nothing signed it.
+function setCaller(card, name) {
+  for (const id of [card + 'callerlabel', card + 'caller']) $(id).classList.toggle('hidden', !name);
+  $(card + 'caller').textContent = name ? visible(name) : '';
+}
+
 // Only https links are offered; anything else would be agent-chosen script
 // or a local scheme.
 function setLink(a, url) {
@@ -823,6 +833,7 @@ function showJob(j) {
   $('jobmatch').textContent = visible(j.match_code);
   setLink($('jobcontext'), j.context);
   $('jobrequester').textContent = visible(j.requester || '(unnamed)');
+  setCaller('job', j.caller);
   $('jobexpires').textContent = `request expires ${when(j.expires)}`;
   $('jobstatus').textContent = '';
   $('jobapprove').textContent = labels ? labels.approve : 'Cannot approve here';

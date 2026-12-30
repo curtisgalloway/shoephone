@@ -851,3 +851,87 @@ fn page_marks_file_boundaries_and_asks_for_both_digests() {
     assert!(html.contains("clean exports"));
     assert!(html.contains("candidate digest and the diff digest"));
 }
+
+/// The verified caller's name is data: it is shown as text, beside what the
+/// requester says of itself, and can make no markup.
+const CALLER_HARNESS: &str = r#"
+const assert = require('node:assert/strict');
+(async () => {
+  const at = id => document.getElementById(id);
+  const HOSTILE = '<img src=x onerror=alert(1)>\u202e';
+  const hidden = {};
+  for (const id of ['callerlabel', 'caller', 'jobcallerlabel', 'jobcaller']) {
+    at(id).classList = {toggle(name, on) { hidden[id] = on; }, add() {}, remove() {}};
+  }
+  let history = [];
+  at('ledger').replaceChildren = (...items) => { history = items; };
+  document.createElement = () => {
+    const made = [];
+    return {style: {}, made, classList: {toggle() {}, add() {}, remove() {}},
+      append(...c) { made.push(...c); }, replaceChildren() {}, setAttribute() {}};
+  };
+  const pending = caller => ({id: 1, host: 'web01', principal: 'p', public_key: 'k', ends_at: 0,
+    match_code: 'M', nonce: 'n', requester: 'box', reason: 'r', fingerprint: 'f', created: 0, expires: 0,
+    ...(caller === undefined ? {} : {caller})});
+  let state = {pending: pending(HOSTILE), windows: [], enrolled: true};
+  const entry = {at: 0, kind: 'requested', host: 'web01', id: 1, caller: HOSTILE};
+  globalThis.fetch = path => Promise.resolve({ok: true,
+    json: () => Promise.resolve(path === '/api/ledger' ? [{...entry}] : state)});
+  await refresh();
+  const shown = visible(HOSTILE);
+  assert.ok(!shown.includes('\u202e'));
+  assert.equal(at('caller').textContent, shown);
+  assert.equal(at('requester').textContent, 'box');
+  assert.equal(hidden.caller, false);
+  assert.equal(hidden.callerlabel, false);
+  for (const id of ['caller', 'requester']) assert.equal(at(id).innerHTML, undefined);
+  const line = history[0].made[1];
+  assert.ok(line.textContent.endsWith(' (signed by ' + shown + ')'), line.textContent);
+  assert.equal(line.innerHTML, undefined);
+
+  state = {pending: pending(undefined), windows: [], enrolled: true};
+  delete entry.caller;
+  await refresh();
+  assert.equal(hidden.caller, true);
+  assert.equal(at('caller').textContent, '');
+  assert.ok(!history[0].made[1].textContent.includes('signed by'));
+
+  showJob({id: 3, kind: 'future', reason: 'r', match_code: 'M', expires: 0, requester: 'box',
+    caller: HOSTILE, scope: {kind: 'future'}});
+  assert.equal(at('jobcaller').textContent, shown);
+  assert.equal(hidden.jobcaller, false);
+  console.log('caller harness ok');
+})().catch(e => { console.error(e); process.exit(1); });
+"#;
+
+#[test]
+fn the_page_shows_a_caller_as_text() {
+    let script = inline_script(PAGE);
+    for id in ["caller", "jobcaller", "callerlabel", "jobcallerlabel"] {
+        assert!(PAGE.contains(&format!("id=\"{id}\"")), "{id}");
+    }
+    let program = format!("{NODE_PRELUDE}\n{script}\n{CALLER_HARNESS}\n");
+    let mut child = match Command::new("node")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!("skipping: node is not runnable ({e}); the page's caller was not checked");
+            return;
+        }
+    };
+    let mut stdin = child.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || stdin.write_all(program.as_bytes()).unwrap());
+    let out = child.wait_with_output().unwrap();
+    writer.join().unwrap();
+    assert!(
+        out.status.success(),
+        "the page's caller view failed under node:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("caller harness ok"));
+}

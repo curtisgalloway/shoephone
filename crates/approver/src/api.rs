@@ -181,6 +181,10 @@ pub struct AttestPendingView {
     pub nonce: String,
     pub match_code: String,
     pub requester: String,
+    /// The verified name of the caller that signed the request, apart from
+    /// what `requester` claims.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
     pub reason: String,
     #[serde(default)]
     pub context: Option<String>,
@@ -241,6 +245,10 @@ pub struct PendingView {
     pub match_code: String,
     pub nonce: String,
     pub requester: String,
+    /// The verified name of the caller that signed the request, apart from
+    /// what `requester` claims.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
@@ -267,6 +275,10 @@ pub struct JobPendingView {
     pub nonce: String,
     pub reason: String,
     pub requester: String,
+    /// The verified name of the caller that signed the request, apart from
+    /// what `requester` claims.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
     pub created: u64,

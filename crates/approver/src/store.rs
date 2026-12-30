@@ -234,6 +234,10 @@ pub struct LedgerEntry {
     /// Why a job ended without a scope, on the `plan_refused` line only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
+    /// The verified caller behind a request, a decline or a kill. Last, so
+    /// that a line without one is what it always was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
 }
 
 impl From<&Event> for LedgerEntry {
@@ -281,6 +285,7 @@ impl From<&Event> for LedgerEntry {
                 _ => None,
             },
             category: None,
+            caller: None,
         }
     }
 }
@@ -390,6 +395,7 @@ impl From<&JobEvent> for LedgerEntry {
                 JobEvent::Refused { category, .. } => Some(category.clone()),
                 _ => None,
             },
+            caller: None,
         }
     }
 }
@@ -425,6 +431,7 @@ impl From<&crate::attest::AttestEvent> for LedgerEntry {
                 _ => None,
             },
             category: None,
+            caller: None,
         }
     }
 }
@@ -499,6 +506,19 @@ mod tests {
     }
 
     #[test]
+    fn a_ledger_line_without_a_caller_is_byte_identical_to_before() {
+        let entry = LedgerEntry::from(&Event::Killed {
+            id: 7,
+            host: "web01".into(),
+            at: UNIX_EPOCH + Duration::from_secs(1_000),
+        });
+        assert_eq!(
+            serde_json::to_string(&entry).unwrap(),
+            r#"{"at":1000,"kind":"killed","host":"web01","id":7}"#
+        );
+    }
+
+    #[test]
     fn reconcile_drops_trust_without_a_ledger_entry() {
         let entry = |kind: &str, project: &str, id: u64| LedgerEntry {
             seq: None,
@@ -511,6 +531,7 @@ mod tests {
             reason: None,
             context: None,
             category: None,
+            caller: None,
         };
         let mut with = record("web", "d");
         with.job = 7;

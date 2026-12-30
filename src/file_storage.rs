@@ -349,6 +349,7 @@ impl FileStorage {
                 reason: None,
                 context: None,
                 category: None,
+                caller: None,
             };
             self.append_ledger(&[entry]).map_err(|e| {
                 format!(

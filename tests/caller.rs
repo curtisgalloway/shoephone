@@ -15,10 +15,10 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use serde_json::{Value, json};
-use shoephone::api::{RequestBody, TrustBody};
+use shoephone::api::{ApproverState, AttestBody, AttestField, RequestBody, TrustBody};
 use shoephone::ca::UserCaFiles as _;
 use shoephone::client::Client;
-use shoephone::config::{CallerConfig, Config};
+use shoephone::config::{AttestServiceConfig, CallerConfig, Config};
 use shoephone::file_storage::FileStorage;
 use shoephone::host::{Host, Instant, Secrets, SystemTime};
 use shoephone::notify::PushRequest;
@@ -329,4 +329,160 @@ async fn a_daemon_without_callers_accepts_a_signing_cli_and_runner() {
         let _: Value = json!(signed.status().unwrap());
     })
     .await;
+}
+
+/// One state directory, and the daemon's configuration with and without
+/// its `[callers]` table. Each daemon started reads the directory afresh, so
+/// going between the two is a restart.
+struct Restarts {
+    dir: PathBuf,
+    on: Config,
+    off: Config,
+    agent: PrivateKey,
+    r1: PrivateKey,
+}
+
+impl Restarts {
+    fn new(name: &str) -> Self {
+        let dir = scratch(&format!("caller-{name}"));
+        let (agent, r1) = (runner_key(), runner_key());
+        let public = agent.public_key().to_openssh().unwrap();
+        let mut on = config(&dir, Some(&[("agent", &public)]), &r1);
+        on.attest.insert(
+            "board".into(),
+            AttestServiceConfig {
+                description: "Board admin action".into(),
+            },
+        );
+        let mut off = on.clone();
+        off.callers = None;
+        Self {
+            dir,
+            on,
+            off,
+            agent,
+            r1,
+        }
+    }
+
+    /// A daemon that asks for signatures, and the caller's client.
+    async fn signed(&self) -> Client {
+        let (client, _d) = start_config(self.on.clone()).await;
+        Client::new(client.base()).signed_by("agent", self.agent.clone())
+    }
+
+    /// What the approver is shown. Only a daemon with no `[callers]` table
+    /// gives it out, until a phone or the page can sign in.
+    async fn pending(&self) -> ApproverState {
+        let (client, _d) = start_config(self.off.clone()).await;
+        let url = format!("{}/api/pending", client.base());
+        blocking(move || {
+            let mut reply = ureq::get(url).call().unwrap();
+            reply.body_mut().read_json().unwrap()
+        })
+        .await
+    }
+
+    /// The ledger's lines of `kind`.
+    fn lines(&self, kind: &str) -> Vec<Value> {
+        std::fs::read_to_string(self.dir.join("ledger.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|l| l["kind"] == kind)
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn the_verified_caller_is_shown_beside_the_claimed_requester() {
+    let r = Restarts::new("shown-ssh");
+    let client = r.signed().await;
+    blocking(move || client.request(&web01()).unwrap()).await;
+
+    let pending = r.pending().await.pending.unwrap();
+    assert_eq!(pending.requester, "box");
+    assert_eq!(pending.caller.as_deref(), Some("agent"));
+
+    let client = r.signed().await;
+    blocking(move || client.kill("web01").unwrap()).await;
+    assert_eq!(r.lines("requested")[0]["caller"], "agent");
+    assert_eq!(r.lines("declined")[0]["caller"], "agent");
+}
+
+#[tokio::test]
+async fn a_jobs_caller_is_shown_and_ledgered() {
+    let r = Restarts::new("shown-job");
+    let (client, _d) = start_config(r.on.clone()).await;
+    let base = client.base().to_owned();
+    let (agent, r1) = (r.agent.clone(), r.r1.clone());
+    blocking(move || {
+        let filed = Client::new(&base)
+            .signed_by("agent", agent)
+            .trust(&trust_net())
+            .unwrap();
+        let polled = runner_post(&base, &r1, "r1", "/api/runner/poll", &json!({}), None);
+        assert_eq!(polled.http, 200);
+        let diff = "+ resource added\n";
+        let scope = json!({
+            "kind": "trust", "project": "net", "baseline": null,
+            "candidate": "c".repeat(64), "diff": shoephone::store::sha256_hex(diff),
+            "schema": "5".repeat(64), "policy_version": 1, "files_changed": 1,
+            "lines_added": 1, "lines_removed": 0, "schema_changed": false,
+        });
+        let body = json!({ "id": filed.id, "scope": scope, "display": { "diff": diff } });
+        let path = "/api/runner/submit";
+        let sent = runner_post(&base, &r1, "r1", path, &body, Some(filed.id));
+        assert_eq!(sent.http, 200, "{}", String::from_utf8_lossy(&sent.body));
+    })
+    .await;
+
+    let job = r.pending().await.job.unwrap();
+    assert_eq!(job.requester, "box");
+    assert_eq!(job.caller.as_deref(), Some("agent"));
+    assert_eq!(r.lines("trust_requested")[0]["caller"], "agent");
+    // What a runner did has no caller.
+    assert!(r.lines("review_started")[0].get("caller").is_none());
+
+    let client = r.signed().await;
+    blocking(move || client.kill_project("net").unwrap()).await;
+    assert_eq!(r.lines("job_killed")[0]["caller"], "agent");
+}
+
+#[tokio::test]
+async fn an_attest_requests_caller_is_shown_and_a_strangers_decline_has_none() {
+    let r = Restarts::new("shown-attest");
+    let client = r.signed().await;
+    blocking(move || {
+        client
+            .attest(&AttestBody {
+                service: "board".into(),
+                fields: vec![AttestField {
+                    key: "action".into(),
+                    value: "add".into(),
+                }],
+                service_nonce: "c2VydmljZS1ub25jZS0xMjM0NTY3OA".into(),
+                requester: "box".into(),
+                reason: "x".into(),
+                context: None,
+            })
+            .unwrap()
+    })
+    .await;
+
+    let attest = r.pending().await.attest.unwrap();
+    assert_eq!(attest.requester, "box");
+    assert_eq!(attest.caller.as_deref(), Some("agent"));
+    assert_eq!(r.lines("attest_requested")[0]["caller"], "agent");
+
+    // The decline a daemon with no table takes from anyone names nobody.
+    let (open, _d) = start_config(r.off.clone()).await;
+    let url = format!("{}/api/decline", open.base());
+    blocking(move || {
+        ureq::post(url)
+            .send_json(json!({ "id": attest.id }))
+            .unwrap()
+    })
+    .await;
+    assert!(r.lines("attest_declined")[0].get("caller").is_none());
 }

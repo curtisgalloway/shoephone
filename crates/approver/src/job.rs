@@ -182,6 +182,10 @@ pub struct Job {
     /// Shown on the phone and printed by the requester, so a person can see
     /// that the two are talking about the same request.
     pub match_code: String,
+    /// The caller that signed the request, verified by the daemon; `None`
+    /// when nothing signed it. Never part of a signed text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
 }
 
 /// One entry for the approver's ledger, drained with [`Jobs::take_events`].
@@ -616,6 +620,13 @@ impl Jobs {
         }
     }
 
+    /// Note the verified caller of job `id`.
+    pub fn set_caller(&mut self, id: u64, caller: &str) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.job.id == id) {
+            e.job.caller = Some(caller.to_owned());
+        }
+    }
+
     /// What [`Jobs::restore`] needs to bring the jobs back.
     pub fn snapshot(&self) -> JobsSnapshot {
         let saved = |entry: &Entry| {
@@ -963,6 +974,7 @@ impl Jobs {
             reason,
             created: now,
             match_code: match_code(entropy),
+            caller: None,
         };
         self.events.push(JobEvent::Requested {
             id,

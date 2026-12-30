@@ -96,6 +96,9 @@ struct Inner {
     devices: Vec<Device>,
     approve: Option<ApproveCeremony>,
     enroll: Option<EnrollCeremony>,
+    /// The caller that signed the call in hand, when it filed, declined or
+    /// killed something, for the ledger lines of that.
+    actor: Option<String>,
     /// Set once a ledger append has failed. Sticky for the life of the
     /// process: `audited` refuses every further call while this is set,
     /// because "restart with a writable ledger" is the only way back to a
@@ -185,6 +188,7 @@ impl Inner {
             devices: Vec::new(),
             approve: None,
             enroll: None,
+            actor: None,
             ledger_failed: None,
             persisted_next_id: 0,
             held: Vec::new(),
@@ -280,6 +284,20 @@ struct SavedState {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     caller_nonces: Vec<Value>,
 }
+
+/// The ledger lines of what a caller can do: file, decline and kill.
+const BY_A_CALLER: &[&str] = &[
+    "requested",
+    "trust_requested",
+    "apply_requested",
+    "recipe_requested",
+    "attest_requested",
+    "declined",
+    "job_declined",
+    "attest_declined",
+    "killed",
+    "job_killed",
+];
 
 /// The nonces `verifier` holds that a restart must still refuse.
 fn saved_nonces(verifier: &Verifier) -> Vec<Value> {
@@ -671,6 +689,7 @@ impl Daemon {
                 devices,
                 approve: None,
                 enroll: None,
+                actor: None,
                 ledger_failed: None,
                 persisted_next_id: next_id,
                 held: Vec::new(),
@@ -1437,13 +1456,19 @@ impl Daemon {
         let events = inner.grants.take_events();
         let job_events = inner.jobs.take_events();
         let attest_events = inner.attests.take_events();
+        let actor = inner.actor.take();
         if !events.is_empty() || !job_events.is_empty() || !attest_events.is_empty() {
-            let entries: Vec<LedgerEntry> = events
+            let mut entries: Vec<LedgerEntry> = events
                 .iter()
                 .map(LedgerEntry::from)
                 .chain(job_events.iter().map(LedgerEntry::from))
                 .chain(attest_events.iter().map(LedgerEntry::from))
                 .collect();
+            for entry in &mut entries {
+                if BY_A_CALLER.contains(&entry.kind.as_str()) {
+                    entry.caller.clone_from(&actor);
+                }
+            }
             if let Err(e) = self.storage.append_ledger(&entries) {
                 self.host.log(&format!("shoephoned: ledger: {e}"));
                 inner.ledger_failed = Some(e);
@@ -1720,6 +1745,7 @@ fn window_views(inner: &mut Inner, now: SystemTime) -> Vec<WindowView> {
 
 fn pending_view(p: &Pending, ttl: Duration) -> PendingView {
     PendingView {
+        caller: p.caller.clone(),
         id: p.id,
         host: p.scope.host.clone(),
         principal: p.scope.principal.clone(),
@@ -1859,7 +1885,11 @@ async fn status(State(d): App) -> Reply<StatusReply> {
     }))
 }
 
-async fn request(State(d): App, Json(body): Json<RequestBody>) -> Reply<RequestReply> {
+async fn request(
+    State(d): App,
+    Extension(by): Extension<Identity>,
+    Json(body): Json<RequestBody>,
+) -> Reply<RequestReply> {
     let key = ca::canonical_public_key(&body.public_key)
         .map_err(|e| Fail::new(StatusCode::BAD_REQUEST, "bad_key", e.to_string()))?;
     let wanted = body
@@ -1871,7 +1901,7 @@ async fn request(State(d): App, Json(body): Json<RequestBody>) -> Reply<RequestR
     let p = d.audited(|inner| {
         settle_lapsed(inner, now, &policy);
         let mut entropy = ca::OsEntropy;
-        inner
+        let p = inner
             .grants
             .request(
                 now,
@@ -1883,7 +1913,12 @@ async fn request(State(d): App, Json(body): Json<RequestBody>) -> Reply<RequestR
                 body.context.as_deref(),
                 wanted,
             )
-            .map_err(Fail::from)
+            .map_err(Fail::from)?;
+        if let Some(caller) = by.caller() {
+            inner.grants.set_caller(p.id, caller);
+            inner.actor = Some(caller.to_owned());
+        }
+        Ok(p)
     })?;
     Ok(Json(RequestReply {
         id: p.id,
@@ -2012,11 +2047,16 @@ fn prune_issued_cache(inner: &mut Inner, now: SystemTime) {
     inner.issued.retain(|id, _| live.contains(id));
 }
 
-async fn kill(State(d): App, Json(body): Json<KillBody>) -> Reply<serde_json::Value> {
+async fn kill(
+    State(d): App,
+    Extension(by): Extension<Identity>,
+    Json(body): Json<KillBody>,
+) -> Reply<serde_json::Value> {
     let now = d.host.now();
     match (body.host, body.project) {
         (Some(host), None) => {
             d.with(|inner| {
+                inner.actor = by.caller().map(str::to_owned);
                 inner.grants.kill(now, &host)?;
                 // A ceremony for the request that kill just declined is stale.
                 if inner.grants.pending(now).is_none() {
@@ -2029,6 +2069,7 @@ async fn kill(State(d): App, Json(body): Json<KillBody>) -> Reply<serde_json::Va
         (None, Some(project)) => {
             let policy = d.config.policy();
             d.with(|inner| {
+                inner.actor = by.caller().map(str::to_owned);
                 inner
                     .jobs
                     .kill(now, inner.grants.gate_mut(), &policy, &project)
@@ -2074,6 +2115,7 @@ fn file_job(
     reason: &str,
     requester: &str,
     context: Option<&str>,
+    by: &Identity,
     check: impl FnOnce(&Inner, &Policy) -> Result<(), Fail>,
 ) -> Result<(Job, u64), Fail> {
     let now = d.host.now();
@@ -2119,6 +2161,10 @@ fn file_job(
             inner.archives.insert(id);
         }
         inner.job_meta.insert(id, meta);
+        if let Some(caller) = by.caller() {
+            inner.jobs.set_caller(id, caller);
+            inner.actor = Some(caller.to_owned());
+        }
         let expires = store::unix(job.created + policy.plan_timeout);
         Ok((job, expires))
     })
@@ -2257,7 +2303,11 @@ fn precheck_job(d: &Daemon, project: &str) -> Result<(), Fail> {
     })
 }
 
-async fn trust(State(d): App, Json(body): Json<TrustBody>) -> Reply<JobReply> {
+async fn trust(
+    State(d): App,
+    Extension(by): Extension<Identity>,
+    Json(body): Json<TrustBody>,
+) -> Reply<JobReply> {
     precheck_job(&d, &body.project)?;
     // Bound the work before doing any of it: base64 grows data by 4/3.
     if body.archive.len() > MAX_ARCHIVE_BYTES.div_ceil(3) * 4 {
@@ -2280,6 +2330,7 @@ async fn trust(State(d): App, Json(body): Json<TrustBody>) -> Reply<JobReply> {
         &body.reason,
         &body.requester,
         body.context.as_deref(),
+        &by,
         |_, _| Ok(()),
     )?;
     Ok(Json(JobReply {
@@ -2289,7 +2340,11 @@ async fn trust(State(d): App, Json(body): Json<TrustBody>) -> Reply<JobReply> {
     }))
 }
 
-async fn apply(State(d): App, Json(body): Json<ApplyBody>) -> Reply<JobReply> {
+async fn apply(
+    State(d): App,
+    Extension(by): Extension<Identity>,
+    Json(body): Json<ApplyBody>,
+) -> Reply<JobReply> {
     precheck_job(&d, &body.project)?;
     if body.manifest.len() > MAX_MANIFEST_BYTES {
         return Err(too_large("manifest_too_large", "the manifest"));
@@ -2305,6 +2360,7 @@ async fn apply(State(d): App, Json(body): Json<ApplyBody>) -> Reply<JobReply> {
         &body.reason,
         &body.requester,
         body.context.as_deref(),
+        &by,
         |_, _| Ok(()),
     )?;
     Ok(Json(JobReply {
@@ -2360,7 +2416,11 @@ fn timeout_fits(timeout_minutes: u32, policy: &Policy) -> bool {
 /// is queued, ledgered or pushed: an unknown or unavailable recipe, then
 /// whatever admission and the gate refuse, then an oversized parameters
 /// text. The daemon does not read the parameters; the runner checks them.
-async fn run(State(d): App, Json(body): Json<RunBody>) -> Reply<JobReply> {
+async fn run(
+    State(d): App,
+    Extension(by): Extension<Identity>,
+    Json(body): Json<RunBody>,
+) -> Reply<JobReply> {
     let (now, policy) = (d.host.now(), d.config.policy());
     d.audited(|inner| {
         recipe_entry(&d, inner, &policy, &body.recipe)?;
@@ -2385,6 +2445,7 @@ async fn run(State(d): App, Json(body): Json<RunBody>) -> Reply<JobReply> {
         &body.reason,
         &body.requester,
         body.context.as_deref(),
+        &by,
         // Checked again where the job is filed: a catalog upload between
         // the check above and here may have unlisted the recipe.
         |inner, policy| recipe_entry(&d, inner, policy, &recipe).map(|_| ()),
@@ -2571,7 +2632,11 @@ fn approver_key(device: &Device) -> Option<ApproverKey> {
 /// sign. Unauthenticated like `request`: it is rate-capped by the shared
 /// gate, the service must be configured, and nothing comes of it without
 /// the approver's signature, which the service checks itself.
-async fn attest(State(d): App, Json(body): Json<AttestBody>) -> Reply<AttestReply> {
+async fn attest(
+    State(d): App,
+    Extension(by): Extension<Identity>,
+    Json(body): Json<AttestBody>,
+) -> Reply<AttestReply> {
     let (now, policy) = (d.host.now(), d.config.policy());
     let services = d.config.attest_services();
     let scope = AttestScope {
@@ -2598,6 +2663,10 @@ async fn attest(State(d): App, Json(body): Json<AttestBody>) -> Reply<AttestRepl
         )?;
         let taken = inner.grants.allocate_id();
         debug_assert_eq!(taken, id, "the id peeked is the id taken");
+        if let Some(caller) = by.caller() {
+            inner.attests.set_caller(id, caller);
+            inner.actor = Some(caller.to_owned());
+        }
         Ok(a)
     })?;
     Ok(Json(AttestReply {
@@ -2660,6 +2729,7 @@ fn attest_pending_view(
         nonce: a.nonce,
         match_code: a.match_code,
         requester: a.requester,
+        caller: a.caller,
         reason: a.reason,
         context: a.context,
         created: store::unix(a.created),
@@ -2718,6 +2788,7 @@ fn job_pending_view(
         nonce: nonce.clone(),
         reason: job.reason.clone(),
         requester: meta.map(|m| m.requester.clone()).unwrap_or_default(),
+        caller: job.caller.clone(),
         context: meta.and_then(|m| m.context.clone()),
         created: store::unix(job.created),
         expires: store::unix(*since + policy.approval_ttl),
@@ -2905,9 +2976,14 @@ async fn approve_finish(
     })
 }
 
-async fn decline(State(d): App, Json(body): Json<ById>) -> Reply<serde_json::Value> {
+async fn decline(
+    State(d): App,
+    Extension(by): Extension<Identity>,
+    Json(body): Json<ById>,
+) -> Reply<serde_json::Value> {
     let (now, policy) = (d.host.now(), d.config.policy());
     d.with(|inner| {
+        inner.actor = by.caller().map(str::to_owned);
         settle_lapsed(inner, now, &policy);
         let declined = if inner.jobs.waiting(now).is_some_and(|j| j.id == body.id) {
             inner

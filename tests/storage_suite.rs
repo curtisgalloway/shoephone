@@ -73,6 +73,7 @@ mod storage_suite {
             reason: None,
             context: None,
             category: None,
+            caller: None,
         }
     }
 

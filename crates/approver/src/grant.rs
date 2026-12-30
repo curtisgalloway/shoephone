@@ -170,6 +170,10 @@ pub struct Pending {
     pub reason: String,
     /// A link to the requesting session, if the requester gave one.
     pub context: Option<String>,
+    /// The caller that signed the request, verified by the daemon; `None`
+    /// when nothing signed it. Never part of a signed text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<String>,
 }
 
 /// What the approver's verified signature covered. The daemon builds this
@@ -749,6 +753,7 @@ impl Grants {
             requester: printable(requester, 64),
             reason: reason.clone(),
             context: context.clone(),
+            caller: None,
         };
         self.events.push(Event::Requested {
             id,
@@ -801,6 +806,13 @@ impl Grants {
         });
         self.windows.push(window.clone());
         Ok(window)
+    }
+
+    /// Note the verified caller of the pending request `id`.
+    pub fn set_caller(&mut self, id: u64, caller: &str) {
+        if let Some(p) = self.pending.as_mut().filter(|p| p.id == id) {
+            p.caller = Some(caller.to_owned());
+        }
     }
 
     /// Decline the pending request. Nothing is issued and a cooldown starts.
