@@ -242,6 +242,7 @@ pub fn test_config(
         allow_synced_credentials: false,
         apns: None,
         access: None,
+        callers: None,
         runners: runners
             .iter()
             .map(|(n, k)| {

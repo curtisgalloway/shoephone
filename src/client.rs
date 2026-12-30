@@ -286,6 +286,7 @@ pub(crate) fn decode<T: DeserializeOwned>(
             text.trim().to_owned()
         },
         until: None,
+        now: None,
     });
     Err(Error::Daemon { http, reply })
 }
@@ -301,6 +302,7 @@ mod tests {
                 code: code.into(),
                 error: String::new(),
                 until: None,
+                now: None,
             },
         }
     }
@@ -355,6 +357,7 @@ mod tests {
                 code: "bad\u{1b}[2J".into(),
                 error: "gone\u{1b}[1Aand\u{202e}back\nnext".into(),
                 until: None,
+                now: None,
             },
         };
         assert_eq!(refusal.to_string(), "gone?[1Aand?back?next (bad?[2J)");

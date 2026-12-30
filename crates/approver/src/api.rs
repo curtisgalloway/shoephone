@@ -218,6 +218,9 @@ pub struct ErrorReply {
     pub error: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<u64>,
+    /// The daemon's time, on a `clock_skew` refusal alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now: Option<u64>,
 }
 
 /// `GET /api/pending`, the approver's view.

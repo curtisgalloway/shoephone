@@ -69,6 +69,12 @@ pub struct Config {
     /// runner makes is signed with the key listed here.
     #[serde(default)]
     pub runners: BTreeMap<String, RunnerConfig>,
+    /// The programs that may ask for things, by name, each with the key it
+    /// signs its requests with. With this table, even an empty one, every
+    /// route but the page and enrollment takes only signed requests; without
+    /// it, as before, none but the runners' do.
+    #[serde(default)]
+    pub callers: Option<BTreeMap<String, CallerConfig>>,
     /// Terraform projects, each served by exactly one configured runner.
     #[serde(default)]
     pub projects: BTreeMap<String, ProjectConfig>,
@@ -132,6 +138,14 @@ pub struct AttestServiceConfig {
 #[serde(deny_unknown_fields)]
 pub struct RunnerConfig {
     /// `ssh-ed25519 AAAA...`, the public half of the runner's signing key.
+    pub public_key: String,
+}
+
+/// One caller's identity.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallerConfig {
+    /// `ssh-ed25519 AAAA...`, the public half of the caller's signing key.
     pub public_key: String,
 }
 
@@ -287,6 +301,7 @@ impl Config {
             }
         }
         self.runner_keys()?;
+        self.caller_keys()?;
         let policy = self.policy();
         if policy.cert_ttl > policy.max_window || policy.default_window > policy.max_window {
             return Err("policy: cert_ttl and default_window must not exceed max_window".into());
@@ -312,6 +327,43 @@ impl Config {
             keys.insert(name.clone(), key);
         }
         Ok(keys)
+    }
+
+    /// The callers' public keys, parsed, or `None` with no `[callers]`
+    /// table. Each must be an ed25519 key that no other caller and no runner
+    /// has, and each name a slug.
+    pub fn caller_keys(&self) -> Result<Option<BTreeMap<String, PublicKey>>, String> {
+        let Some(callers) = &self.callers else {
+            return Ok(None);
+        };
+        let runners = self.runner_keys()?;
+        let mut keys: BTreeMap<String, PublicKey> = BTreeMap::new();
+        for (name, caller) in callers {
+            if !crate::scope::slug(name) {
+                return Err(format!(
+                    "caller {name:?} must be 1 to 64 of A-Z a-z 0-9 . _ -"
+                ));
+            }
+            let key = PublicKey::from_openssh(caller.public_key.trim())
+                .map_err(|e| format!("caller {name:?} public_key: {e}"))?;
+            if key.algorithm() != Algorithm::Ed25519 {
+                return Err(format!("caller {name:?} public_key must be ssh-ed25519"));
+            }
+            // By the key itself: the comment beside it names nothing.
+            let same = |other: &PublicKey| other.key_data() == key.key_data();
+            if let Some((other, _)) = keys.iter().find(|(_, k)| same(k)) {
+                return Err(format!(
+                    "callers {other:?} and {name:?} have the same public_key; one key per caller"
+                ));
+            }
+            if let Some((runner, _)) = runners.iter().find(|(_, k)| same(k)) {
+                return Err(format!(
+                    "caller {name:?} has the public_key of runner {runner:?}; a key is one or the other"
+                ));
+            }
+            keys.insert(name.clone(), key);
+        }
+        Ok(Some(keys))
     }
 
     /// The configured recipes in the form [`crate::job::Jobs::set_recipes`]

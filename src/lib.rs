@@ -22,5 +22,6 @@ pub mod session;
 pub mod store;
 
 pub use shoephone_approver::{
-    api, attest, config, gate, grant, host, job, notify, runner_auth, scope, server, storage, text,
+    access, api, attest, config, gate, grant, host, job, notify, request_auth, runner_auth, scope,
+    server, storage, text,
 };
