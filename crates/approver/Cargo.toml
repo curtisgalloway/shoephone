@@ -19,7 +19,6 @@ test-hooks = []
 axum = { version = "0.8.9", default-features = false, features = ["json", "query"] }
 base64 = "0.23.1"
 jsonwebtoken = { version = "11.0.0", features = ["rust_crypto"] }
-libc = "0.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["http2", "rustls-no-provider", "json"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 serde = { version = "1.0.229", features = ["derive"] }

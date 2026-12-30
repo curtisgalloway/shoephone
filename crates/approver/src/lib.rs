@@ -19,6 +19,7 @@ pub mod notify;
 pub mod runner_auth;
 pub mod scope;
 pub mod server;
+pub mod storage;
 pub mod store;
 pub mod text;
 mod words;

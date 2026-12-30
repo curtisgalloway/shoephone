@@ -26,7 +26,6 @@
 //! [`Grants::approve`] when the assertion verifies. A request that changed
 //! underneath the ceremony is rejected there too.
 
-use crate::host::{Duration, Host, Secrets, SystemTime};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -45,13 +44,15 @@ use crate::attest::{AttestEvent, AttestScope, AttestState, Attests};
 use crate::ca::{self, UserCa};
 use crate::config::Config;
 use crate::grant::{self, Approval, Entropy, Event, Grants, Pending, Policy, Refusal, Scope};
+use crate::host::{Duration, Host, Secrets, SystemTime};
 use crate::job::{
     Failure, Job, JobEvent, JobKind, JobResult, JobScope, JobState, Jobs, TrustedRevision,
 };
 use crate::notify::{Apns, Delivery, Notifier, Push};
 use crate::runner_auth::{self, Verifier};
 use crate::scope::{self, Action, ApplyScope, BaselineStatus, Counts, RecipeScope, TrustScope};
-use crate::store::{self, Device, EnrollCode, LedgerEntry, Store, TrustRecord};
+use crate::storage::Storage;
+use crate::store::{self, Device, EnrollCode, LedgerEntry, TrustRecord};
 use crate::text::{
     MAX_FAILURE_ERROR_CHARS, MAX_FAILURE_ERRORS, MAX_PATH_CHARS, commit_id, is_hostile_char,
     plain_ascii, readable, subject,
@@ -70,7 +71,7 @@ pub struct Daemon {
     config: Config,
     ca: UserCa,
     webauthn: Webauthn,
-    store: Store,
+    storage: Box<dyn Storage>,
     host: Arc<dyn Host>,
     notifier: Option<Arc<Notifier>>,
     apns: Option<Arc<Apns>>,
@@ -87,7 +88,7 @@ struct Inner {
     /// because "restart with a writable ledger" is the only way back to a
     /// state where every audited outcome is known to be on disk.
     ledger_failed: Option<String>,
-    /// The id/serial counter as last written to `Store::save_next_id`, so
+    /// The id/serial counter as last written to `Storage::save_next_id`, so
     /// `drain_and_append` only writes again when `grants.next_id()` has
     /// actually moved past it.
     persisted_next_id: u64,
@@ -326,7 +327,12 @@ impl From<Refusal> for Fail {
 type Reply<T> = Result<Json<T>, Fail>;
 
 impl Daemon {
-    pub fn new(config: Config, secrets: Secrets, host: Arc<dyn Host>) -> Result<Self, String> {
+    pub fn new(
+        config: Config,
+        secrets: Secrets,
+        storage: Box<dyn Storage>,
+        host: Arc<dyn Host>,
+    ) -> Result<Self, String> {
         let ca = UserCa::from_openssh(secrets.ca_key.as_bytes()).map_err(|e| e.to_string())?;
         let origin = Url::parse(&config.rp_origin).map_err(|e| format!("rp_origin: {e}"))?;
         let webauthn = WebauthnBuilder::new(&config.rp_id, &origin)
@@ -334,8 +340,7 @@ impl Daemon {
             .rp_name(&config.rp_name)
             .build()
             .map_err(|e| format!("webauthn: {e}"))?;
-        let store = Store::new(&config.state_dir);
-        let devices = store.load_devices()?;
+        let devices = storage.load_devices()?;
         for device in &devices {
             let cred = webauthn_rs::prelude::Credential::from(device.key.clone());
             if cred.backup_eligible || cred.backup_state {
@@ -356,19 +361,33 @@ impl Daemon {
                 ));
             }
         }
-        let next_id = store.load_next_id()?;
+        let next_id = storage.load_next_id()?;
         let mut grants = Grants::new(config.policy(), config.principals.clone(), next_id);
         let mut activities = HashMap::new();
-        match store.load_state::<SavedState>()? {
+        let saved = match storage.load_state()? {
+            Some(json) => match serde_json::from_str::<SavedState>(&json) {
+                Ok(state) => Some(state),
+                Err(e) => {
+                    host.log(&format!(
+                        "shoephoned: ignoring {}, starting with nothing open: {e}",
+                        config.state_dir.join("state.json").display()
+                    ));
+                    None
+                }
+            },
+            None => None,
+        };
+        match saved {
             // A saved state is honored only by a daemon that can still write
             // one. If the file cannot be rewritten now, a kill may not have
             // been recorded either (see `persist_state`), so nothing in it
             // is trusted and the daemon starts with nothing open.
             Some(state)
                 if state.version == STATE_VERSION
-                    && Self::rewritable(&store, host.as_ref(), &state) =>
+                    && Self::rewritable(storage.as_ref(), host.as_ref(), &state) =>
             {
-                for dropped in grants.restore(state.grants, &store.ledger_facts()?) {
+                let facts = storage.ledger_facts(&state.grants.ids())?;
+                for dropped in grants.restore(state.grants, &facts) {
                     host.log(&format!("shoephoned: not restoring {dropped}"));
                 }
                 activities = state.activities;
@@ -396,13 +415,13 @@ impl Daemon {
         let mut jobs = jobs;
         jobs.set_recipes(config.recipe_infos());
         let mut trusted = BTreeMap::new();
-        for dropped in store.reconcile_trusted()? {
+        for dropped in store::reconcile_trusted(storage.as_ref())? {
             host.log(&format!(
                 "shoephoned: dropping trust for {:?} (job {}): no matching entry in the ledger",
                 dropped.project, dropped.job
             ));
         }
-        for record in store.load_trusted()? {
+        for record in storage.load_trusted()? {
             jobs.set_trusted(
                 &record.project,
                 Some(TrustedRevision {
@@ -434,7 +453,7 @@ impl Daemon {
             config,
             ca,
             webauthn,
-            store,
+            storage,
             host,
             notifier,
             apns,
@@ -466,8 +485,8 @@ impl Daemon {
 
     /// Whether `state`, just read from the state directory, can be written
     /// back to it.
-    fn rewritable(store: &Store, host: &dyn Host, state: &SavedState) -> bool {
-        match store.save_state(state) {
+    fn rewritable(storage: &dyn Storage, host: &dyn Host, state: &SavedState) -> bool {
+        match Self::write_state(storage, state) {
             Ok(()) => true,
             Err(e) => {
                 host.log(&format!(
@@ -476,6 +495,11 @@ impl Daemon {
                 false
             }
         }
+    }
+
+    fn write_state(storage: &dyn Storage, state: &SavedState) -> Result<(), String> {
+        let json = serde_json::to_string(state).map_err(|e| e.to_string())?;
+        storage.save_state(&json)
     }
 
     pub fn config(&self) -> &Config {
@@ -499,18 +523,43 @@ impl Daemon {
     /// `ledger_failed`, but `f`'s own result is returned regardless: `kill`
     /// and `decline` use `with`, and they must stay effective even when the
     /// disk backing the ledger is full.
-    fn with<T>(&self, f: impl FnOnce(&mut Inner) -> T) -> T {
+    ///
+    /// All of the call's writes are made inside [`Storage::atomic`]. The
+    /// error is that commit failing, which cannot happen on files.
+    fn with<T>(&self, f: impl FnOnce(&mut Inner) -> T) -> Result<T, Fail> {
         let mut inner = self.inner.lock().expect("daemon lock");
-        let out = f(&mut inner);
-        let pushes = self.drain_and_append(&mut inner);
-        let targets = push_targets(&inner);
-        let badge = badge_count(&mut inner, self.host.now());
-        let reaped = reap_activities(&mut inner, self.host.now());
-        self.persist_state(&mut inner);
+        let mut f = Some(f);
+        let mut done = None;
+        self.storage
+            .atomic(&mut || {
+                let f = f.take().ok_or("the storage ran a call twice")?;
+                let out = f(&mut inner);
+                let pushes = self.drain_and_append(&mut inner);
+                let targets = push_targets(&inner);
+                let badge = badge_count(&mut inner, self.host.now());
+                let reaped = reap_activities(&mut inner, self.host.now());
+                self.persist_state(&mut inner);
+                done = Some((out, pushes, targets, badge, reaped));
+                Ok(())
+            })
+            .map_err(|e| self.commit_failed(&e))?;
         drop(inner);
+        let (out, pushes, targets, badge, reaped) =
+            done.ok_or_else(|| self.commit_failed("the storage did not run the call"))?;
         self.dispatch_pushes(pushes, targets, badge);
         self.dispatch_activity_ends(reaped);
-        out
+        Ok(out)
+    }
+
+    /// The storage did not keep a call's writes, so nothing is reported as
+    /// done and no push is sent.
+    fn commit_failed(&self, error: &str) -> Fail {
+        self.host.log(&format!("shoephoned: storage: {error}"));
+        Fail::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_unavailable",
+            "the change could not be saved; try again",
+        )
     }
 
     /// Write the grant state to disk if it has changed since the last write,
@@ -547,14 +596,14 @@ impl Daemon {
         {
             return;
         }
-        match self.store.save_state(&current) {
+        match Self::write_state(self.storage.as_ref(), &current) {
             Ok(()) => inner.saved = Some(current),
             Err(e) => {
                 self.host.log(&format!(
                     "shoephoned: saving state: {e}; a restart will close every open window"
                 ));
                 inner.saved = None;
-                if let Err(e) = self.store.clear_state() {
+                if let Err(e) = self.storage.clear_state() {
                     self.host.log(&format!(
                         "shoephoned: {e}; a restart may load an older saved state"
                     ));
@@ -567,15 +616,22 @@ impl Daemon {
     /// caught by [`Daemon::with`]; expiry sends no request, so the server
     /// calls this on a timer.
     pub fn reap_expired(&self) {
-        let reaped = {
-            let mut inner = self.inner.lock().expect("daemon lock");
-            let reaped = reap_activities(&mut inner, self.host.now());
+        let mut inner = self.inner.lock().expect("daemon lock");
+        let mut reaped = Vec::new();
+        let committed = self.storage.atomic(&mut || {
+            reaped = reap_activities(&mut inner, self.host.now());
             // Also the retry for a write that failed earlier; it is a no-op
             // when nothing changed since the last successful one.
             self.persist_state(&mut inner);
-            reaped
-        };
-        self.dispatch_activity_ends(reaped);
+            Ok(())
+        });
+        drop(inner);
+        match committed {
+            Ok(()) => self.dispatch_activity_ends(reaped),
+            Err(e) => {
+                self.commit_failed(&e);
+            }
+        }
     }
 
     /// Like [`Daemon::with`], but for calls that must refuse rather than
@@ -609,25 +665,39 @@ impl Daemon {
         if inner.ledger_failed.is_some() {
             return Err(Self::ledger_unavailable());
         }
-        let out = f(&mut inner);
-        let mut pushes = self.drain_and_append(&mut inner);
-        let append_failed = inner.ledger_failed.is_some();
-        let out = match out {
-            Ok((_, taken)) if append_failed => {
-                undo(&mut inner, taken);
-                // The change was taken back and its ledger line was not
-                // written, so the phone must not be told it happened.
-                pushes.clear();
-                Err(Self::ledger_unavailable())
-            }
-            Ok((value, _)) => Ok(value),
-            Err(e) => Err(e),
-        };
-        let targets = push_targets(&inner);
-        let badge = badge_count(&mut inner, self.host.now());
-        let reaped = reap_activities(&mut inner, self.host.now());
-        self.persist_state(&mut inner);
+        let (mut f, mut undo) = (Some(f), Some(undo));
+        let mut done = None;
+        self.storage
+            .atomic(&mut || {
+                let f = f.take().ok_or("the storage ran a call twice")?;
+                let out = f(&mut inner);
+                let mut pushes = self.drain_and_append(&mut inner);
+                let append_failed = inner.ledger_failed.is_some();
+                let out = match out {
+                    Ok((_, taken)) if append_failed => {
+                        if let Some(undo) = undo.take() {
+                            undo(&mut inner, taken);
+                        }
+                        // The change was taken back and its ledger line was
+                        // not written, so the phone must not be told it
+                        // happened.
+                        pushes.clear();
+                        Err(Self::ledger_unavailable())
+                    }
+                    Ok((value, _)) => Ok(value),
+                    Err(e) => Err(e),
+                };
+                let targets = push_targets(&inner);
+                let badge = badge_count(&mut inner, self.host.now());
+                let reaped = reap_activities(&mut inner, self.host.now());
+                self.persist_state(&mut inner);
+                done = Some((out, append_failed, pushes, targets, badge, reaped));
+                Ok(())
+            })
+            .map_err(|e| self.commit_failed(&e))?;
         drop(inner);
+        let (out, append_failed, pushes, targets, badge, reaped) =
+            done.ok_or_else(|| self.commit_failed("the storage did not run the call"))?;
         self.dispatch_pushes(pushes, targets, badge);
         self.dispatch_activity_ends(reaped);
         if append_failed {
@@ -664,14 +734,14 @@ impl Daemon {
                 .chain(job_events.iter().map(LedgerEntry::from))
                 .chain(attest_events.iter().map(LedgerEntry::from))
                 .collect();
-            if let Err(e) = self.store.append_ledger(&entries) {
+            if let Err(e) = self.storage.append_ledger(&entries) {
                 self.host.log(&format!("shoephoned: ledger: {e}"));
                 inner.ledger_failed = Some(e);
             }
         }
         let next_id = inner.grants.next_id();
         if next_id != inner.persisted_next_id {
-            match self.store.save_next_id(next_id) {
+            match self.storage.save_next_id(next_id) {
                 Ok(()) => inner.persisted_next_id = next_id,
                 Err(e) => {
                     self.host.log(&format!("shoephoned: next_id: {e}"));
@@ -1065,7 +1135,7 @@ async fn status(State(d): App) -> Reply<StatusReply> {
                 .map(|j| job_status(j, inner.summaries.get(&j.id), inner.runs.get(&j.id))),
             inner.devices.iter().filter_map(approver_key).collect(),
         )
-    });
+    })?;
     Ok(Json(StatusReply {
         version: VERSION.to_owned(),
         hosts: d.config.principals.keys().cloned().collect(),
@@ -1125,7 +1195,7 @@ async fn poll(State(d): App, Path(id): Path<u64>) -> Reply<RequestState> {
             },
             None => RequestState::Gone,
         }
-    });
+    })?;
     Ok(Json(state))
 }
 
@@ -1145,7 +1215,7 @@ async fn issue(State(d): App, Json(body): Json<IssueBody>) -> Reply<IssueReply> 
     let cert = match outcome {
         grant::Issuance::Fresh(cert) => cert,
         grant::Issuance::Reuse { .. } => {
-            if let Some(cached) = d.with(|inner| inner.issued.get(&window_id).cloned()) {
+            if let Some(cached) = d.with(|inner| inner.issued.get(&window_id).cloned())? {
                 return Ok(Json(IssueReply {
                     certificate: cached.certificate,
                     serial: cached.serial,
@@ -1184,7 +1254,7 @@ async fn issue(State(d): App, Json(body): Json<IssueBody>) -> Reply<IssueReply> 
                 window_ends_at: cert.window_ends_at,
             },
         );
-    });
+    })?;
     Ok(Json(IssueReply {
         certificate: signed,
         serial: cert.serial,
@@ -1242,7 +1312,7 @@ async fn kill(State(d): App, Json(body): Json<KillBody>) -> Reply<serde_json::Va
                     inner.approve = None;
                 }
                 Ok::<_, Refusal>(())
-            })?;
+            })??;
             Ok(Json(serde_json::json!({ "killed": host })))
         }
         (None, Some(project)) => {
@@ -1251,7 +1321,7 @@ async fn kill(State(d): App, Json(body): Json<KillBody>) -> Reply<serde_json::Va
                 inner
                     .jobs
                     .kill(now, inner.grants.gate_mut(), &policy, &project)
-            })?;
+            })??;
             Ok(Json(serde_json::json!({ "killed": project })))
         }
         _ => Err(Fail::new(
@@ -1607,7 +1677,7 @@ async fn recipes(State(d): App) -> Reply<RecipesReply> {
                 })
             })
             .collect()
-    });
+    })?;
     Ok(Json(RecipesReply { recipes }))
 }
 
@@ -1684,7 +1754,7 @@ async fn job(State(d): App, Path(id): Path<u64>) -> Reply<JobStatus> {
             .jobs
             .job(now, id)
             .map(|j| job_status(j, inner.summaries.get(&j.id), inner.runs.get(&j.id)))
-    });
+    })?;
     status
         .map(Json)
         .ok_or_else(|| Fail::new(StatusCode::NOT_FOUND, "no_such_job", "no job with that id"))
@@ -1806,7 +1876,7 @@ async fn attest_poll(State(d): App, Path(id): Path<u64>) -> Reply<AttestStatus> 
                     AttestState::TimedOut => AttestStatus::TimedOut,
                 },
             },
-        );
+        )?;
     Ok(Json(status))
 }
 
@@ -1860,7 +1930,7 @@ async fn pending(State(d): App) -> Reply<ApproverState> {
             enrolled: inner.devices.len(),
             windows: window_views(inner, now),
         }
-    });
+    })?;
     Ok(Json(state))
 }
 
@@ -1956,7 +2026,7 @@ async fn approve_start(State(d): App, Json(body): Json<ById>) -> Reply<RequestCh
             started: now,
         });
         Ok(Json(challenge))
-    })
+    })?
 }
 
 async fn approve_finish(
@@ -2002,7 +2072,7 @@ async fn approve_finish(
         let device_name = device.name.clone();
         let has_es256_key = device.es256_key().is_some();
         if device.key.update_credential(&result) == Some(true) {
-            d.store
+            d.storage
                 .save_devices(&inner.devices)
                 .map_err(Fail::internal)?;
         }
@@ -2090,13 +2160,13 @@ async fn decline(State(d): App, Json(body): Json<ById>) -> Reply<serde_json::Val
         } else {
             inner.grants.decline(now, body.id)
         }
-    })?;
+    })??;
     Ok(Json(serde_json::json!({ "declined": body.id })))
 }
 
 fn check_code(d: &Daemon, submitted: &str, now: SystemTime) -> Result<EnrollCode, Fail> {
     let mut code = d
-        .store
+        .storage
         .load_enroll_code()
         .map_err(Fail::internal)?
         .ok_or_else(|| {
@@ -2107,7 +2177,7 @@ fn check_code(d: &Daemon, submitted: &str, now: SystemTime) -> Result<EnrollCode
             )
         })?;
     if code.expires_at <= store::unix(now) {
-        d.store.clear_enroll_code().map_err(Fail::internal)?;
+        d.storage.clear_enroll_code().map_err(Fail::internal)?;
         return Err(Fail::new(
             StatusCode::GONE,
             "enroll_expired",
@@ -2123,9 +2193,9 @@ fn check_code(d: &Daemon, submitted: &str, now: SystemTime) -> Result<EnrollCode
     if store::sha256_hex(&normalized) != code.sha256 {
         code.failures += 1;
         if code.failures >= EnrollCode::MAX_FAILURES {
-            d.store.clear_enroll_code().map_err(Fail::internal)?;
+            d.storage.clear_enroll_code().map_err(Fail::internal)?;
         } else {
-            d.store.save_enroll_code(&code).map_err(Fail::internal)?;
+            d.storage.save_enroll_code(&code).map_err(Fail::internal)?;
         }
         return Err(Fail::new(
             StatusCode::FORBIDDEN,
@@ -2167,7 +2237,7 @@ async fn enroll_start(
             started: now,
         });
         Ok(Json(challenge))
-    })
+    })?
 }
 
 /// Finish enrollment. Transactional: the new device is written to disk
@@ -2254,9 +2324,9 @@ async fn enroll_finish(
             push_kinds: None,
             push_secret_sha256: Some(store::sha256_hex(&secret)),
         });
-        d.store.save_devices(&devices).map_err(Fail::internal)?;
-        if let Err(e) = d.store.clear_enroll_code() {
-            if let Err(rollback) = d.store.save_devices(&inner.devices) {
+        d.storage.save_devices(&devices).map_err(Fail::internal)?;
+        if let Err(e) = d.storage.clear_enroll_code() {
+            if let Err(rollback) = d.storage.save_devices(&inner.devices) {
                 d.host.log(&format!(
                     "shoephoned: enroll: failed to clear the code ({e}), and failed to roll back the device list ({rollback}); the state directory now disagrees with `inner.devices` until the next successful save"
                 ));
@@ -2269,7 +2339,7 @@ async fn enroll_finish(
             "enrolled": ceremony.device_name,
             "push_secret": secret,
         })))
-    })
+    })?
 }
 
 /// Refuse a credential the authenticator marks as backup-eligible or backed
@@ -2329,14 +2399,14 @@ async fn push_register(State(d): App, Json(body): Json<PushRegister>) -> Reply<s
         device.push_token = Some(token);
         device.push_kinds = kinds;
         let name = device.name.clone();
-        d.store
+        d.storage
             .save_devices(&inner.devices)
             .map_err(Fail::internal)?;
         d.host.log(&format!(
             "shoephoned: push token registered for device {name:?}"
         ));
         Ok(Json(serde_json::json!({ "registered": name })))
-    })
+    })?
 }
 
 /// A push token as lowercase hex, or `bad_token`.
@@ -2392,7 +2462,7 @@ async fn push_activity(
             .activities
             .insert(body.window_id, ActivityToken { token, ends_at });
         Ok(Json(serde_json::json!({ "registered": body.window_id })))
-    })
+    })?
 }
 
 /// Check a `push/register` secret against the hash stored at enrollment.
@@ -2435,7 +2505,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 async fn ledger(State(d): App, Query(q): Query<LedgerQuery>) -> Reply<Vec<LedgerEntry>> {
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
-    d.store
+    d.storage
         .read_ledger(q.before, limit)
         .map(Json)
         .map_err(Fail::internal)
@@ -2530,7 +2600,7 @@ fn authenticate(
             signature,
             (method, path, body, job, timestamp, nonce),
         )
-    })
+    })?
     .map_err(runner_refusal)?;
     Ok(runner.to_owned())
 }
@@ -3090,7 +3160,7 @@ fn sync_trusted(d: &Daemon, inner: &mut Inner, records: Vec<TrustRecord>) {
 /// read, the caller is refused rather than served from a copy that may be
 /// out of date.
 fn refresh_trusted(d: &Daemon, inner: &mut Inner) -> Result<(), Fail> {
-    let records = d.store.load_trusted().map_err(|e| {
+    let records = d.storage.load_trusted().map_err(|e| {
         d.host.log(&format!("shoephoned: trusted: {e}"));
         Fail::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -3273,7 +3343,7 @@ async fn runner_recipes(State(d): App, headers: HeaderMap, body: Bytes) -> Reply
             "shoephoned: runner {runner:?} did not list configured recipe {name:?}; requests for it are refused"
         ));
     }
-    d.with(|inner| inner.catalogs.insert(runner, kept));
+    d.with(|inner| inner.catalogs.insert(runner, kept))?;
     Ok(Json(reply))
 }
 
@@ -3297,7 +3367,7 @@ async fn runner_archive(
         } else {
             None
         }
-    });
+    })?;
     match bytes {
         Some(bytes) => Ok(([(header::CONTENT_TYPE, "application/gzip")], bytes).into_response()),
         None => Err(Fail::new(
@@ -3381,7 +3451,7 @@ async fn runner_refuse(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<
             .refuse(now, inner.grants.gate_mut(), &runner, req.id, result)?;
         prune_jobs(inner, now);
         Ok(Json(serde_json::json!({})))
-    })
+    })?
 }
 
 async fn runner_claim(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<ClaimReply> {
@@ -3459,7 +3529,7 @@ async fn runner_finish(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<
             },
         )
     } else {
-        d.with(|inner| finish_other(inner, now, &runner, &req, result))
+        d.with(|inner| finish_other(inner, now, &runner, &req, result))?
     }
 }
 
@@ -3640,20 +3710,23 @@ fn finish_trusted(
     // is sticky until restart and would refuse the retry this ordering
     // exists to allow. Nothing was recorded anywhere, so no audit gap
     // opened; the job is still Claimed and the runner is told to retry.
-    let written = d.store.update_trusted(|mut records| {
-        previous = records.iter().find(|r| r.project == project).cloned();
+    let mut records = Vec::new();
+    let written = d.storage.update_trusted(&mut |on_disk| {
+        previous = on_disk.iter().find(|r| r.project == project).cloned();
         // The trust may have changed (an `untrust`) since the claim; the
         // approver signed a change against the baseline in the scope.
         if previous.as_ref().map(|r| &r.digest) != scope.baseline.as_ref() {
             stale = true;
-            return (None, records);
+            records = on_disk.clone();
+            return Ok(());
         }
-        records.retain(|r| r.project != project);
-        records.push(record.clone());
-        records.sort_by(|a, b| a.project.cmp(&b.project));
-        (Some(records.clone()), records)
+        on_disk.retain(|r| r.project != project);
+        on_disk.push(record.clone());
+        on_disk.sort_by(|a, b| a.project.cmp(&b.project));
+        records = on_disk.clone();
+        Ok(())
     });
-    let records = written.map_err(|e| {
+    written.map_err(|e| {
         d.host.log(&format!("shoephoned: trusted: {e}"));
         Fail::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -3703,14 +3776,14 @@ fn finish_trusted(
 /// something else (an `untrust`, a later trust) has changed it since.
 fn restore_trusted_file(d: &Daemon, undo: &TrustUndo) -> bool {
     let project = &undo.record.project;
-    let restored = d.store.update_trusted(|mut records| {
+    let restored = d.storage.update_trusted(&mut |records| {
         if records.iter().find(|r| &r.project == project) != Some(&undo.record) {
-            return (None, ());
+            return Ok(());
         }
         records.retain(|r| &r.project != project);
         records.extend(undo.previous.clone());
         records.sort_by(|a, b| a.project.cmp(&b.project));
-        (Some(records), ())
+        Ok(())
     });
     if let Err(e) = restored {
         d.host
@@ -3731,7 +3804,7 @@ fn undo_trust(d: &Daemon, inner: &mut Inner, undo: TrustUndo) {
         inner.job_meta.insert(undo.id, meta);
     }
     let reloaded = if restored {
-        d.store.load_trusted().ok()
+        d.storage.load_trusted().ok()
     } else {
         None
     };

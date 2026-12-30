@@ -1,0 +1,41 @@
+[
+  {
+    "name": "phone",
+    "enrolled_at": 1798656075,
+    "key": {
+      "cred": {
+        "cred_id": "O216OUYuq_usHQ0_doayZg",
+        "cred": {
+          "type_": "ES256",
+          "key": {
+            "EC_EC2": {
+              "curve": "SECP256R1",
+              "x": "vpBr8vrE8yrTUGWj887xkQGZX_67LKfYC8CZ5XS7jd8",
+              "y": "olAEpqJSDVMWkSEHrzvsPpzBTMHB7q_cJeqJObSl-Sc"
+            }
+          }
+        },
+        "counter": 1,
+        "transports": null,
+        "user_verified": true,
+        "backup_eligible": false,
+        "backup_state": false,
+        "registration_policy": "preferred",
+        "extensions": {
+          "cred_protect": "Ignored",
+          "hmac_create_secret": "NotRequested",
+          "appid": "NotRequested",
+          "cred_props": "Ignored"
+        },
+        "attestation": {
+          "data": "None",
+          "metadata": "None"
+        },
+        "attestation_format": "none"
+      }
+    },
+    "push_token": null,
+    "push_kinds": null,
+    "push_secret_sha256": "edff5186eaf234c470e300f3ba5cf54cd4a3728e81a3a47940303971b25d193f"
+  }
+]

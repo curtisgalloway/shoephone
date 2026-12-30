@@ -389,6 +389,16 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// The ids of the request and windows held, which are the ids
+    /// [`Grants::restore`] asks the ledger about.
+    pub fn ids(&self) -> BTreeSet<u64> {
+        self.pending
+            .iter()
+            .map(|p| p.id)
+            .chain(self.windows.iter().map(|w| w.id))
+            .collect()
+    }
+
     /// Whether `other` holds the same requests, windows and gate. The
     /// high-water mark is left out: it moves on every call, and a snapshot
     /// that differs only there is not worth another write.
@@ -467,7 +477,7 @@ pub struct Grants {
 
 impl Grants {
     /// `next_id` seeds the id/serial counter; the daemon persists it across
-    /// restarts (see `Store::load_next_id`) so an id or serial is never
+    /// restarts (see `Storage::load_next_id`) so an id or serial is never
     /// reused, which matters because both appear in the audit ledger.
     pub fn new(policy: Policy, principals: BTreeMap<String, String>, next_id: u64) -> Self {
         Self {

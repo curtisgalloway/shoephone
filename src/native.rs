@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::ca;
 use crate::config::{AccessConfig, Config, Error};
+use crate::file_storage::FileStorage;
 use crate::host::{Host, Instant, Secrets, SystemTime};
 use crate::server::{Daemon, REAP_INTERVAL};
 
@@ -32,7 +33,8 @@ impl Host for NativeHost {
 /// The daemon `config` describes, with its secrets read from their files.
 pub fn daemon(config: Config) -> Result<Daemon, String> {
     let secrets = secrets(&config)?;
-    Daemon::new(config, secrets, Arc::new(NativeHost))
+    let storage = Box::new(FileStorage::new(&config.state_dir));
+    Daemon::new(config, secrets, storage, Arc::new(NativeHost))
 }
 
 fn secrets(config: &Config) -> Result<Secrets, String> {

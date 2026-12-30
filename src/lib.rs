@@ -14,10 +14,12 @@
 pub mod ca;
 pub mod client;
 pub mod exit;
+pub mod file_storage;
 pub mod native;
 pub mod runner;
 pub mod session;
+pub mod store;
 
 pub use shoephone_approver::{
-    api, attest, config, gate, grant, host, job, notify, runner_auth, scope, server, store, text,
+    api, attest, config, gate, grant, host, job, notify, runner_auth, scope, server, storage, text,
 };
