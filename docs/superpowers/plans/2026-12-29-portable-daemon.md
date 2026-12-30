@@ -106,10 +106,10 @@ pinned by the test named here.
 
 | ID | Outcome | Depends on | Status |
 |----|---------|------------|--------|
-| P1 | The core is its own crate, compiles for WebAssembly, and behaves as before | none | built, in review |
-| P2 | A restart loses no request that is waiting or in progress | P1 | built, in review |
-| P3 | One app update: sign-in, caller name, new `trust` text, key fingerprint | none (against stubs) | not started |
-| P4 | Sign-in for callers, the app and the web page; device changes are announced | P2 | not started |
+| P1 | The core is its own crate, compiles for WebAssembly, and behaves as before | none | merged (2026-12-30) |
+| P2 | A restart loses no request that is waiting or in progress | P1 | merged (2026-12-30) |
+| P3 | One app update: sign-in, caller name, new `trust` text, key fingerprint | none (against stubs) | merged (2026-12-30); the operator's install and one approval against the running daemon are still open |
+| P4 | Sign-in for callers, the app and the web page; device changes are announced | P2 | built, in review |
 | P5 | The Worker, its administration, and measurements on Cloudflare | P4 | not started |
 | P6 | The runner checks Terraform approvals itself | P2; P3 released before it is turned on | not started |
 | P7 | The guides and the final security review | P5, P6 | not started |
