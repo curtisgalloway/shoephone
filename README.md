@@ -197,8 +197,7 @@ install -d -m 0700 /etc/shoephone
 install -m 0600 shoephoned.toml /etc/shoephone/shoephoned.toml
 ```
 
-That config path is the default; `--config <file>` overrides it. The host
-needs libssl, which `webauthn-rs` links.
+That config path is the default; `--config <file>` overrides it.
 
 ### 2. Configure
 
@@ -335,6 +334,20 @@ it, and no other account trusts the CA.
 cargo build --release
 target/release/shoephone --skill
 ```
+
+The repository is two packages. `crates/approver` is the core: the daemon's
+rules, routes, approve page, configuration checks and push wording. It touches
+no file, clock, task or socket, and asks the program around it for those. The
+root package is that program (`shoephoned`), the CLI and the runner. A change
+to the core must still compile for WebAssembly, so that the same rules can run
+on a host that has no operating system:
+
+```bash
+cargo check -p shoephone-approver --target wasm32-unknown-unknown
+```
+
+`third_party/webauthn-rs-core` is an upstream library carried with a two-line
+change, under its own license (MPL-2.0); see its `PATCH.md`.
 
 ## License
 

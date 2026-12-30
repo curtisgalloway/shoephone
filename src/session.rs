@@ -170,7 +170,7 @@ impl Session {
 
 /// Write `bytes` to `path` by writing `<path>.tmp.<pid>` and renaming it
 /// over the target, so a reader never sees a partial file. Mirrors
-/// `store::write_atomic`; kept local so this module has no dependency on
+/// `file_storage::write_atomic`; kept local so this module has no dependency on
 /// `store`.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut tmp = path.as_os_str().to_owned();

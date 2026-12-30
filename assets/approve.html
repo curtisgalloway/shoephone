@@ -240,10 +240,10 @@ const BLOCK_BACKSLASHES = new RegExp(String.raw`\\+(?=[uU` + ESCAPED_IN_BLOCK + 
 const SLUG = /^[A-Za-z0-9._-]{1,64}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
 
-// A recipe's text is held to the daemon's own two rules (src/text.rs) before
-// it is shown or signed, so a daemon that let something through is not
-// enough to put it in front of the key. A test compares both with the Rust
-// functions, code point by code point.
+// A recipe's text is held to the daemon's own two rules
+// (crates/approver/src/text.rs) before it is shown or signed, so a daemon
+// that let something through is not enough to put it in front of the key. A
+// test compares both with the Rust functions, code point by code point.
 //
 // PLAIN_ASCII: printable ASCII only, U+0020 to U+007E. The rule for every
 // argument and every secret name: an allowed set, so no look-alike or

@@ -28,7 +28,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -39,24 +38,31 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use webauthn_rs::prelude::*;
 
+use crate::VERSION;
 use crate::api::*;
 use crate::attest::{AttestEvent, AttestScope, AttestState, Attests};
 use crate::ca::{self, UserCa};
 use crate::config::Config;
-use crate::exit::VERSION;
 use crate::grant::{self, Approval, Entropy, Event, Grants, Pending, Policy, Refusal, Scope};
+use crate::host::{Duration, Host, Secrets, SystemTime};
 use crate::job::{
     Failure, Job, JobEvent, JobKind, JobResult, JobScope, JobState, Jobs, TrustedRevision,
 };
-use crate::notify::{Apns, Delivery, Notifier, Push};
+use crate::notify::{Apns, Notifier, Push};
 use crate::runner_auth::{self, Verifier};
 use crate::scope::{self, Action, ApplyScope, BaselineStatus, Counts, RecipeScope, TrustScope};
-use crate::store::{self, Device, EnrollCode, LedgerEntry, Store, TrustRecord};
+use crate::storage::Storage;
+use crate::store::{self, Device, EnrollCode, LedgerEntry, TrustRecord};
 use crate::text::{
-    MAX_FAILURE_ERROR_CHARS, MAX_FAILURE_ERRORS, commit_id, plain_ascii, readable, subject,
+    MAX_FAILURE_ERROR_CHARS, MAX_FAILURE_ERRORS, MAX_PATH_CHARS, commit_id, is_hostile_char,
+    plain_ascii, readable, subject,
 };
 
-pub const PAGE: &str = include_str!("../assets/approve.html");
+/// Whether this build of the core serves the test hook. The daemon asks, so
+/// that enabling the core's feature alone cannot slip past its start guard.
+pub const TEST_HOOKS: bool = cfg!(feature = "test-hooks");
+
+pub const PAGE: &str = include_str!("../../../assets/approve.html");
 
 /// How long a started WebAuthn ceremony may take before it is dropped.
 const CEREMONY_TTL: Duration = Duration::from_secs(120);
@@ -65,9 +71,10 @@ pub struct Daemon {
     config: Config,
     ca: UserCa,
     webauthn: Webauthn,
-    store: Store,
-    notifier: Option<Arc<Notifier>>,
-    apns: Option<Arc<Apns>>,
+    storage: Box<dyn Storage>,
+    host: Arc<dyn Host>,
+    notifier: Option<Notifier>,
+    apns: Option<Apns>,
     inner: Mutex<Inner>,
 }
 
@@ -81,7 +88,7 @@ struct Inner {
     /// because "restart with a writable ledger" is the only way back to a
     /// state where every audited outcome is known to be on disk.
     ledger_failed: Option<String>,
-    /// The id/serial counter as last written to `Store::save_next_id`, so
+    /// The id/serial counter as last written to `Storage::save_next_id`, so
     /// `drain_and_append` only writes again when `grants.next_id()` has
     /// actually moved past it.
     persisted_next_id: u64,
@@ -320,16 +327,20 @@ impl From<Refusal> for Fail {
 type Reply<T> = Result<Json<T>, Fail>;
 
 impl Daemon {
-    pub fn new(config: Config) -> Result<Self, String> {
-        let ca = UserCa::from_openssh_file(&config.ca_key).map_err(|e| e.to_string())?;
+    pub fn new(
+        config: Config,
+        secrets: Secrets,
+        storage: Box<dyn Storage>,
+        host: Arc<dyn Host>,
+    ) -> Result<Self, String> {
+        let ca = UserCa::from_openssh(secrets.ca_key.as_bytes()).map_err(|e| e.to_string())?;
         let origin = Url::parse(&config.rp_origin).map_err(|e| format!("rp_origin: {e}"))?;
         let webauthn = WebauthnBuilder::new(&config.rp_id, &origin)
             .map_err(|e| format!("webauthn: {e}"))?
             .rp_name(&config.rp_name)
             .build()
             .map_err(|e| format!("webauthn: {e}"))?;
-        let store = Store::new(&config.state_dir);
-        let devices = store.load_devices()?;
+        let devices = storage.load_devices()?;
         for device in &devices {
             let cred = webauthn_rs::prelude::Credential::from(device.key.clone());
             if cred.backup_eligible || cred.backup_state {
@@ -338,40 +349,59 @@ impl Daemon {
                 } else {
                     "will be refused at approval"
                 };
-                eprintln!(
+                host.log(&format!(
                     "shoephoned: device {:?} is a synced credential (backup-eligible); {verb}",
                     device.name
-                );
+                ));
             }
             if device.push_secret_sha256.is_none() {
-                eprintln!(
+                host.log(&format!(
                     "shoephoned: device {:?} has no push secret; it cannot register for notifications until it enrolls again",
                     device.name
-                );
+                ));
             }
         }
-        let next_id = store.load_next_id()?;
+        let next_id = storage.load_next_id()?;
         let mut grants = Grants::new(config.policy(), config.principals.clone(), next_id);
         let mut activities = HashMap::new();
-        match store.load_state::<SavedState>()? {
+        let saved = match storage.load_state()? {
+            Some(json) => match serde_json::from_str::<SavedState>(&json) {
+                Ok(state) => Some(state),
+                Err(e) => {
+                    host.log(&format!(
+                        "shoephoned: ignoring {}, starting with nothing open: {e}",
+                        config.state_dir.join("state.json").display()
+                    ));
+                    None
+                }
+            },
+            None => None,
+        };
+        match saved {
             // A saved state is honored only by a daemon that can still write
             // one. If the file cannot be rewritten now, a kill may not have
             // been recorded either (see `persist_state`), so nothing in it
             // is trusted and the daemon starts with nothing open.
-            Some(state) if state.version == STATE_VERSION && Self::rewritable(&store, &state) => {
-                for dropped in grants.restore(state.grants, &store.ledger_facts()?) {
-                    eprintln!("shoephoned: not restoring {dropped}");
+            Some(state)
+                if state.version == STATE_VERSION
+                    && Self::rewritable(storage.as_ref(), host.as_ref(), &state) =>
+            {
+                let facts = storage.ledger_facts(&state.grants.ids())?;
+                for dropped in grants.restore(state.grants, &facts) {
+                    host.log(&format!("shoephoned: not restoring {dropped}"));
                 }
                 activities = state.activities;
-                let open = grants.windows(SystemTime::now()).len();
+                let open = grants.windows(host.now()).len();
                 if open > 0 {
-                    eprintln!("shoephoned: restored {open} open window(s) from saved state");
+                    host.log(&format!(
+                        "shoephoned: restored {open} open window(s) from saved state"
+                    ));
                 }
             }
-            Some(state) if state.version != STATE_VERSION => eprintln!(
+            Some(state) if state.version != STATE_VERSION => host.log(&format!(
                 "shoephoned: ignoring saved state of version {}; starting with nothing open",
                 state.version
-            ),
+            )),
             Some(_) => {}
             None => {}
         }
@@ -385,13 +415,13 @@ impl Daemon {
         let mut jobs = jobs;
         jobs.set_recipes(config.recipe_infos());
         let mut trusted = BTreeMap::new();
-        for dropped in store.reconcile_trusted()? {
-            eprintln!(
+        for dropped in store::reconcile_trusted(storage.as_ref())? {
+            host.log(&format!(
                 "shoephoned: dropping trust for {:?} (job {}): no matching entry in the ledger",
                 dropped.project, dropped.job
-            );
+            ));
         }
-        for record in store.load_trusted()? {
+        for record in storage.load_trusted()? {
             jobs.set_trusted(
                 &record.project,
                 Some(TrustedRevision {
@@ -402,16 +432,20 @@ impl Daemon {
             trusted.insert(record.project.clone(), record);
         }
         let verifier = Verifier::new(config.runner_keys()?);
-        let notifier = config.notify.clone().map(|n| Arc::new(Notifier::new(n)));
+        let notifier = config.notify.clone().map(Notifier::new);
         let apns = match config.apns.clone() {
             Some(c) => {
-                let a = Apns::new(c)?;
-                eprintln!(
+                let pem = secrets
+                    .apns_key
+                    .as_deref()
+                    .ok_or("apns is configured but no key was provided")?;
+                let a = Apns::new(c, pem)?;
+                host.log(&format!(
                     "shoephoned: APNs push through {} for topic {}",
                     a.gateway(),
                     a.topic()
-                );
-                Some(Arc::new(a))
+                ));
+                Some(a)
             }
             None => None,
         };
@@ -419,7 +453,8 @@ impl Daemon {
             config,
             ca,
             webauthn,
-            store,
+            storage,
+            host,
             notifier,
             apns,
             inner: Mutex::new(Inner {
@@ -450,16 +485,21 @@ impl Daemon {
 
     /// Whether `state`, just read from the state directory, can be written
     /// back to it.
-    fn rewritable(store: &Store, state: &SavedState) -> bool {
-        match store.save_state(state) {
+    fn rewritable(storage: &dyn Storage, host: &dyn Host, state: &SavedState) -> bool {
+        match Self::write_state(storage, state) {
             Ok(()) => true,
             Err(e) => {
-                eprintln!(
+                host.log(&format!(
                     "shoephoned: the saved state cannot be rewritten ({e}); starting with nothing open"
-                );
+                ));
                 false
             }
         }
+    }
+
+    fn write_state(storage: &dyn Storage, state: &SavedState) -> Result<(), String> {
+        let json = serde_json::to_string(state).map_err(|e| e.to_string())?;
+        storage.save_state(&json)
     }
 
     pub fn config(&self) -> &Config {
@@ -483,18 +523,43 @@ impl Daemon {
     /// `ledger_failed`, but `f`'s own result is returned regardless: `kill`
     /// and `decline` use `with`, and they must stay effective even when the
     /// disk backing the ledger is full.
-    fn with<T>(&self, f: impl FnOnce(&mut Inner) -> T) -> T {
+    ///
+    /// All of the call's writes are made inside [`Storage::atomic`]. The
+    /// error is that commit failing, which cannot happen on files.
+    fn with<T>(&self, f: impl FnOnce(&mut Inner) -> T) -> Result<T, Fail> {
         let mut inner = self.inner.lock().expect("daemon lock");
-        let out = f(&mut inner);
-        let pushes = self.drain_and_append(&mut inner);
-        let targets = push_targets(&inner);
-        let badge = badge_count(&mut inner, SystemTime::now());
-        let reaped = reap_activities(&mut inner, SystemTime::now());
-        self.persist_state(&mut inner);
+        let mut f = Some(f);
+        let mut done = None;
+        self.storage
+            .atomic(&mut || {
+                let f = f.take().ok_or("the storage ran a call twice")?;
+                let out = f(&mut inner);
+                let pushes = self.drain_and_append(&mut inner);
+                let targets = push_targets(&inner);
+                let badge = badge_count(&mut inner, self.host.now());
+                let reaped = reap_activities(&mut inner, self.host.now());
+                self.persist_state(&mut inner);
+                done = Some((out, pushes, targets, badge, reaped));
+                Ok(())
+            })
+            .map_err(|e| self.commit_failed(&e))?;
         drop(inner);
+        let (out, pushes, targets, badge, reaped) =
+            done.ok_or_else(|| self.commit_failed("the storage did not run the call"))?;
         self.dispatch_pushes(pushes, targets, badge);
         self.dispatch_activity_ends(reaped);
-        out
+        Ok(out)
+    }
+
+    /// The storage did not keep a call's writes, so nothing is reported as
+    /// done and no push is sent.
+    fn commit_failed(&self, error: &str) -> Fail {
+        self.host.log(&format!("shoephoned: storage: {error}"));
+        Fail::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_unavailable",
+            "the change could not be saved; try again",
+        )
     }
 
     /// Write the grant state to disk if it has changed since the last write,
@@ -531,13 +596,17 @@ impl Daemon {
         {
             return;
         }
-        match self.store.save_state(&current) {
+        match Self::write_state(self.storage.as_ref(), &current) {
             Ok(()) => inner.saved = Some(current),
             Err(e) => {
-                eprintln!("shoephoned: saving state: {e}; a restart will close every open window");
+                self.host.log(&format!(
+                    "shoephoned: saving state: {e}; a restart will close every open window"
+                ));
                 inner.saved = None;
-                if let Err(e) = self.store.clear_state() {
-                    eprintln!("shoephoned: {e}; a restart may load an older saved state");
+                if let Err(e) = self.storage.clear_state() {
+                    self.host.log(&format!(
+                        "shoephoned: {e}; a restart may load an older saved state"
+                    ));
                 }
             }
         }
@@ -547,28 +616,22 @@ impl Daemon {
     /// caught by [`Daemon::with`]; expiry sends no request, so the server
     /// calls this on a timer.
     pub fn reap_expired(&self) {
-        let reaped = {
-            let mut inner = self.inner.lock().expect("daemon lock");
-            let reaped = reap_activities(&mut inner, SystemTime::now());
+        let mut inner = self.inner.lock().expect("daemon lock");
+        let mut reaped = Vec::new();
+        let committed = self.storage.atomic(&mut || {
+            reaped = reap_activities(&mut inner, self.host.now());
             // Also the retry for a write that failed earlier; it is a no-op
             // when nothing changed since the last successful one.
             self.persist_state(&mut inner);
-            reaped
-        };
-        self.dispatch_activity_ends(reaped);
-    }
-
-    /// Check for expired windows every [`REAP_INTERVAL`] for as long as the
-    /// runtime lives. Needs a tokio runtime.
-    pub fn spawn_reaper(self: &Arc<Self>) {
-        let d = self.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(REAP_INTERVAL);
-            loop {
-                tick.tick().await;
-                d.reap_expired();
-            }
+            Ok(())
         });
+        drop(inner);
+        match committed {
+            Ok(()) => self.dispatch_activity_ends(reaped),
+            Err(e) => {
+                self.commit_failed(&e);
+            }
+        }
     }
 
     /// Like [`Daemon::with`], but for calls that must refuse rather than
@@ -602,25 +665,39 @@ impl Daemon {
         if inner.ledger_failed.is_some() {
             return Err(Self::ledger_unavailable());
         }
-        let out = f(&mut inner);
-        let mut pushes = self.drain_and_append(&mut inner);
-        let append_failed = inner.ledger_failed.is_some();
-        let out = match out {
-            Ok((_, taken)) if append_failed => {
-                undo(&mut inner, taken);
-                // The change was taken back and its ledger line was not
-                // written, so the phone must not be told it happened.
-                pushes.clear();
-                Err(Self::ledger_unavailable())
-            }
-            Ok((value, _)) => Ok(value),
-            Err(e) => Err(e),
-        };
-        let targets = push_targets(&inner);
-        let badge = badge_count(&mut inner, SystemTime::now());
-        let reaped = reap_activities(&mut inner, SystemTime::now());
-        self.persist_state(&mut inner);
+        let (mut f, mut undo) = (Some(f), Some(undo));
+        let mut done = None;
+        self.storage
+            .atomic(&mut || {
+                let f = f.take().ok_or("the storage ran a call twice")?;
+                let out = f(&mut inner);
+                let mut pushes = self.drain_and_append(&mut inner);
+                let append_failed = inner.ledger_failed.is_some();
+                let out = match out {
+                    Ok((_, taken)) if append_failed => {
+                        if let Some(undo) = undo.take() {
+                            undo(&mut inner, taken);
+                        }
+                        // The change was taken back and its ledger line was
+                        // not written, so the phone must not be told it
+                        // happened.
+                        pushes.clear();
+                        Err(Self::ledger_unavailable())
+                    }
+                    Ok((value, _)) => Ok(value),
+                    Err(e) => Err(e),
+                };
+                let targets = push_targets(&inner);
+                let badge = badge_count(&mut inner, self.host.now());
+                let reaped = reap_activities(&mut inner, self.host.now());
+                self.persist_state(&mut inner);
+                done = Some((out, append_failed, pushes, targets, badge, reaped));
+                Ok(())
+            })
+            .map_err(|e| self.commit_failed(&e))?;
         drop(inner);
+        let (out, append_failed, pushes, targets, badge, reaped) =
+            done.ok_or_else(|| self.commit_failed("the storage did not run the call"))?;
         self.dispatch_pushes(pushes, targets, badge);
         self.dispatch_activity_ends(reaped);
         if append_failed {
@@ -657,17 +734,17 @@ impl Daemon {
                 .chain(job_events.iter().map(LedgerEntry::from))
                 .chain(attest_events.iter().map(LedgerEntry::from))
                 .collect();
-            if let Err(e) = self.store.append_ledger(&entries) {
-                eprintln!("shoephoned: ledger: {e}");
+            if let Err(e) = self.storage.append_ledger(&entries) {
+                self.host.log(&format!("shoephoned: ledger: {e}"));
                 inner.ledger_failed = Some(e);
             }
         }
         let next_id = inner.grants.next_id();
         if next_id != inner.persisted_next_id {
-            match self.store.save_next_id(next_id) {
+            match self.storage.save_next_id(next_id) {
                 Ok(()) => inner.persisted_next_id = next_id,
                 Err(e) => {
-                    eprintln!("shoephoned: next_id: {e}");
+                    self.host.log(&format!("shoephoned: next_id: {e}"));
                     inner.ledger_failed = Some(e);
                 }
             }
@@ -681,9 +758,8 @@ impl Daemon {
     }
 
     /// Send the content-free pushes for this call's events. Always called
-    /// after the lock is released: notifier and APNs delivery can block, or
-    /// need the tokio runtime, and neither should happen while another
-    /// caller is waiting on the daemon lock.
+    /// after the lock is released, so that the host's delivery never runs
+    /// while another caller is waiting on the daemon lock.
     fn dispatch_pushes(
         &self,
         pushes: Vec<Push>,
@@ -693,51 +769,27 @@ impl Daemon {
         if pushes.is_empty() {
             return;
         }
-        if let Some(n) = &self.notifier
-            && !pushes.is_empty()
-        {
-            let n = n.clone();
-            let pushes = pushes.clone();
-            let push = move || {
-                for p in pushes {
-                    if let Err(e) = n.send(p) {
-                        eprintln!("shoephoned: {e}");
+        let mut batch = Vec::new();
+        if let Some(n) = &self.notifier {
+            batch.extend(pushes.iter().map(|p| n.request(*p)));
+        }
+        if let Some(a) = &self.apns {
+            for p in &pushes {
+                for (t, kinds) in &targets {
+                    if let Some(kinds) = kinds
+                        && !kinds.iter().any(|k| k == p.kind())
+                    {
+                        continue;
+                    }
+                    match a.request(*p, t, badge, self.host.now()) {
+                        Ok(request) => batch.push(request),
+                        Err(e) => self.host.log(&format!("shoephoned: {e}")),
                     }
                 }
-            };
-            match tokio::runtime::Handle::try_current() {
-                Ok(h) => {
-                    h.spawn_blocking(push);
-                }
-                Err(_) => push(),
             }
         }
-        // APNs is async and needs the runtime; outside one (unit tests)
-        // there is nothing to push to anyway.
-        if let Some(a) = &self.apns
-            && !pushes.is_empty()
-            && !targets.is_empty()
-            && let Ok(h) = tokio::runtime::Handle::try_current()
-        {
-            let a = a.clone();
-            h.spawn(async move {
-                for p in &pushes {
-                    for (t, kinds) in &targets {
-                        if let Some(kinds) = kinds
-                            && !kinds.iter().any(|k| k == p.kind())
-                        {
-                            continue;
-                        }
-                        match a.send(*p, t, badge).await {
-                            Delivery::Sent => {}
-                            Delivery::Unregistered => eprintln!(
-                                "shoephoned: apns rejected a device token as unregistered; the app re-registers on launch"
-                            ),
-                            Delivery::Failed(e) => eprintln!("shoephoned: {e}"),
-                        }
-                    }
-                }
-            });
+        if !batch.is_empty() {
+            self.host.deliver(batch);
         }
     }
 
@@ -747,21 +799,18 @@ impl Daemon {
         if reaped.is_empty() {
             return;
         }
-        if let Some(a) = &self.apns
-            && let Ok(h) = tokio::runtime::Handle::try_current()
-        {
-            let a = a.clone();
-            h.spawn(async move {
-                for r in &reaped {
-                    match a.end_activity(&r.token, r.ends_at).await {
-                        Delivery::Sent => {}
-                        Delivery::Unregistered => eprintln!(
-                            "shoephoned: apns rejected a Live Activity token as unregistered; dropped"
-                        ),
-                        Delivery::Failed(e) => eprintln!("shoephoned: {e}"),
-                    }
+        if let Some(a) = &self.apns {
+            let now = self.host.now();
+            let mut batch = Vec::new();
+            for r in &reaped {
+                match a.activity_end_request(&r.token, r.ends_at, now) {
+                    Ok(request) => batch.push(request),
+                    Err(e) => self.host.log(&format!("shoephoned: {e}")),
                 }
-            });
+            }
+            if !batch.is_empty() {
+                self.host.deliver(batch);
+            }
         }
     }
 
@@ -837,12 +886,8 @@ const CATALOG_BODY_LIMIT: usize = 1024 * 1024;
 
 type App = State<Arc<Daemon>>;
 
-fn now() -> SystemTime {
-    SystemTime::now()
-}
-
 /// How often the server looks for windows that expired on their own.
-const REAP_INTERVAL: Duration = Duration::from_secs(15);
+pub const REAP_INTERVAL: Duration = Duration::from_secs(15);
 
 /// What the app icon should read: the things waiting on the person, a
 /// pending request plus a waiting job. Open windows do not count; the Live
@@ -1014,14 +1059,14 @@ fn bind_challenge(
     auth: SecurityKeyAuthentication,
     challenge: &[u8; 32],
 ) -> Result<(RequestChallengeResponse, SecurityKeyAuthentication), String> {
-    rcr.public_key.challenge = Base64UrlSafeData::from(challenge);
+    rcr.public_key.challenge = challenge.to_vec();
 
-    // `Base64UrlSafeData` and the `HumanBinaryData` that
-    // `AuthenticationState::challenge` actually is both encode as
-    // URL-safe, unpadded base64 in a human-readable format like JSON, so
-    // this produces the identical string `ast.challenge` needs.
-    let encoded = serde_json::to_value(Base64UrlSafeData::from(challenge))
-        .map_err(|e| format!("encoding challenge: {e}"))?;
+    // `AuthenticationState::challenge` is written as URL-safe, unpadded
+    // base64 in a human-readable format like JSON, so this is the identical
+    // string `ast.challenge` needs.
+    let encoded = serde_json::Value::String(
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(challenge),
+    );
     let mut value = serde_json::to_value(&auth)
         .map_err(|e| format!("serializing authentication state: {e}"))?;
     value
@@ -1033,6 +1078,48 @@ fn bind_challenge(
         .map_err(|e| format!("rebuilding authentication state: {e}"))?;
 
     Ok((rcr, auth))
+}
+
+/// The signature algorithms a new security key may use, the preferred first:
+/// ES256, then RS256, as COSE numbers them. A recipe's approval, the key list
+/// in `status` and `devices --export-keys` all need ES256, and an
+/// authenticator takes the first algorithm in the list that it can do.
+const ENROLL_ALGORITHMS: [(i64, COSEAlgorithm); 2] =
+    [(-7, COSEAlgorithm::ES256), (-257, COSEAlgorithm::RS256)];
+
+/// Narrow a freshly started registration to [`ENROLL_ALGORITHMS`], both in
+/// what the browser is offered and in what the finish will accept.
+///
+/// `webauthn-rs` offers its own list and has no setter for it. Since 0.6 that
+/// list is ES384, RS256, ES256, so a key that can do ES384 would enroll with
+/// one, and the daemon could then use it for less than it should. The state
+/// is rewritten through JSON, as [`bind_challenge`] does for a challenge.
+fn bind_algorithms(
+    mut ccr: CreationChallengeResponse,
+    reg: SecurityKeyRegistration,
+) -> Result<(CreationChallengeResponse, SecurityKeyRegistration), String> {
+    let offered = std::mem::take(&mut ccr.public_key.pub_key_cred_params);
+    ccr.public_key.pub_key_cred_params = ENROLL_ALGORITHMS
+        .iter()
+        .filter_map(|(cose, _)| offered.iter().find(|p| p.alg == *cose).cloned())
+        .collect();
+    // ES256 is one the library offers too; a release that dropped it would
+    // otherwise leave a list that no app or key could enroll from.
+    if ccr.public_key.pub_key_cred_params.len() != ENROLL_ALGORITHMS.len() {
+        return Err("the library no longer offers ES256 and RS256".to_owned());
+    }
+
+    let accepted = serde_json::to_value(ENROLL_ALGORITHMS.map(|(_, algorithm)| algorithm))
+        .map_err(|e| format!("encoding algorithms: {e}"))?;
+    let mut value =
+        serde_json::to_value(&reg).map_err(|e| format!("serializing registration state: {e}"))?;
+    *value
+        .pointer_mut("/rs/credential_algorithms")
+        .ok_or_else(|| "registration state JSON has no algorithm list".to_owned())? = accepted;
+    let reg =
+        serde_json::from_value(value).map_err(|e| format!("rebuilding registration state: {e}"))?;
+
+    Ok((ccr, reg))
 }
 
 /// Times out whatever waits past its limit in the shared gate, jobs and
@@ -1050,7 +1137,7 @@ async fn page() -> Html<&'static str> {
 }
 
 async fn status(State(d): App) -> Reply<StatusReply> {
-    let now = now();
+    let now = d.host.now();
     let policy = d.config.policy();
     let (devices, windows, job, approvers) = d.with(|inner| {
         settle_lapsed(inner, now, &policy);
@@ -1063,7 +1150,7 @@ async fn status(State(d): App) -> Reply<StatusReply> {
                 .map(|j| job_status(j, inner.summaries.get(&j.id), inner.runs.get(&j.id))),
             inner.devices.iter().filter_map(approver_key).collect(),
         )
-    });
+    })?;
     Ok(Json(StatusReply {
         version: VERSION.to_owned(),
         hosts: d.config.principals.keys().cloned().collect(),
@@ -1081,7 +1168,7 @@ async fn request(State(d): App, Json(body): Json<RequestBody>) -> Reply<RequestR
     let wanted = body
         .window_minutes
         .map(|m| Duration::from_secs(m.saturating_mul(60)));
-    let now = now();
+    let now = d.host.now();
     let policy = d.config.policy();
     let ttl = policy.pending_ttl;
     let p = d.audited(|inner| {
@@ -1112,7 +1199,7 @@ async fn request(State(d): App, Json(body): Json<RequestBody>) -> Reply<RequestR
 }
 
 async fn poll(State(d): App, Path(id): Path<u64>) -> Reply<RequestState> {
-    let now = now();
+    let now = d.host.now();
     let state = d.with(|inner| {
         if inner.grants.pending(now).is_some_and(|p| p.id == id) {
             return RequestState::Pending;
@@ -1123,14 +1210,14 @@ async fn poll(State(d): App, Path(id): Path<u64>) -> Reply<RequestState> {
             },
             None => RequestState::Gone,
         }
-    });
+    })?;
     Ok(Json(state))
 }
 
 async fn issue(State(d): App, Json(body): Json<IssueBody>) -> Reply<IssueReply> {
     let key = ca::canonical_public_key(&body.public_key)
         .map_err(|e| Fail::new(StatusCode::BAD_REQUEST, "bad_key", e.to_string()))?;
-    let now = now();
+    let now = d.host.now();
     let (window_id, outcome) = d.audited(|inner| {
         let outcome = inner
             .grants
@@ -1143,7 +1230,7 @@ async fn issue(State(d): App, Json(body): Json<IssueBody>) -> Reply<IssueReply> 
     let cert = match outcome {
         grant::Issuance::Fresh(cert) => cert,
         grant::Issuance::Reuse { .. } => {
-            if let Some(cached) = d.with(|inner| inner.issued.get(&window_id).cloned()) {
+            if let Some(cached) = d.with(|inner| inner.issued.get(&window_id).cloned())? {
                 return Ok(Json(IssueReply {
                     certificate: cached.certificate,
                     serial: cached.serial,
@@ -1182,7 +1269,7 @@ async fn issue(State(d): App, Json(body): Json<IssueBody>) -> Reply<IssueReply> 
                 window_ends_at: cert.window_ends_at,
             },
         );
-    });
+    })?;
     Ok(Json(IssueReply {
         certificate: signed,
         serial: cert.serial,
@@ -1230,7 +1317,7 @@ fn prune_issued_cache(inner: &mut Inner, now: SystemTime) {
 }
 
 async fn kill(State(d): App, Json(body): Json<KillBody>) -> Reply<serde_json::Value> {
-    let now = now();
+    let now = d.host.now();
     match (body.host, body.project) {
         (Some(host), None) => {
             d.with(|inner| {
@@ -1240,7 +1327,7 @@ async fn kill(State(d): App, Json(body): Json<KillBody>) -> Reply<serde_json::Va
                     inner.approve = None;
                 }
                 Ok::<_, Refusal>(())
-            })?;
+            })??;
             Ok(Json(serde_json::json!({ "killed": host })))
         }
         (None, Some(project)) => {
@@ -1249,7 +1336,7 @@ async fn kill(State(d): App, Json(body): Json<KillBody>) -> Reply<serde_json::Va
                 inner
                     .jobs
                     .kill(now, inner.grants.gate_mut(), &policy, &project)
-            })?;
+            })??;
             Ok(Json(serde_json::json!({ "killed": project })))
         }
         _ => Err(Fail::new(
@@ -1293,7 +1380,7 @@ fn file_job(
     context: Option<&str>,
     check: impl FnOnce(&Inner, &Policy) -> Result<(), Fail>,
 ) -> Result<(Job, u64), Fail> {
-    let now = now();
+    let now = d.host.now();
     let policy = d.config.policy();
     let meta = JobMeta {
         requester: grant::printable(requester, 64),
@@ -1428,7 +1515,7 @@ fn apply_summary(scope: &ApplyScopeWire, display: &DisplayWire) -> SummaryView {
 /// Refuse a request the daemon would refuse anyway before spending any work
 /// on its payload. Read-only; `file_job` still decides, under the lock.
 fn precheck_job(d: &Daemon, project: &str) -> Result<(), Fail> {
-    let (now, policy) = (now(), d.config.policy());
+    let (now, policy) = (d.host.now(), d.config.policy());
     d.audited(|inner| {
         // Settle anything that has timed out first, as `file_job` does, so a
         // lapsed job does not make this say `busy`.
@@ -1548,7 +1635,7 @@ fn timeout_fits(timeout_minutes: u32, policy: &Policy) -> bool {
 /// whatever admission and the gate refuse, then an oversized parameters
 /// text. The daemon does not read the parameters; the runner checks them.
 async fn run(State(d): App, Json(body): Json<RunBody>) -> Reply<JobReply> {
-    let (now, policy) = (now(), d.config.policy());
+    let (now, policy) = (d.host.now(), d.config.policy());
     d.audited(|inner| {
         recipe_entry(&d, inner, &policy, &body.recipe)?;
         settle_lapsed(inner, now, &policy);
@@ -1605,7 +1692,7 @@ async fn recipes(State(d): App) -> Reply<RecipesReply> {
                 })
             })
             .collect()
-    });
+    })?;
     Ok(Json(RecipesReply { recipes }))
 }
 
@@ -1674,7 +1761,7 @@ fn job_status(job: &Job, summary: Option<&SummaryView>, run: Option<&RunView>) -
 }
 
 async fn job(State(d): App, Path(id): Path<u64>) -> Reply<JobStatus> {
-    let now = now();
+    let now = d.host.now();
     let policy = d.config.policy();
     let status = d.with(|inner| {
         settle_lapsed(inner, now, &policy);
@@ -1682,7 +1769,7 @@ async fn job(State(d): App, Path(id): Path<u64>) -> Reply<JobStatus> {
             .jobs
             .job(now, id)
             .map(|j| job_status(j, inner.summaries.get(&j.id), inner.runs.get(&j.id)))
-    });
+    })?;
     status
         .map(Json)
         .ok_or_else(|| Fail::new(StatusCode::NOT_FOUND, "no_such_job", "no job with that id"))
@@ -1750,7 +1837,7 @@ fn approver_key(device: &Device) -> Option<ApproverKey> {
 /// gate, the service must be configured, and nothing comes of it without
 /// the approver's signature, which the service checks itself.
 async fn attest(State(d): App, Json(body): Json<AttestBody>) -> Reply<AttestReply> {
-    let (now, policy) = (now(), d.config.policy());
+    let (now, policy) = (d.host.now(), d.config.policy());
     let services = d.config.attest_services();
     let scope = AttestScope {
         service: body.service,
@@ -1788,7 +1875,7 @@ async fn attest(State(d): App, Json(body): Json<AttestBody>) -> Reply<AttestRepl
 /// `GET /api/attest/{id}`: where an attest request stands, and once it is
 /// approved, the assertion for the service.
 async fn attest_poll(State(d): App, Path(id): Path<u64>) -> Reply<AttestStatus> {
-    let (now, policy) = (now(), d.config.policy());
+    let (now, policy) = (d.host.now(), d.config.policy());
     let status =
         d.with(
             |inner| match inner.attests.get(now, inner.grants.gate_mut(), &policy, id) {
@@ -1804,7 +1891,7 @@ async fn attest_poll(State(d): App, Path(id): Path<u64>) -> Reply<AttestStatus> 
                     AttestState::TimedOut => AttestStatus::TimedOut,
                 },
             },
-        );
+        )?;
     Ok(Json(status))
 }
 
@@ -1846,7 +1933,7 @@ fn attest_pending_view(
 }
 
 async fn pending(State(d): App) -> Reply<ApproverState> {
-    let (now, policy) = (now(), d.config.policy());
+    let (now, policy) = (d.host.now(), d.config.policy());
     let ttl = policy.pending_ttl;
     let state = d.with(|inner| {
         settle_lapsed(inner, now, &policy);
@@ -1858,7 +1945,7 @@ async fn pending(State(d): App) -> Reply<ApproverState> {
             enrolled: inner.devices.len(),
             windows: window_views(inner, now),
         }
-    });
+    })?;
     Ok(Json(state))
 }
 
@@ -1898,7 +1985,7 @@ fn job_pending_view(inner: &mut Inner, now: SystemTime, policy: &Policy) -> Opti
 }
 
 async fn approve_start(State(d): App, Json(body): Json<ById>) -> Reply<RequestChallengeResponse> {
-    let (now, policy) = (now(), d.config.policy());
+    let (now, policy) = (d.host.now(), d.config.policy());
     d.with(|inner| {
         if inner.devices.is_empty() {
             return Err(Fail::new(
@@ -1954,14 +2041,14 @@ async fn approve_start(State(d): App, Json(body): Json<ById>) -> Reply<RequestCh
             started: now,
         });
         Ok(Json(challenge))
-    })
+    })?
 }
 
 async fn approve_finish(
     State(d): App,
     Json(body): Json<ApproveFinish<PublicKeyCredential>>,
 ) -> Reply<serde_json::Value> {
-    let (now, policy) = (now(), d.config.policy());
+    let (now, policy) = (d.host.now(), d.config.policy());
     d.audited(|inner| {
         let ceremony = inner
             .approve
@@ -2000,7 +2087,7 @@ async fn approve_finish(
         let device_name = device.name.clone();
         let has_es256_key = device.es256_key().is_some();
         if device.key.update_credential(&result) == Some(true) {
-            d.store
+            d.storage
                 .save_devices(&inner.devices)
                 .map_err(Fail::internal)?;
         }
@@ -2073,7 +2160,7 @@ async fn approve_finish(
 }
 
 async fn decline(State(d): App, Json(body): Json<ById>) -> Reply<serde_json::Value> {
-    let (now, policy) = (now(), d.config.policy());
+    let (now, policy) = (d.host.now(), d.config.policy());
     d.with(|inner| {
         inner.approve = None;
         settle_lapsed(inner, now, &policy);
@@ -2088,13 +2175,13 @@ async fn decline(State(d): App, Json(body): Json<ById>) -> Reply<serde_json::Val
         } else {
             inner.grants.decline(now, body.id)
         }
-    })?;
+    })??;
     Ok(Json(serde_json::json!({ "declined": body.id })))
 }
 
 fn check_code(d: &Daemon, submitted: &str, now: SystemTime) -> Result<EnrollCode, Fail> {
     let mut code = d
-        .store
+        .storage
         .load_enroll_code()
         .map_err(Fail::internal)?
         .ok_or_else(|| {
@@ -2105,7 +2192,7 @@ fn check_code(d: &Daemon, submitted: &str, now: SystemTime) -> Result<EnrollCode
             )
         })?;
     if code.expires_at <= store::unix(now) {
-        d.store.clear_enroll_code().map_err(Fail::internal)?;
+        d.storage.clear_enroll_code().map_err(Fail::internal)?;
         return Err(Fail::new(
             StatusCode::GONE,
             "enroll_expired",
@@ -2121,9 +2208,9 @@ fn check_code(d: &Daemon, submitted: &str, now: SystemTime) -> Result<EnrollCode
     if store::sha256_hex(&normalized) != code.sha256 {
         code.failures += 1;
         if code.failures >= EnrollCode::MAX_FAILURES {
-            d.store.clear_enroll_code().map_err(Fail::internal)?;
+            d.storage.clear_enroll_code().map_err(Fail::internal)?;
         } else {
-            d.store.save_enroll_code(&code).map_err(Fail::internal)?;
+            d.storage.save_enroll_code(&code).map_err(Fail::internal)?;
         }
         return Err(Fail::new(
             StatusCode::FORBIDDEN,
@@ -2138,7 +2225,7 @@ async fn enroll_start(
     State(d): App,
     Json(body): Json<EnrollStart>,
 ) -> Reply<CreationChallengeResponse> {
-    let now = now();
+    let now = d.host.now();
     d.with(|inner| {
         // Under the lock: the failure counter is read-modify-write on disk,
         // and concurrent guesses must each cost a strike.
@@ -2159,13 +2246,14 @@ async fn enroll_start(
                 None,
             )
             .map_err(|e| Fail::internal(format!("webauthn: {e}")))?;
+        let (challenge, reg) = bind_algorithms(challenge, reg).map_err(Fail::internal)?;
         inner.enroll = Some(EnrollCeremony {
             device_name: code.device_name,
             reg,
             started: now,
         });
         Ok(Json(challenge))
-    })
+    })?
 }
 
 /// Finish enrollment. Transactional: the new device is written to disk
@@ -2177,7 +2265,7 @@ async fn enroll_finish(
     State(d): App,
     Json(body): Json<EnrollFinish<RegisterPublicKeyCredential>>,
 ) -> Reply<serde_json::Value> {
-    let now = now();
+    let now = d.host.now();
     d.with(|inner| {
         check_code(&d, &body.code, now)?;
         let ceremony = inner
@@ -2252,22 +2340,22 @@ async fn enroll_finish(
             push_kinds: None,
             push_secret_sha256: Some(store::sha256_hex(&secret)),
         });
-        d.store.save_devices(&devices).map_err(Fail::internal)?;
-        if let Err(e) = d.store.clear_enroll_code() {
-            if let Err(rollback) = d.store.save_devices(&inner.devices) {
-                eprintln!(
+        d.storage.save_devices(&devices).map_err(Fail::internal)?;
+        if let Err(e) = d.storage.clear_enroll_code() {
+            if let Err(rollback) = d.storage.save_devices(&inner.devices) {
+                d.host.log(&format!(
                     "shoephoned: enroll: failed to clear the code ({e}), and failed to roll back the device list ({rollback}); the state directory now disagrees with `inner.devices` until the next successful save"
-                );
+                ));
             }
             return Err(Fail::internal(e));
         }
         inner.devices = devices;
-        eprintln!("shoephoned: enrolled device {:?}", ceremony.device_name);
+        d.host.log(&format!("shoephoned: enrolled device {:?}", ceremony.device_name));
         Ok(Json(serde_json::json!({
             "enrolled": ceremony.device_name,
             "push_secret": secret,
         })))
-    })
+    })?
 }
 
 /// Refuse a credential the authenticator marks as backup-eligible or backed
@@ -2327,12 +2415,14 @@ async fn push_register(State(d): App, Json(body): Json<PushRegister>) -> Reply<s
         device.push_token = Some(token);
         device.push_kinds = kinds;
         let name = device.name.clone();
-        d.store
+        d.storage
             .save_devices(&inner.devices)
             .map_err(Fail::internal)?;
-        eprintln!("shoephoned: push token registered for device {name:?}");
+        d.host.log(&format!(
+            "shoephoned: push token registered for device {name:?}"
+        ));
         Ok(Json(serde_json::json!({ "registered": name })))
-    })
+    })?
 }
 
 /// A push token as lowercase hex, or `bad_token`.
@@ -2373,7 +2463,7 @@ async fn push_activity(
         check_push_secret(device.push_secret_sha256.as_deref(), &body.secret)?;
         let ends_at = inner
             .grants
-            .windows(now())
+            .windows(d.host.now())
             .iter()
             .find(|w| w.id == body.window_id)
             .map(|w| w.scope.ends_at)
@@ -2388,7 +2478,7 @@ async fn push_activity(
             .activities
             .insert(body.window_id, ActivityToken { token, ends_at });
         Ok(Json(serde_json::json!({ "registered": body.window_id })))
-    })
+    })?
 }
 
 /// Check a `push/register` secret against the hash stored at enrollment.
@@ -2431,7 +2521,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 async fn ledger(State(d): App, Query(q): Query<LedgerQuery>) -> Reply<Vec<LedgerEntry>> {
     let limit = q.limit.unwrap_or(50).clamp(1, 500);
-    d.store
+    d.storage
         .read_ledger(q.before, limit)
         .map(Json)
         .map_err(Fail::internal)
@@ -2442,7 +2532,7 @@ async fn ledger(State(d): App, Query(q): Query<LedgerQuery>) -> Reply<Vec<Ledger
 /// and deployed builds must not.
 #[cfg(feature = "test-hooks")]
 async fn test_approve(State(d): App, Json(body): Json<ById>) -> Reply<serde_json::Value> {
-    let (now, policy) = (now(), d.config.policy());
+    let (now, policy) = (d.host.now(), d.config.policy());
     d.audited(|inner| {
         let Some(p) = inner
             .grants
@@ -2520,13 +2610,13 @@ fn authenticate(
         .ok_or_else(unsigned)?;
     d.with(|inner| {
         inner.verifier.verify(
-            now(),
-            Instant::now(),
+            d.host.now(),
+            d.host.monotonic(),
             runner,
             signature,
             (method, path, body, job, timestamp, nonce),
         )
-    })
+    })?
     .map_err(runner_refusal)?;
     Ok(runner.to_owned())
 }
@@ -2785,8 +2875,8 @@ fn check_warnings(warnings: &[WarningView], omitted: u32) -> Result<(), Fail> {
             return Err(inconsistent("a warning has an unknown kind"));
         }
         if w.file.is_empty()
-            || w.file.chars().count() > crate::runner::tree::MAX_PATH_CHARS
-            || w.file.chars().any(crate::runner::tree::is_hostile_char)
+            || w.file.chars().count() > MAX_PATH_CHARS
+            || w.file.chars().any(is_hostile_char)
         {
             return Err(inconsistent("a warning has an unusable file name"));
         }
@@ -2952,7 +3042,7 @@ fn check_consistency(scope: &JobScopeWire, display: &DisplayWire) -> Result<(), 
                     "a recipe display's source commit does not go with the scope's tree",
                 ));
             }
-            if crate::runner::recipe::args_digest(&shown.args) != r.args {
+            if scope::args_digest(&shown.args) != r.args {
                 return Err(inconsistent(
                     "the arguments digest does not match the display",
                 ));
@@ -3086,8 +3176,8 @@ fn sync_trusted(d: &Daemon, inner: &mut Inner, records: Vec<TrustRecord>) {
 /// read, the caller is refused rather than served from a copy that may be
 /// out of date.
 fn refresh_trusted(d: &Daemon, inner: &mut Inner) -> Result<(), Fail> {
-    let records = d.store.load_trusted().map_err(|e| {
-        eprintln!("shoephoned: trusted: {e}");
+    let records = d.storage.load_trusted().map_err(|e| {
+        d.host.log(&format!("shoephoned: trusted: {e}"));
         Fail::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "trust_unreadable",
@@ -3134,7 +3224,7 @@ async fn runner_poll(
     body: Bytes,
 ) -> Result<(HeaderMap, Json<Option<RunnerJob>>), Fail> {
     let runner = authenticate(&d, &headers, "POST", "/api/runner/poll", &body, None)?;
-    let (now, policy) = (now(), d.config.policy());
+    let (now, policy) = (d.host.now(), d.config.policy());
     d.audited(|inner| {
         refresh_trusted(&d, inner)?;
         settle_lapsed(inner, now, &policy);
@@ -3232,12 +3322,12 @@ async fn runner_recipes(State(d): App, headers: HeaderMap, body: Bytes) -> Reply
             None => Some("not_configured"),
             Some(configured) if configured.runner != runner => Some("other_runner"),
             Some(_) if !timeout_fits(entry.timeout_minutes, &policy) => {
-                eprintln!(
+                d.host.log(&format!(
                     "shoephoned: not listing recipe {:?} from runner {runner:?}: its timeout of {} min is not below the claim lifetime of {} min",
                     entry.name,
                     entry.timeout_minutes,
                     policy.claim_ttl.as_secs() / 60
-                );
+                ));
                 Some("timeout_too_long")
             }
             Some(_) => None,
@@ -3265,11 +3355,11 @@ async fn runner_recipes(State(d): App, headers: HeaderMap, body: Bytes) -> Reply
         .map(|(name, _)| name.clone())
         .collect();
     for name in &reply.missing {
-        eprintln!(
+        d.host.log(&format!(
             "shoephoned: runner {runner:?} did not list configured recipe {name:?}; requests for it are refused"
-        );
+        ));
     }
-    d.with(|inner| inner.catalogs.insert(runner, kept));
+    d.with(|inner| inner.catalogs.insert(runner, kept))?;
     Ok(Json(reply))
 }
 
@@ -3280,7 +3370,7 @@ async fn runner_archive(
 ) -> Result<Response, Fail> {
     let path = format!("/api/runner/archive/{id}");
     let runner = authenticate(&d, &headers, "GET", &path, b"", Some(id))?;
-    let (now, policy) = (now(), d.config.policy());
+    let (now, policy) = (d.host.now(), d.config.policy());
     let bytes = d.with(|inner| {
         settle_lapsed(inner, now, &policy);
         prune_jobs(inner, now);
@@ -3293,7 +3383,7 @@ async fn runner_archive(
         } else {
             None
         }
-    });
+    })?;
     match bytes {
         Some(bytes) => Ok(([(header::CONTENT_TYPE, "application/gzip")], bytes).into_response()),
         None => Err(Fail::new(
@@ -3320,7 +3410,7 @@ async fn runner_submit(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<
         JobScopeWire::Trust(_) | JobScopeWire::Recipe(_) => None,
     };
     let scope = scope_from_wire(req.scope)?;
-    let now = now();
+    let now = d.host.now();
     d.audited(|inner| {
         // An apply is judged against the trust now on disk, so an
         // `untrust` since the plan started counts.
@@ -3362,7 +3452,7 @@ async fn runner_refuse(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<
         "plan_failed" => JobResult::PlanFailed(failure),
         other => return Err(bad_request(format!("unknown result {other:?}"))),
     };
-    let now = now();
+    let now = d.host.now();
     d.with(|inner| {
         if inner
             .jobs
@@ -3377,7 +3467,7 @@ async fn runner_refuse(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<
             .refuse(now, inner.grants.gate_mut(), &runner, req.id, result)?;
         prune_jobs(inner, now);
         Ok(Json(serde_json::json!({})))
-    })
+    })?
 }
 
 async fn runner_claim(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<ClaimReply> {
@@ -3390,7 +3480,7 @@ async fn runner_claim(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<C
         body_id(&body),
     )?;
     let req: ById = parse_body(&body)?;
-    let now = now();
+    let now = d.host.now();
     d.audited(|inner| {
         refresh_trusted(&d, inner)?;
         let scope = inner.jobs.claim(now, &runner, req.id)?;
@@ -3437,7 +3527,7 @@ async fn runner_finish(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<
         (other, _) => return Err(bad_request(format!("unknown result {other:?}"))),
     };
     check_run(&req)?;
-    let now = now();
+    let now = d.host.now();
     // Only `trusted` goes through `audited`: it changes what a project may
     // apply from, so it is refused up front (`ledger_unavailable`, before
     // any state changes) once the ledger cannot be trusted, and if the
@@ -3455,7 +3545,7 @@ async fn runner_finish(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<
             },
         )
     } else {
-        d.with(|inner| finish_other(inner, now, &runner, &req, result))
+        d.with(|inner| finish_other(inner, now, &runner, &req, result))?
     }
 }
 
@@ -3636,21 +3726,24 @@ fn finish_trusted(
     // is sticky until restart and would refuse the retry this ordering
     // exists to allow. Nothing was recorded anywhere, so no audit gap
     // opened; the job is still Claimed and the runner is told to retry.
-    let written = d.store.update_trusted(|mut records| {
-        previous = records.iter().find(|r| r.project == project).cloned();
+    let mut records = Vec::new();
+    let written = d.storage.update_trusted(&mut |on_disk| {
+        previous = on_disk.iter().find(|r| r.project == project).cloned();
         // The trust may have changed (an `untrust`) since the claim; the
         // approver signed a change against the baseline in the scope.
         if previous.as_ref().map(|r| &r.digest) != scope.baseline.as_ref() {
             stale = true;
-            return (None, records);
+            records = on_disk.clone();
+            return Ok(());
         }
-        records.retain(|r| r.project != project);
-        records.push(record.clone());
-        records.sort_by(|a, b| a.project.cmp(&b.project));
-        (Some(records.clone()), records)
+        on_disk.retain(|r| r.project != project);
+        on_disk.push(record.clone());
+        on_disk.sort_by(|a, b| a.project.cmp(&b.project));
+        records = on_disk.clone();
+        Ok(())
     });
-    let records = written.map_err(|e| {
-        eprintln!("shoephoned: trusted: {e}");
+    written.map_err(|e| {
+        d.host.log(&format!("shoephoned: trusted: {e}"));
         Fail::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "trust_save_failed",
@@ -3699,17 +3792,18 @@ fn finish_trusted(
 /// something else (an `untrust`, a later trust) has changed it since.
 fn restore_trusted_file(d: &Daemon, undo: &TrustUndo) -> bool {
     let project = &undo.record.project;
-    let restored = d.store.update_trusted(|mut records| {
+    let restored = d.storage.update_trusted(&mut |records| {
         if records.iter().find(|r| &r.project == project) != Some(&undo.record) {
-            return (None, ());
+            return Ok(());
         }
         records.retain(|r| &r.project != project);
         records.extend(undo.previous.clone());
         records.sort_by(|a, b| a.project.cmp(&b.project));
-        (Some(records), ())
+        Ok(())
     });
     if let Err(e) = restored {
-        eprintln!("shoephoned: trusted: rolling back: {e}");
+        d.host
+            .log(&format!("shoephoned: trusted: rolling back: {e}"));
         return false;
     }
     true
@@ -3726,7 +3820,7 @@ fn undo_trust(d: &Daemon, inner: &mut Inner, undo: TrustUndo) {
         inner.job_meta.insert(undo.id, meta);
     }
     let reloaded = if restored {
-        d.store.load_trusted().ok()
+        d.storage.load_trusted().ok()
     } else {
         None
     };
@@ -3767,7 +3861,7 @@ fn approve_waiting_job(
 /// Only compiled with `test-hooks`.
 #[cfg(feature = "test-hooks")]
 async fn test_approve_job(State(d): App, Json(body): Json<ById>) -> Reply<serde_json::Value> {
-    let (now, policy) = (now(), d.config.policy());
+    let (now, policy) = (d.host.now(), d.config.policy());
     d.audited(|inner| approve_waiting_job(&d, inner, now, &policy, body.id))
 }
 
@@ -4123,7 +4217,7 @@ mod tests {
         JobScopeWire::Recipe(RecipeScopeWire {
             recipe: "dns-record-delete".into(),
             definition: "d".repeat(64),
-            args: crate::runner::recipe::args_digest(args),
+            args: crate::scope::args_digest(args),
             tree: None,
             runner_nonce: "e".repeat(64),
         })
@@ -4443,6 +4537,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::disallowed_methods)] // a test may read the clock
     fn an_approval_is_dropped_once_its_job_is_no_longer_approved() {
         // An approval kept for a job the state machine no longer knows (it
         // lapsed, or was pruned) goes at the next housekeeping pass.
@@ -4587,11 +4682,6 @@ mod tests {
         assert!(check_run(&finish("ran", Some(report))).is_err());
     }
 
-    #[test]
-    fn the_daemons_parameters_limit_is_the_runners() {
-        assert_eq!(MAX_PARAMS_BYTES, crate::runner::recipe::MAX_PARAMS_BYTES);
-    }
-
     fn test_webauthn() -> Webauthn {
         let origin = Url::parse("http://localhost").expect("static URL");
         WebauthnBuilder::new("localhost", &origin)
@@ -4616,10 +4706,7 @@ mod tests {
         let (rcr, auth) =
             bind_challenge(rcr, auth, &challenge).expect("bind_challenge over static input");
 
-        assert_eq!(
-            rcr.public_key.challenge,
-            Base64UrlSafeData::from(&challenge)
-        );
+        assert_eq!(rcr.public_key.challenge, challenge.to_vec());
 
         // Re-serializing the returned state must show the same challenge, so
         // `finish_securitykey_authentication` (which reads it out of `auth`)
@@ -4629,8 +4716,57 @@ mod tests {
         let seen = value["ast"]["challenge"]
             .as_str()
             .expect("ast.challenge is a string");
-        let expected = serde_json::to_value(Base64UrlSafeData::from(&challenge))
-            .expect("Base64UrlSafeData serializes");
-        assert_eq!(serde_json::Value::String(seen.to_owned()), expected);
+        // [7; 32] in URL-safe base64 without padding.
+        assert_eq!(seen, "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc");
+    }
+
+    #[test]
+    fn a_new_key_is_offered_the_algorithms_it_was_before() {
+        let (ccr, reg) = test_webauthn()
+            .start_securitykey_registration(Uuid::new_v4(), "phone", "phone", None, None, None)
+            .expect("registration starts");
+
+        let (ccr, reg) = bind_algorithms(ccr, reg).expect("bind_algorithms over static input");
+
+        // What a daemon built on webauthn-rs 0.5.5 sent, in its order.
+        let value = serde_json::to_value(&ccr).expect("options serialize");
+        assert_eq!(
+            value["publicKey"]["pubKeyCredParams"],
+            serde_json::json!([
+                {"type": "public-key", "alg": -7},
+                {"type": "public-key", "alg": -257},
+            ])
+        );
+        // And the finish accepts no other.
+        let value = serde_json::to_value(&reg).expect("SecurityKeyRegistration serializes");
+        assert_eq!(
+            value["rs"]["credential_algorithms"],
+            serde_json::json!(["ES256", "RS256"])
+        );
+    }
+
+    /// A browser with no user handle to give sends `null`, or nothing.
+    #[test]
+    fn an_assertion_without_a_user_handle_still_parses() {
+        let mut wire = serde_json::json!({
+            "id": "aWQ",
+            "rawId": "aWQ",
+            "type": "public-key",
+            "response": {
+                "authenticatorData": "YXV0aA",
+                "clientDataJSON": "e30",
+                "signature": "c2ln",
+                "userHandle": null,
+            },
+            "extensions": {},
+        });
+        let parsed: PublicKeyCredential = serde_json::from_value(wire.clone()).expect("null");
+        assert!(parsed.response.user_handle.is_none());
+        wire["response"]
+            .as_object_mut()
+            .expect("an object")
+            .remove("userHandle");
+        let parsed: PublicKeyCredential = serde_json::from_value(wire).expect("absent");
+        assert!(parsed.response.user_handle.is_none());
     }
 }

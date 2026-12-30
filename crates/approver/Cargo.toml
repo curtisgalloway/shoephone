@@ -1,0 +1,44 @@
+# SPDX-FileCopyrightText: 2026 Curtis Galloway
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "shoephone-approver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The rules, routes and page of the shoephone daemon, with no file, clock, task or socket of its own"
+repository = "https://github.com/curtisgalloway/shoephone"
+
+[features]
+# Adds POST /api/test/approve, which opens a window with no security key.
+# For integration tests only; never enable it in a build that gets deployed.
+test-hooks = []
+
+[dependencies]
+# No server features: the program that serves the router brings its own.
+axum = { version = "0.8.9", default-features = false, features = ["json", "query"] }
+base64 = "0.23.1"
+jsonwebtoken = { version = "11.0.0", features = ["rust_crypto"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.151", features = ["raw_value"] }
+ssh-key = { version = "0.6.7", features = ["ed25519", "std", "rand_core", "getrandom"], default-features = false }
+toml = "1.1.5"
+webauthn-rs = { version = "0.6.3", features = [
+    "danger-allow-state-serialisation",
+    # Exposes Credential's backup-eligible and backup-state flags, which
+    # the daemon reads to refuse synced passkeys.
+    "danger-credential-internals",
+] }
+# std's own clock types on a normal machine; the browser's on WebAssembly.
+web-time = "1"
+
+# Features only WebAssembly needs; a normal build is as it was without them.
+# There is no operating system to ask for randomness there, so each of the
+# first three is told to ask the JavaScript host (nothing names them in code).
+# web-time's clock types are std's own on a normal machine, serde and all, and
+# types of its own on WebAssembly, where saving them is a feature.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom_02 = { package = "getrandom", version = "0.2", features = ["js"] }
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+uuid = { version = "1", features = ["js"] }
+web-time = { version = "1", features = ["serde"] }

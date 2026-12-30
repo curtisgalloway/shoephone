@@ -19,6 +19,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
+use shoephone::ca::UserCaFiles as _;
 use shoephone::runner::approval::public_key_text;
 use shoephone::runner::config::{ApprovalConfig, ApproverConfig, RecipeConfig, RunnerConfig};
 use shoephone::runner::exec;

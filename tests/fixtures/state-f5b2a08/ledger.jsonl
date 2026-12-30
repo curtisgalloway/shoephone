@@ -1,0 +1,5 @@
+{"at":1798656075,"kind":"requested","host":"web01","id":1,"reason":"deploy the site"}
+{"at":1798656075,"kind":"approved","host":"web01","id":1,"until":1798659675}
+{"at":1798656075,"kind":"issued","host":"web01","id":1,"serial":2,"until":1798656975}
+{"at":1798656076,"kind":"requested","host":"web02","id":3,"reason":"rotate the logs"}
+{"at":1798656076,"kind":"trusted","host":"net","id":90}

@@ -12,8 +12,8 @@
 //! recorded only after the signature verifies, so a caller without a key
 //! cannot fill the cache.
 
+use crate::host::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::collections::{BTreeMap, VecDeque};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -160,6 +160,7 @@ mod tests {
         UNIX_EPOCH + Duration::from_secs(secs)
     }
 
+    #[allow(clippy::disallowed_methods)] // a test needs some instant to start from
     fn mono(secs: u64) -> Instant {
         static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
         *BASE.get_or_init(Instant::now) + Duration::from_secs(secs.saturating_sub(NOW))

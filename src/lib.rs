@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! shoephone: phone-approved, short-lived SSH certificates for coding agents.
 //!
-//! The crate is shared by two binaries. `shoephone` is the grant CLI an agent
+//! The daemon's rules live in the `shoephone-approver` crate and are
+//! re-exported here. The crate is shared by two binaries. `shoephone` is the grant CLI an agent
 //! session runs to request escalation; `shoephoned` is the daemon on the
 //! failsafe host that holds the SSH user CA, shows the approver the enforced
 //! scope, verifies the approver's signature over that scope, and signs a
@@ -10,21 +11,16 @@
 //! enforces the window, the per-host principal, the rate cap and the nonce,
 //! and treats every byte the CLI sends as untrusted.
 
-pub mod api;
-pub mod attest;
 pub mod ca;
 pub mod client;
-pub mod config;
 pub mod exit;
-pub mod gate;
-pub mod grant;
-pub mod job;
-pub mod notify;
+pub mod file_storage;
+pub mod native;
+pub mod native_push;
 pub mod runner;
-pub mod runner_auth;
-pub mod scope;
-pub mod server;
 pub mod session;
 pub mod store;
-pub mod text;
-mod words;
+
+pub use shoephone_approver::{
+    api, attest, config, gate, grant, host, job, notify, runner_auth, scope, server, storage, text,
+};

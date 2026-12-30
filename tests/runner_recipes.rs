@@ -26,6 +26,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use shoephone::api::{ApplyBody, CATALOG_HEADER, TrustBody};
+use shoephone::ca::UserCaFiles as _;
 use shoephone::client::Client;
 use shoephone::config::Config;
 use shoephone::runner::approval::public_key_text;

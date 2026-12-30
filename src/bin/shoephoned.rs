@@ -30,11 +30,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use shoephone::ca::{OsEntropy, UserCa};
+use shoephone::ca::{OsEntropy, UserCa, UserCaFiles as _};
 use shoephone::config::Config;
 use shoephone::exit::{Status, VERSION};
 use shoephone::grant::Entropy;
-use shoephone::server::Daemon;
+use shoephone::native;
+use shoephone::server;
 use shoephone::store::{self, EnrollCode, Store};
 
 /// Set only by this repository's tests.
@@ -45,7 +46,7 @@ const ALLOW_TEST_HOOKS: &str = "SHOEPHONED_ALLOW_TEST_HOOKS";
 /// says otherwise.
 fn test_hooks_refusal() -> Option<Status> {
     let allowed = std::env::var_os(ALLOW_TEST_HOOKS).is_some_and(|v| v == "1");
-    if cfg!(feature = "test-hooks") && !allowed {
+    if (cfg!(feature = "test-hooks") || server::TEST_HOOKS) && !allowed {
         eprintln!(
             "shoephoned: this build has the test-hooks feature, which serves an approval \
              endpoint needing no security key; refusing to start. Build without --features \
@@ -141,7 +142,7 @@ fn run(args: &[String]) -> Status {
         return usage();
     }
     let config_path = parsed.config.unwrap_or_else(|| DEFAULT_CONFIG.to_owned());
-    let config = match Config::from_file(&PathBuf::from(config_path)) {
+    let config = match native::config_from_file(&PathBuf::from(config_path)) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("shoephoned: {e}");
@@ -467,7 +468,7 @@ fn enroll(config: &Config, name: &str) -> Status {
         config.rp_origin, pretty
     );
     if let Some(access) = &config.access {
-        match access.secret() {
+        match native::access_secret(access) {
             Ok(secret) => payload.push_str(&format!("&id={}&secret={secret}", access.client_id)),
             Err(e) => {
                 eprintln!("shoephoned: {e}");
@@ -513,7 +514,7 @@ fn qr_text(payload: &str) -> Option<String> {
 }
 
 fn serve(config: Config) -> Status {
-    let daemon = match Daemon::new(config) {
+    let daemon = match native::daemon(config) {
         Ok(d) => Arc::new(d),
         Err(e) => {
             eprintln!("shoephoned: {e}");
@@ -546,7 +547,7 @@ fn serve(config: Config) -> Status {
                 return Status::Precondition;
             }
         };
-        daemon.spawn_reaper();
+        native::spawn_reaper(&daemon);
         let app = daemon.router();
         let shutdown = async {
             let ctrl_c = tokio::signal::ctrl_c();

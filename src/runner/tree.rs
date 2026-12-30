@@ -70,16 +70,6 @@ fn fail(category: &str, detail: impl Into<String>) -> Failure {
     }
 }
 
-/// Characters that never belong in a path the agent controls: controls
-/// (C0 and C1) and the bidi and invisible formatting set, which can make one
-/// path read as another.
-pub(crate) fn is_hostile_char(c: char) -> bool {
-    c.is_control()
-        || matches!(c,
-            '\u{61c}' | '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-            | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
-}
-
 /// A path made safe to show: hostile characters become `?` and the text is
 /// cut to 256 characters.
 pub(crate) fn shown(path: &str) -> String {
@@ -147,9 +137,9 @@ impl Refusal {
     }
 }
 
-/// Longest path (in characters) the runner accepts, so a path shown to the
-/// approver is never cut.
-pub const MAX_PATH_CHARS: usize = 255;
+pub use shoephone_approver::text::MAX_PATH_CHARS;
+
+pub(crate) use shoephone_approver::text::is_hostile_char;
 
 /// Validates an entry path and returns its normal components.
 fn clean_path(raw: &[u8]) -> Result<Vec<String>, String> {

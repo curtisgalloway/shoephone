@@ -24,8 +24,8 @@
 //! parallel. A running recipe does not block a `trust` or `apply`, and the
 //! reverse.
 
+use crate::host::{Duration, SystemTime, UNIX_EPOCH};
 use std::collections::BTreeMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::gate::{Gate, Occupant};
 use crate::grant::{Entropy, Policy, Refusal, constant_time_eq, hex_nonce, match_code, printable};

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use shoephone::ca::UserCa;
+use shoephone::ca::{UserCa, UserCaFiles as _};
 use shoephone::client::Client;
 use shoephone::config::{Config, PolicyConfig, ProjectConfig, RunnerConfig};
 use shoephone::notify::NotifyConfig;
@@ -240,7 +240,7 @@ pub fn test_config(
 
 /// Start a daemon with exactly `config`, on a port of its own.
 pub async fn start_config(config: Config) -> (Client, Arc<Daemon>) {
-    let daemon = Arc::new(Daemon::new(config).unwrap());
+    let daemon = Arc::new(shoephone::native::daemon(config).unwrap());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = daemon.clone().router();

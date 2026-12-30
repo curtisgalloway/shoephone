@@ -1,0 +1,46 @@
+SPDX-FileCopyrightText: 2026 Curtis Galloway
+SPDX-License-Identifier: MPL-2.0
+
+Every change to third_party/webauthn-rs-core from the published 0.6.3
+source. See third_party/webauthn-rs-core/PATCH.md.
+
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -104,6 +104,9 @@
+ version = "^1.19.0"
+ features = ["serde"]
+ 
++[dependencies.web-time]
++version = "1"
++
+ [dependencies.webauthn-attestation-ca]
+ version = "=0.6.3"
+ 
+--- a/src/core.rs
++++ b/src/core.rs
+@@ -396,7 +396,10 @@
+             allow_synchronised_authenticators,
+         } = state;
+         let chal: ChallengeRef = challenge;
+-        let current_time = SystemTime::now();
++        let current_time = SystemTime::UNIX_EPOCH
++            + web_time::SystemTime::now()
++                .duration_since(web_time::UNIX_EPOCH)
++                .unwrap_or_default();
+ 
+         // send to register_credential_internal
+         let credential = self.register_credential_internal(
+--- a/src/interface.rs
++++ b/src/interface.rs
+@@ -361,7 +361,10 @@
+         &'_ self,
+         ca_list: &'a AttestationCaList,
+     ) -> Result<Option<&'a AttestationCa>, WebauthnError> {
+-        let current_time = SystemTime::now();
++        let current_time = SystemTime::UNIX_EPOCH
++            + web_time::SystemTime::now()
++                .duration_since(web_time::UNIX_EPOCH)
++                .unwrap_or_default();
+         verify_attestation_ca_chain(&self.attestation.data, ca_list, current_time)
+     }
+ }

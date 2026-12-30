@@ -28,7 +28,7 @@ pub fn challenge_of(bytes: &[u8]) -> [u8; 32] {
 /// True for free text safe to put on a line the approver reads: non-empty,
 /// with no control character, Unicode line or paragraph separator, NEL, or
 /// bidirectional mark, embedding, override or isolate.
-pub(crate) fn clean(s: &str) -> bool {
+pub fn clean(s: &str) -> bool {
     !s.is_empty()
         && !s.chars().any(|c| {
             c.is_control()
@@ -46,7 +46,7 @@ pub(crate) fn clean(s: &str) -> bool {
 }
 
 /// `^[A-Za-z0-9._-]{1,64}$`, ASCII only.
-pub(crate) fn slug(s: &str) -> bool {
+pub fn slug(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -286,6 +286,25 @@ pub fn address_text(changes: &[(Action, String)]) -> Option<String> {
         let _ = writeln!(out, "{} {}", action.as_str(), address);
     }
     Some(out)
+}
+
+const ARGS_HEADER: &[u8] = b"shoephone-recipe-args-v1\n";
+
+/// The SHA-256 of a rendered argument list. The hashed text is the line
+/// `shoephone-recipe-args-v1`, then one line per argument:
+/// `<length in bytes>:<argument>` and a newline. The length makes the text
+/// unambiguous, so an argument that contains a newline cannot produce the
+/// text of two arguments.
+pub fn args_digest(args: &[String]) -> String {
+    use ssh_key::sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(ARGS_HEADER);
+    for arg in args {
+        hash.update(format!("{}:", arg.len()).as_bytes());
+        hash.update(arg.as_bytes());
+        hash.update(b"\n");
+    }
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]

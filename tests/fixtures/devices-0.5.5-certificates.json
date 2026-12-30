@@ -1,0 +1,88 @@
+[
+  {
+    "name": "made-up-ordinary-certificate",
+    "enrolled_at": 1798656075,
+    "key": {
+      "cred": {
+        "cred_id": "O216OUYuq_usHQ0_doayZg",
+        "cred": {
+          "type_": "ES256",
+          "key": {
+            "EC_EC2": {
+              "curve": "SECP256R1",
+              "x": "vpBr8vrE8yrTUGWj887xkQGZX_67LKfYC8CZ5XS7jd8",
+              "y": "olAEpqJSDVMWkSEHrzvsPpzBTMHB7q_cJeqJObSl-Sc"
+            }
+          }
+        },
+        "counter": 1,
+        "transports": null,
+        "user_verified": true,
+        "backup_eligible": false,
+        "backup_state": false,
+        "registration_policy": "preferred",
+        "extensions": {
+          "cred_protect": "Ignored",
+          "hmac_create_secret": "NotRequested",
+          "appid": "NotRequested",
+          "cred_props": "Ignored"
+        },
+        "attestation": {
+          "data": {
+            "Basic": [
+              "MIIBqDCCAU8CCAECAwQFBgcIMAoGCCqGSM49BAMCMFwxGzAZBgNVBAoMEk1hZGUgVXAgRm9yIEEgVGVzdDEiMCAGA1UECwwZQXV0aGVudGljYXRvciBBdHRlc3RhdGlvbjEZMBcGA1UEAwwQTWFkZSBVcCBvcmRpbmFyeTAgFw0yNjEyMzAxOTE0MzNaGA8yMTI2MTIwNjE5MTQzM1owXDEbMBkGA1UECgwSTWFkZSBVcCBGb3IgQSBUZXN0MSIwIAYDVQQLDBlBdXRoZW50aWNhdG9yIEF0dGVzdGF0aW9uMRkwFwYDVQQDDBBNYWRlIFVwIG9yZGluYXJ5MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEeGOsucOJqEDyAHWg5U5i5Pc3BLsoaELn2mqo97-wFvL5YTj2GLAsHJXP0_6UYSaEZFu1oIh0D5uVqwcsl6uK5zAKBggqhkjOPQQDAgNHADBEAiBLCqtVwqaR4QcN8JnYscB0rMJpcpBi-_KpkOODgppiBgIgOud9iAYrSSaa74RVNQJkg6vuFTNW3yPowwStGVpvH40"
+            ]
+          },
+          "metadata": "None"
+        },
+        "attestation_format": "none"
+      }
+    },
+    "push_token": null,
+    "push_kinds": null,
+    "push_secret_sha256": "edff5186eaf234c470e300f3ba5cf54cd4a3728e81a3a47940303971b25d193f"
+  },
+  {
+    "name": "made-up-long-serial",
+    "enrolled_at": 1798657103,
+    "key": {
+      "cred": {
+        "cred_id": "PvwV3yFZAOV3POpwjDkg6g",
+        "cred": {
+          "type_": "ES256",
+          "key": {
+            "EC_EC2": {
+              "curve": "SECP256R1",
+              "x": "96vCZAskZvwjraIt4cKn7nAdrSc9qED4AirIeE3L22Q",
+              "y": "NaepnwDooBjznM9Y3S6UoAv-n07XsLHL0K1pq1JyzpI"
+            }
+          }
+        },
+        "counter": 0,
+        "transports": null,
+        "user_verified": true,
+        "backup_eligible": false,
+        "backup_state": false,
+        "registration_policy": "preferred",
+        "extensions": {
+          "cred_protect": "Ignored",
+          "hmac_create_secret": "NotRequested",
+          "appid": "NotRequested",
+          "cred_props": "Ignored"
+        },
+        "attestation": {
+          "data": {
+            "Basic": [
+              "MIIBvzCCAWUCGFpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWjAKBggqhkjOPQQDAjBfMRswGQYDVQQKDBJNYWRlIFVwIEZvciBBIFRlc3QxIjAgBgNVBAsMGUF1dGhlbnRpY2F0b3IgQXR0ZXN0YXRpb24xHDAaBgNVBAMME01hZGUgVXAgbG9uZy1zZXJpYWwwIBcNMjYxMjMwMTkxNDMzWhgPMjEyNjEyMDYxOTE0MzNaMF8xGzAZBgNVBAoMEk1hZGUgVXAgRm9yIEEgVGVzdDEiMCAGA1UECwwZQXV0aGVudGljYXRvciBBdHRlc3RhdGlvbjEcMBoGA1UEAwwTTWFkZSBVcCBsb25nLXNlcmlhbDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABD-HTjkx-s005h6VWG-25ouocPCYor06Us_2NQdBR_vRPswpQZ19c7ew9Elb31MjiS62gnVzGqEDLOyAd3yCtxUwCgYIKoZIzj0EAwIDSAAwRQIgBsLILcpFbXdsQF6QGQkGzvOyciL043eEEGV35r2qsHYCIQC4SJki_IT5bPxGG4cMWPIl3lghTzKYZezAYVbhQ5WpxA"
+            ]
+          },
+          "metadata": "None"
+        },
+        "attestation_format": "none"
+      }
+    },
+    "push_token": null,
+    "push_kinds": null,
+    "push_secret_sha256": "046e33ed1c115a2faa0a14fe853a4618e4860eb48042ccbb38d9d47e53294c74"
+  }
+]

@@ -1,11 +1,23 @@
 # SPDX-FileCopyrightText: 2026 Curtis Galloway
 # SPDX-License-Identifier: Apache-2.0
 
-[package]
-name = "shoephone"
+[workspace]
+members = ["crates/approver"]
+# Both, so plain `cargo test`, `clippy` and `build` cover the core too.
+default-members = [".", "crates/approver"]
+# Upstream source carried with a patch: not ours to lint or format.
+exclude = ["third_party"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
+
+[package]
+name = "shoephone"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
 description = "Phone-approved, short-lived SSH certificates for coding agents: a grant daemon, a grant CLI, and the approver's side of the ceremony"
 repository = "https://github.com/curtisgalloway/shoephone"
 readme = "README.md"
@@ -30,15 +42,17 @@ path = "src/bin/shoephone-runner.rs"
 [features]
 # Adds POST /api/test/approve, which opens a window with no security key.
 # For integration tests only; never enable it in a build that gets deployed.
-test-hooks = []
+test-hooks = ["shoephone-approver/test-hooks"]
 
 [dependencies]
+# The rules of the daemon: no file, clock, task or socket of its own.
+shoephone-approver = { path = "crates/approver" }
 axum = "0.8.9"
 base64 = "0.23.1"
 # Already in Cargo.lock through tokio and friends; used for O_NOFOLLOW.
 libc = "0.2"
-jsonwebtoken = { version = "11.0.0", features = ["rust_crypto"] }
 qrcodegen = "1.8.0"
+# The APNs sender's HTTP/2 client (src/native_push.rs).
 reqwest = { version = "0.13.5", default-features = false, features = ["http2", "rustls-no-provider", "json"] }
 # Already compiled into every binary through rustls; the runner uses it for
 # the one ES256 check of an approver's signature (src/runner/approval.rs).
@@ -51,12 +65,6 @@ ssh-key = { version = "0.6.7", features = ["ed25519", "std", "rand_core", "getra
 tokio = { version = "1.53.1", features = ["rt-multi-thread", "macros", "net", "signal", "time"] }
 toml = "1.1.5"
 ureq = { version = "3.4.1", default-features = false, features = ["rustls", "platform-verifier", "json"] }
-webauthn-rs = { version = "0.5.5", features = [
-    "danger-allow-state-serialisation",
-    # Exposes Credential's backup-eligible and backup-state flags, which
-    # the daemon reads to refuse synced passkeys.
-    "danger-credential-internals",
-] }
 tar = { version = "0.4.46", default-features = false }
 flate2 = { version = "1.1.10", default-features = false, features = ["rust_backend"] }
 hcl-rs = { version = "0.19.9", default-features = false }
@@ -68,3 +76,15 @@ similar = "3.2.1"
 [dev-dependencies]
 shoephone = { path = ".", features = ["test-hooks"] }
 tempfile = "3.27.0"
+# The integration tests name its types; the daemon's use of it is in the core.
+webauthn-rs = { version = "0.6.3", features = [
+    "danger-allow-state-serialisation",
+    # Exposes Credential's backup-eligible and backup-state flags, which
+    # the daemon reads to refuse synced passkeys.
+    "danger-credential-internals",
+] }
+
+# webauthn-rs-core 0.6.3 with one change: it reads the clock through web-time,
+# so that it runs on WebAssembly. See third_party/webauthn-rs-core/PATCH.md.
+[patch.crates-io]
+webauthn-rs-core = { path = "third_party/webauthn-rs-core" }
