@@ -150,7 +150,8 @@ fn without_attestation(record: &str) -> Option<Device> {
 /// form a runner's configuration takes, for `shoephoned devices
 /// --export-keys`. Each table holds the credential id and the public key
 /// and nothing else: no name, no push token, no counter. A comment above it
-/// gives the key's fingerprint, to compare with the app. Also returns the
+/// gives the key's fingerprint for convenience only: the one to compare with
+/// the app is the one the runner's `check-config` prints. Also returns the
 /// handles of the devices left out because their key is not ES256.
 ///
 /// A table is named by the device's handle, which `shoephoned devices`

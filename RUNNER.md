@@ -507,7 +507,10 @@ older app cannot approve a trust.
    on was trusted on the daemon's word, so the runner no longer builds on
    it: an apply is refused `no_trusted_revision` (the log says why) until
    the project is trusted again. That trust names no baseline, so the
-   approver is shown the whole tree. Nothing has to be done at the daemon.
+   approver is shown the whole tree. If that is too large to show (over
+   256 KiB), the page gives a `shoephone-runner diff-digest` command
+   instead: run it on a clean checkout and compare its two digests with the
+   page before approving. Nothing has to be done at the daemon.
 
 **What it protects against.** A daemon that is under someone else's control,
 or only broken, cannot get code trusted or a plan applied by saying it was

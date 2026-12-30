@@ -1099,8 +1099,9 @@ impl Runner {
     /// one of its recipes. A stop between that claim and its result would
     /// otherwise leave the claim unreported and the entry open for good.
     ///
-    /// It acts only on a directory that holds a journal and nothing else
-    /// ([`holds_only_a_journal`]), which is all that claim ever writes. A
+    /// It acts only on a directory that holds a journal and at most a
+    /// trust's nonce record ([`holds_only_a_journal`]): all that claim ever
+    /// writes, or a first trust that was submitted and never installed. A
     /// directory with anything more in it was a real project's: a trusted
     /// tree, an applied record, an install marker, saved plans. Recovering
     /// one of those is [`Runner::recover`]'s work, with the project's
@@ -1110,7 +1111,7 @@ impl Runner {
     /// open journal included. If the project comes back into the
     /// configuration, `recover` finds it as it would have.
     ///
-    /// In a journal-only directory nothing was ever planned or applied, so
+    /// In such a directory nothing was ever trusted or applied, so
     /// the results are: a claimed trust failed as `runner_restarted`, any
     /// other open claim an unknown outcome, a known result sent again.
     fn recover_stray_projects(&mut self) {
