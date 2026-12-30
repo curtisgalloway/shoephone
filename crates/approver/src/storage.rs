@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 
 use crate::grant::LedgerFacts;
-use crate::store::{Announcement, Device, EnrollCode, LedgerEntry, TrustRecord};
+use crate::store::{Announcement, Device, EnrollCode, LedgerEntry, Queued, TrustRecord};
 
 /// `name` if it is one a blob may have: 1 to 64 of `a-z`, `0-9` and `-`, so
 /// that no store can be led outside its own place by one.
@@ -103,10 +103,11 @@ pub trait Storage: Send + Sync {
 
     /// What waits to be announced, oldest first. It stays until
     /// [`Storage::drop_announcements`], so a stop loses none.
-    fn load_announcements(&self) -> Result<Vec<Announcement>, String>;
+    fn load_announcements(&self) -> Result<Vec<Queued>, String>;
 
-    /// Forget the oldest `count`, which have been handed to the sender.
-    fn drop_announcements(&self, count: usize) -> Result<(), String>;
+    /// Forget the ones with these ids, which have been handed to the sender,
+    /// and no other.
+    fn drop_announcements(&self, ids: &[u64]) -> Result<(), String>;
 
     /// Run `f`, once, and keep all of its writes or none. A store with no
     /// transaction runs `f` directly.

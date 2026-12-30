@@ -78,9 +78,16 @@ fn build(config: &Config, host: &Arc<TestHost>) -> axum::Router {
     daemon(config, host).router()
 }
 
+/// Whether `SHOEPHONE_TEST_RESTART=1` asks for a daemon per request.
+fn restarting() -> bool {
+    std::env::var_os("SHOEPHONE_TEST_RESTART").is_some_and(|v| v == "1")
+}
+
 /// A daemon over `config` on a port of its own.
 async fn serve(config: &Config, host: &Arc<TestHost>) -> String {
-    let app = if std::env::var_os("SHOEPHONE_TEST_RESTART").is_some_and(|v| v == "1") {
+    let app = if restarting() {
+        // As a first start would, so that what a start makes is there.
+        drop(daemon(config, host));
         let (config, host) = (config.clone(), host.clone());
         let turn = Arc::new(tokio::sync::Mutex::new(()));
         axum::Router::new().fallback(move |request: axum::extract::Request| {
@@ -93,6 +100,10 @@ async fn serve(config: &Config, host: &Arc<TestHost>) -> String {
     } else {
         build(config, host)
     };
+    listen(app).await
+}
+
+async fn listen(app: axum::Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -376,14 +387,37 @@ impl Setup {
         serde_json::from_slice(&self.state()).unwrap_or_default()
     }
 
-    /// What a stranger must not be able to change.
+    /// What a stranger must not be able to change. A daemon that starts for
+    /// each request logs its start and saves how late it has seen the clock,
+    /// so with that neither counts.
     fn everything(&self) -> (Vec<Value>, Vec<u8>, usize, Option<Vec<u8>>) {
         (
             self.ledger(),
-            self.state(),
-            self.host.lines.lock().unwrap().len(),
+            if restarting() {
+                let mut saved = self.saved();
+                forget_the_clock(&mut saved);
+                serde_json::to_vec(&saved).unwrap()
+            } else {
+                self.state()
+            },
+            if restarting() {
+                0
+            } else {
+                self.host.lines.lock().unwrap().len()
+            },
             std::fs::read(self.dir.join("enroll.json")).ok(),
         )
+    }
+}
+
+fn forget_the_clock(saved: &mut Value) {
+    match saved {
+        Value::Object(members) => {
+            members.remove("high_water");
+            members.values_mut().for_each(forget_the_clock);
+        }
+        Value::Array(items) => items.iter_mut().for_each(forget_the_clock),
+        _ => {}
     }
 }
 
@@ -403,6 +437,14 @@ fn approve(base: &str, headers: &Headers, device: &mut Device, id: u64) {
 /// Run `test` against a daemon over `s`, off the async threads.
 async fn with_daemon(s: Setup, test: impl FnOnce(Setup, String) + Send + 'static) {
     let base = serve(&s.config, &s.host).await;
+    blocking(move || test(s, base)).await;
+}
+
+/// [`with_daemon`] with one daemon whatever the environment says: for a test
+/// that breaks the disk under it, which a daemon that starts then would
+/// refuse to start on.
+async fn with_one_daemon(s: Setup, test: impl FnOnce(Setup, String) + Send + 'static) {
+    let base = listen(build(&s.config, &s.host)).await;
     blocking(move || test(s, base)).await;
 }
 
@@ -784,7 +826,7 @@ async fn a_session_survives_a_restart_and_a_used_sign_in_stays_used() {
 
 #[tokio::test]
 async fn a_sign_in_that_cannot_be_saved_opens_no_session() {
-    with_daemon(setup("unsaved", true), |s, base| {
+    with_one_daemon(setup("unsaved", true), |s, base| {
         let mut phone = enroll(&s.dir, &base, "phone");
         let body = phone.signing_in(&base);
         // A directory where the state file goes: it cannot be written.
@@ -1140,7 +1182,7 @@ async fn forgetting_at_the_console_is_announced_at_the_next_start() {
 
 #[tokio::test]
 async fn a_device_the_ledger_cannot_show_is_not_enrolled() {
-    with_daemon(setup("no-ledger", false), |s, base| {
+    with_one_daemon(setup("no-ledger", false), |s, base| {
         open_enrollment(&s.dir, "phone");
         let none = Headers::new();
         let ccr = post(&base, "/api/enroll/start", &none, json!({ "code": CODE })).ok();

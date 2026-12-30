@@ -196,6 +196,48 @@ pub enum Announcement {
     DeviceRemoved,
 }
 
+/// One change waiting to be announced. `id` is its own, so that what was
+/// sent can be dropped and nothing that was queued meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Queued {
+    pub id: u64,
+    pub change: Announcement,
+}
+
+/// Remove the device with `handle`, at the console: how many remain, or
+/// `None` if no device has it.
+///
+/// The announcement is queued first, so that no removal goes untold, then
+/// the list is saved, then the ledger line written. A lost phone has to go
+/// even with a disk that will take nothing new, so a queue or a ledger that
+/// cannot be written stops nothing; it is reported after the removal.
+pub fn forget_device(
+    storage: &dyn Storage,
+    handle: &str,
+    now: SystemTime,
+) -> Result<Option<usize>, String> {
+    let devices = storage.load_devices()?;
+    let Some(gone) = devices.iter().find(|d| d.handle() == handle) else {
+        return Ok(None);
+    };
+    let kept: Vec<Device> = devices
+        .iter()
+        .filter(|d| d.handle() != handle)
+        .cloned()
+        .collect();
+    let change = Announcement::DeviceRemoved;
+    let queued = storage.queue_announcement(change);
+    storage.save_devices(&kept)?;
+    let line = LedgerEntry::device_change(change, &gone.name, now);
+    let ledgered = storage.append_ledger(&[line]);
+    ledgered.and(queued).map_err(|e| {
+        format!(
+            "the device was removed, but it could not be recorded or queued to be announced: {e}"
+        )
+    })?;
+    Ok(Some(kept.len()))
+}
+
 impl Announcement {
     /// The ledger's `kind` for the change.
     pub fn kind(self) -> &'static str {

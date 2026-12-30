@@ -14,7 +14,7 @@ use ssh_key::rand_core::{OsRng, RngCore};
 use crate::grant::LedgerFacts;
 use crate::storage::{Storage, blob_name};
 use crate::store::{
-    Announcement, Device, EnrollCode, LedgerEntry, TrustRecord, parse_devices, unix,
+    self, Announcement, Device, EnrollCode, LedgerEntry, Queued, TrustRecord, parse_devices, unix,
 };
 
 /// Why [`FileStorage::lock`] did not return a lock.
@@ -259,30 +259,7 @@ impl FileStorage {
     /// writes `devices.json` whole, and so does a running `serve`, from its
     /// own in-memory copy.
     pub fn forget_device(&self, handle: &str) -> Result<Option<usize>, String> {
-        let devices = self.load_devices()?;
-        let Some(gone) = devices.iter().find(|d| d.handle() == handle) else {
-            return Ok(None);
-        };
-        let kept: Vec<Device> = devices
-            .iter()
-            .filter(|d| d.handle() != handle)
-            .cloned()
-            .collect();
-        let remaining = kept.len();
-        self.save_devices(&kept)?;
-        // The removal stands whatever follows: a lost phone must go even
-        // with a disk that will take no ledger line. The others are told
-        // either way, by the daemon when it next runs.
-        let change = Announcement::DeviceRemoved;
-        let line = LedgerEntry::device_change(change, &gone.name, SystemTime::now());
-        let ledgered = self.append_ledger(&[line]);
-        let queued = self.queue_announcement(change);
-        ledgered.and(queued).map_err(|e| {
-            format!(
-                "the device was removed, but it could not be recorded or queued to be announced: {e}"
-            )
-        })?;
-        Ok(Some(remaining))
+        store::forget_device(self, handle, SystemTime::now())
     }
 
     pub fn save_devices(&self, devices: &[Device]) -> Result<(), String> {
@@ -311,6 +288,26 @@ impl FileStorage {
         write_atomic_private(&self.trusted_path(), &json)
     }
 
+    /// Take the lock file `name`, waiting for whoever holds it. Closing the
+    /// file releases it.
+    fn locked(&self, name: &str) -> Result<File, String> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let path = self.dir.join(name);
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|e| format!("opening {}: {e}", path.display()))?;
+        lock.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("securing {}: {e}", path.display()))?;
+        lock.lock()
+            .map_err(|e| format!("locking {}: {e}", path.display()))?;
+        Ok(lock)
+    }
+
     /// Read-modify-write `trusted.json` under an exclusive advisory lock on
     /// `trusted.lock`, so the daemon and `shoephoned untrust` cannot lose
     /// each other's change. `f` gets the records on disk and returns the
@@ -325,21 +322,7 @@ impl FileStorage {
         &self,
         f: impl FnOnce(Vec<TrustRecord>) -> (Option<Vec<TrustRecord>>, T),
     ) -> Result<T, String> {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let path = self.dir.join("trusted.lock");
-        let lock = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&path)
-            .map_err(|e| format!("opening {}: {e}", path.display()))?;
-        lock.set_permissions(fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("securing {}: {e}", path.display()))?;
-        lock.lock()
-            .map_err(|e| format!("locking {}: {e}", path.display()))?;
-        // Closing the file on drop releases the lock.
+        let _lock = self.locked("trusted.lock")?;
         let (write, out) = f(self.load_trusted()?);
         if let Some(records) = write {
             self.save_trusted(&records)?;
@@ -426,7 +409,7 @@ impl FileStorage {
         }
     }
 
-    pub fn load_announcements(&self) -> Result<Vec<Announcement>, String> {
+    pub fn load_announcements(&self) -> Result<Vec<Queued>, String> {
         let path = self.announcements_path();
         match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
@@ -436,21 +419,24 @@ impl FileStorage {
         }
     }
 
-    fn save_announcements(&self, waiting: &[Announcement]) -> Result<(), String> {
-        let json = serde_json::to_vec(waiting).map_err(|e| e.to_string())?;
+    /// Change the queue under a lock of its own, which the console and the
+    /// daemon both take, so that neither writes over what the other added.
+    fn update_announcements(&self, f: impl FnOnce(&mut Vec<Queued>)) -> Result<(), String> {
+        let _lock = self.locked("announcements.lock")?;
+        // A file that cannot be read is replaced: what is new must get out.
+        let mut waiting = self.load_announcements().unwrap_or_default();
+        f(&mut waiting);
+        let json = serde_json::to_vec(&waiting).map_err(|e| e.to_string())?;
         write_atomic_private(&self.announcements_path(), &json)
     }
 
-    pub fn queue_announcement(&self, announcement: Announcement) -> Result<(), String> {
-        // A file that cannot be read is replaced: this one must get out.
-        let mut waiting = self.load_announcements().unwrap_or_default();
-        waiting.push(announcement);
-        self.save_announcements(&waiting)
+    pub fn queue_announcement(&self, change: Announcement) -> Result<(), String> {
+        let id = OsRng.next_u64();
+        self.update_announcements(|waiting| waiting.push(Queued { id, change }))
     }
 
-    pub fn drop_announcements(&self, count: usize) -> Result<(), String> {
-        let waiting = self.load_announcements()?;
-        self.save_announcements(waiting.get(count..).unwrap_or_default())
+    pub fn drop_announcements(&self, ids: &[u64]) -> Result<(), String> {
+        self.update_announcements(|waiting| waiting.retain(|q| !ids.contains(&q.id)))
     }
 
     pub fn load_enroll_code(&self) -> Result<Option<EnrollCode>, String> {
@@ -720,12 +706,12 @@ impl Storage for FileStorage {
         self.queue_announcement(announcement)
     }
 
-    fn load_announcements(&self) -> Result<Vec<Announcement>, String> {
+    fn load_announcements(&self) -> Result<Vec<Queued>, String> {
         self.load_announcements()
     }
 
-    fn drop_announcements(&self, count: usize) -> Result<(), String> {
-        self.drop_announcements(count)
+    fn drop_announcements(&self, ids: &[u64]) -> Result<(), String> {
+        self.drop_announcements(ids)
     }
 
     fn load_enroll_code(&self) -> Result<Option<EnrollCode>, String> {

@@ -1361,9 +1361,24 @@ impl Daemon {
         self.announce();
     }
 
-    /// Send the device changes that wait to be announced: those made at the
-    /// console, where there is nothing to send with. Here and not at start,
-    /// because a daemon is made before there is anything to send with. They
+    /// Ledger and queue the removal of a device whose enrollment was
+    /// recorded and then failed.
+    fn record_removal(&self, inner: &mut Inner, name: &str, now: SystemTime) {
+        let change = Announcement::DeviceRemoved;
+        let line = LedgerEntry::device_change(change, name, now);
+        if let Err(e) = self.storage.append_ledger(&[line]) {
+            self.host.log(&format!("shoephoned: ledger: {e}"));
+            inner.ledger_failed = Some(e);
+        }
+        if let Err(e) = self.storage.queue_announcement(change) {
+            self.host.log(&format!("shoephoned: announcements: {e}"));
+        }
+    }
+
+    /// Send the device changes that wait to be announced: after an
+    /// enrollment, and on the timer for those made at the console, where
+    /// there is nothing to send with. Not at start, because a daemon is made
+    /// before there is anything to send with. They
     /// are dropped only after the sender has them, so a stop between the two
     /// sends them again rather than not at all.
     fn announce(&self) {
@@ -1380,9 +1395,10 @@ impl Daemon {
             let now = self.host.now();
             (push_targets(&inner), badge_count(&mut inner, now))
         };
-        let pushes = waiting.iter().map(|&change| push_for_device(change));
+        let pushes = waiting.iter().map(|q| push_for_device(q.change));
         self.dispatch_pushes(pushes.collect(), targets, badge);
-        if let Err(e) = self.storage.drop_announcements(waiting.len()) {
+        let sent: Vec<u64> = waiting.iter().map(|q| q.id).collect();
+        if let Err(e) = self.storage.drop_announcements(&sent) {
             self.host.log(&format!("shoephoned: announcements: {e}"));
         }
     }
@@ -3409,11 +3425,12 @@ async fn enroll_start(
     })?
 }
 
-/// Finish enrollment. Transactional: the new device is written to disk
-/// before it is added to `inner.devices`, and the enrollment code is only
-/// consumed after that write succeeds, so a failure partway through cannot
-/// leave a live device the disk does not know about, nor a consumed code
-/// that is still valid with nothing enrolled to show for it.
+/// Finish enrollment. After every check, in this order: queue the
+/// announcement, write the ledger line, save the device list, clear the
+/// code, and only then add the device to `inner.devices`. A stop or a
+/// failure at any step can leave an enrollment recorded and announced that
+/// did not happen, and never a device that neither shows. A failure after
+/// the ledger line is followed by a removal, so that the record ends true.
 async fn enroll_finish(
     State(d): App,
     Json(body): Json<EnrollFinish<RegisterPublicKeyCredential>>,
@@ -3422,7 +3439,7 @@ async fn enroll_finish(
     if d.signs_callers() {
         check_code(&d, &body.code, now)?;
     }
-    d.with(|inner| {
+    let reply = d.with(|inner| {
         check_code(&d, &body.code, now)?;
         let ceremony = inner
             .enroll
@@ -3475,18 +3492,6 @@ async fn enroll_finish(
         let mut secret_bytes = [0u8; 32];
         ca::OsEntropy.fill(&mut secret_bytes);
         let secret: String = secret_bytes.iter().map(|b| format!("{b:02x}")).collect();
-        // Build the new device list and write it before touching
-        // `inner.devices`, and only consume the enrollment code once that
-        // write has landed. A failed write here must leave neither a live
-        // device the disk does not know about (if `inner.devices` were
-        // updated first and the save then failed, the device would work
-        // for the rest of this process's life but vanish on restart) nor a
-        // consumed code that is still valid (if the code were cleared
-        // before the save and the save then failed, the enrollment would
-        // be unrecoverable without minting a new code). If the code fails
-        // to clear after a successful save, the device is already durable,
-        // so this rolls the device list back rather than leave a device
-        // enrolled with no way to tell the operator it did not fully land.
         let mut devices = inner.devices.clone();
         devices.push(Device {
             name: ceremony.device_name.clone(),
@@ -3496,38 +3501,43 @@ async fn enroll_finish(
             push_kinds: None,
             push_secret_sha256: Some(store::sha256_hex(&secret)),
         });
-        d.storage.save_devices(&devices).map_err(Fail::internal)?;
-        if let Err(e) = d.storage.clear_enroll_code() {
-            if let Err(rollback) = d.storage.save_devices(&inner.devices) {
-                d.host.log(&format!(
-                    "shoephoned: enroll: failed to clear the code ({e}), and failed to roll back the device list ({rollback}); the state directory now disagrees with `inner.devices` until the next successful save"
-                ));
-            }
-            return Err(Fail::internal(e));
-        }
-        // Ledgered, then announced. A device the ledger does not show is
-        // not enrolled.
+        let name = &ceremony.device_name;
         let change = Announcement::DeviceAdded;
-        let line = LedgerEntry::device_change(change, &ceremony.device_name, now);
+        d.storage
+            .queue_announcement(change)
+            .map_err(Fail::internal)?;
+        let line = LedgerEntry::device_change(change, name, now);
         if let Err(e) = d.storage.append_ledger(&[line]) {
             d.host.log(&format!("shoephoned: ledger: {e}"));
             inner.ledger_failed = Some(e);
-            if let Err(rollback) = d.storage.save_devices(&inner.devices) {
-                d.host.log(&format!(
-                    "shoephoned: enroll: failed to roll back the device list ({rollback}); the state directory now disagrees with `inner.devices` until the next successful save"
-                ));
-            }
             return Err(Daemon::ledger_unavailable());
         }
-        // The new device has no push token yet, so this goes to the others.
-        inner.held.push(push_for_device(change));
+        // The device is enrolled only if the list is saved and the code
+        // consumed. A save that failed may still have written, so either
+        // failure writes the old list back.
+        let written = d
+            .storage
+            .save_devices(&devices)
+            .and_then(|()| d.storage.clear_enroll_code());
+        if let Err(e) = written {
+            if let Err(rollback) = d.storage.save_devices(&inner.devices) {
+                d.host.log(&format!(
+                    "shoephoned: enroll: {e}, and the device list could not be written back ({rollback}); the state directory may hold a device this daemon does not, until the next successful save"
+                ));
+            }
+            d.record_removal(inner, name, now);
+            return Err(Fail::internal(e));
+        }
         inner.devices = devices;
-        d.host.log(&format!("shoephoned: enrolled device {:?}", ceremony.device_name));
+        d.host.log(&format!("shoephoned: enrolled device {name:?}"));
         Ok(Json(serde_json::json!({
             "enrolled": ceremony.device_name,
             "push_secret": secret,
         })))
-    })?
+    });
+    // From the queue, so that a stop before this loses nothing.
+    d.announce();
+    reply?
 }
 
 /// Refuse a credential the authenticator marks as backup-eligible or backed

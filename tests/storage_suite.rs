@@ -18,7 +18,9 @@ use shoephone::native::NativeHost;
 use shoephone::notify::PushRequest;
 use shoephone::server::Daemon;
 use shoephone::storage::{Storage, blob_name};
-use shoephone::store::{Announcement, Device, EnrollCode, LedgerEntry, TrustRecord};
+use shoephone::store::{
+    Announcement, Device, EnrollCode, LedgerEntry, Queued, TrustRecord, sha256_hex,
+};
 
 mod storage_suite {
     use super::*;
@@ -42,18 +44,20 @@ mod storage_suite {
 
     fn announcements_wait_until_they_are_dropped(storage: Box<dyn Storage>) {
         use Announcement::{DeviceAdded, DeviceRemoved};
-        assert_eq!(storage.load_announcements().unwrap(), []);
+        let changes = || {
+            let waiting = storage.load_announcements().unwrap();
+            waiting.iter().map(|q| q.change).collect::<Vec<_>>()
+        };
+        assert_eq!(changes(), []);
         storage.queue_announcement(DeviceRemoved).unwrap();
+        let sent: Vec<u64> = vec![storage.load_announcements().unwrap()[0].id];
+        // Queued while the first was being sent.
         storage.queue_announcement(DeviceAdded).unwrap();
-        assert_eq!(storage.load_announcements().unwrap().len(), 2);
-        assert_eq!(
-            storage.load_announcements().unwrap(),
-            [DeviceRemoved, DeviceAdded]
-        );
-        storage.drop_announcements(1).unwrap();
-        assert_eq!(storage.load_announcements().unwrap(), [DeviceAdded]);
-        storage.drop_announcements(5).unwrap();
-        assert_eq!(storage.load_announcements().unwrap(), []);
+        assert_eq!(changes(), [DeviceRemoved, DeviceAdded]);
+        // Twice, as two senders of the same one would.
+        storage.drop_announcements(&sent).unwrap();
+        storage.drop_announcements(&sent).unwrap();
+        assert_eq!(changes(), [DeviceAdded]);
     }
 
     fn a_blob_of_16_mib_round_trips(storage: Box<dyn Storage>) {
@@ -264,14 +268,30 @@ fn windows(base: &str) -> usize {
 /// Which operations are to fail the next time they are asked, and how many
 /// times each.
 #[derive(Clone, Default)]
-struct Failing(Arc<Mutex<BTreeMap<&'static str, usize>>>);
+struct Failing(Arc<Mutex<BTreeMap<&'static str, usize>>>, Arc<Mutex<Stop>>);
+
+/// A process that stops at one write: that one and every later one is lost.
+#[derive(Default)]
+struct Stop {
+    at: Option<&'static str>,
+    stopped: bool,
+}
 
 impl Failing {
     fn fail_next(&self, op: &'static str) {
         *self.0.lock().unwrap().entry(op).or_default() += 1;
     }
 
+    fn stop_at(&self, op: &'static str) {
+        self.1.lock().unwrap().at = Some(op);
+    }
+
     fn take(&self, op: &'static str) -> Result<(), String> {
+        let mut stop = self.1.lock().unwrap();
+        stop.stopped |= stop.at == Some(op);
+        if stop.stopped {
+            return Err(format!("{op}: stopped"));
+        }
         let mut pending = self.0.lock().unwrap();
         if let Some(left) = pending.get_mut(op) {
             *left -= 1;
@@ -463,12 +483,12 @@ impl Storage for Faulty {
         self.failing.take("queue_announcement")?;
         self.inner.queue_announcement(announcement)
     }
-    fn load_announcements(&self) -> Result<Vec<Announcement>, String> {
+    fn load_announcements(&self) -> Result<Vec<Queued>, String> {
         self.inner.load_announcements()
     }
-    fn drop_announcements(&self, count: usize) -> Result<(), String> {
+    fn drop_announcements(&self, ids: &[u64]) -> Result<(), String> {
         self.failing.take("drop_announcements")?;
-        self.inner.drop_announcements(count)
+        self.inner.drop_announcements(ids)
     }
     fn atomic(&self, f: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
         self.inner.atomic(f)
@@ -489,7 +509,8 @@ struct Kept {
     code: Option<EnrollCode>,
     blobs: BTreeMap<String, Vec<u8>>,
     seal_key: Option<[u8; 32]>,
-    announcements: Vec<Announcement>,
+    announcements: Vec<Queued>,
+    queued: u64,
 }
 
 impl Memory {
@@ -602,17 +623,18 @@ impl Storage for Memory {
     fn load_or_create_seal_key(&self) -> Result<[u8; 32], String> {
         Ok(*self.kept().seal_key.get_or_insert([9; 32]))
     }
-    fn queue_announcement(&self, announcement: Announcement) -> Result<(), String> {
-        self.kept().announcements.push(announcement);
+    fn queue_announcement(&self, change: Announcement) -> Result<(), String> {
+        let mut kept = self.kept();
+        kept.queued += 1;
+        let id = kept.queued;
+        kept.announcements.push(Queued { id, change });
         Ok(())
     }
-    fn load_announcements(&self) -> Result<Vec<Announcement>, String> {
+    fn load_announcements(&self) -> Result<Vec<Queued>, String> {
         Ok(self.kept().announcements.clone())
     }
-    fn drop_announcements(&self, count: usize) -> Result<(), String> {
-        let mut kept = self.kept();
-        let count = count.min(kept.announcements.len());
-        kept.announcements.drain(..count);
+    fn drop_announcements(&self, ids: &[u64]) -> Result<(), String> {
+        self.kept().announcements.retain(|q| !ids.contains(&q.id));
         Ok(())
     }
     fn atomic(&self, f: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
@@ -716,4 +738,192 @@ fn files_written_by_the_last_release_load() {
     let pending = get(&base, "/api/pending");
     assert_eq!(pending["pending"]["id"], 3, "{pending}");
     assert_eq!(pending["pending"]["host"], "web02", "{pending}");
+}
+
+/// The system's clocks, and what was pushed.
+#[derive(Default)]
+struct Recording(Mutex<Vec<String>>);
+
+impl Host for Recording {
+    fn now(&self) -> SystemTime {
+        SystemTime::now()
+    }
+
+    fn monotonic(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn log(&self, _line: &str) {}
+
+    fn deliver(&self, batch: Vec<PushRequest>) {
+        let bodies = batch
+            .into_iter()
+            .map(|p| String::from_utf8_lossy(&p.body).into_owned());
+        self.0.lock().unwrap().extend(bodies);
+    }
+}
+
+/// What a daemon that starts again finds of the device changes: who is
+/// enrolled, the ledger's lines about devices, and the alerts that have been
+/// sent or still wait.
+struct Found {
+    devices: usize,
+    ledger: Vec<String>,
+    added: bool,
+    removed: bool,
+}
+
+fn found(dir: &Path, sent: &[String]) -> Found {
+    let storage = FileStorage::new(dir);
+    let waiting = storage.load_announcements().unwrap_or_default();
+    let alerted = |change, text: &str| {
+        waiting.iter().any(|q| q.change == change) || sent.iter().any(|s| s.contains(text))
+    };
+    Found {
+        devices: storage.load_devices().unwrap().len(),
+        ledger: storage
+            .read_ledger(None, 100)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|l| l.kind)
+            .collect(),
+        added: alerted(Announcement::DeviceAdded, "was added"),
+        removed: alerted(Announcement::DeviceRemoved, "was removed"),
+    }
+}
+
+/// Enroll one device with a daemon whose writes fail as `break_it` says.
+fn enroll_with(name: &str, break_it: impl FnOnce(&Failing)) -> (u16, Found) {
+    let dir = common::scratch(&format!("storage-enroll-{name}"));
+    let ca_key = dir.join("user_ca");
+    UserCa::generate("test CA")
+        .unwrap()
+        .write_openssh_file(&ca_key)
+        .unwrap();
+    let mut config = common::test_config(&dir, &ca_key, None, &[], &[]);
+    let url = "http://127.0.0.1:9/topic".to_owned();
+    config.notify = Some(shoephone::notify::NotifyConfig {
+        url,
+        token: None,
+        click: None,
+    });
+    let secrets = Secrets {
+        ca_key: std::fs::read_to_string(&ca_key).unwrap(),
+        apns_key: None,
+    };
+    let failing = Failing::default();
+    let storage = Box::new(Faulty {
+        inner: Box::new(FileStorage::new(&dir)),
+        failing: failing.clone(),
+    });
+    let host = Arc::new(Recording::default());
+    let daemon = Arc::new(Daemon::new(config, secrets, storage, host.clone()).unwrap());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = daemon.router();
+    runtime.spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    FileStorage::new(&dir)
+        .save_enroll_code(&EnrollCode {
+            sha256: sha256_hex("TESTCODE"),
+            device_name: "phone".into(),
+            expires_at: shoephone::store::unix(SystemTime::now()) + 600,
+            failures: 0,
+        })
+        .unwrap();
+    let code = serde_json::json!({ "code": "TESTCODE" });
+    let (http, ccr) = post(&base, "/api/enroll/start", code);
+    assert_eq!(http, 200, "{ccr}");
+    let key = common::softkey::SoftKey::new("localhost", "http://localhost");
+    let challenge = ccr["publicKey"]["challenge"].as_str().unwrap();
+    let body =
+        serde_json::json!({ "code": "TESTCODE", "credential": key.register(challenge, 0x45) });
+    break_it(&failing);
+    let (http, _) = post(&base, "/api/enroll/finish", body);
+    let sent = host.0.lock().unwrap().clone();
+    (http, found(&dir, &sent))
+}
+
+const ENROLL_STEPS: [&str; 4] = [
+    "queue_announcement",
+    "append_ledger",
+    "save_devices",
+    "clear_enroll_code",
+];
+
+#[test]
+fn a_stop_at_any_step_of_an_enrollment_hides_no_device() {
+    for step in ENROLL_STEPS.into_iter().chain(["drop_announcements"]) {
+        let (_, found) = enroll_with(&format!("stop-{step}"), |f| f.stop_at(step));
+        if found.devices > 0 {
+            assert_eq!(found.ledger, ["device_added"], "{step}");
+            assert!(found.added, "{step}");
+        }
+    }
+}
+
+#[test]
+fn a_failed_step_of_an_enrollment_enrolls_nobody_and_the_record_ends_true() {
+    for step in ENROLL_STEPS {
+        let (http, found) = enroll_with(&format!("fail-{step}"), |f| f.fail_next(step));
+        assert!(http >= 500, "{step}: {http}");
+        assert_eq!(found.devices, 0, "{step}");
+        match step {
+            "queue_announcement" | "append_ledger" => assert!(found.ledger.is_empty(), "{step}"),
+            _ => {
+                assert_eq!(found.ledger, ["device_added", "device_removed"], "{step}");
+                assert!(found.added && found.removed, "{step}");
+            }
+        }
+    }
+    let (http, found) = enroll_with("fail-nothing", |_| {});
+    assert_eq!((http, found.devices), (200, 1));
+    assert_eq!(found.ledger, ["device_added"]);
+    assert!(found.added && !found.removed);
+}
+
+/// Forget the one enrolled device over storage whose writes fail as
+/// `break_it` says.
+fn forget_with(name: &str, break_it: impl FnOnce(&Failing)) -> (Result<(), String>, Found) {
+    let dir = common::scratch(&format!("storage-forget-{name}"));
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/state-f5b2a08");
+    std::fs::copy(fixtures.join("devices.json"), dir.join("devices.json")).unwrap();
+    let devices = FileStorage::new(&dir).load_devices().unwrap();
+    let handle = devices[0].handle();
+    FileStorage::new(&dir).save_devices(&devices[..1]).unwrap();
+    let failing = Failing::default();
+    break_it(&failing);
+    let storage = Faulty {
+        inner: Box::new(FileStorage::new(&dir)),
+        failing,
+    };
+    let done = shoephone::store::forget_device(&storage, &handle, SystemTime::now());
+    (done.map(drop), found(&dir, &[]))
+}
+
+#[test]
+fn a_stop_or_a_failure_at_any_step_of_a_removal() {
+    for step in ["queue_announcement", "save_devices", "append_ledger"] {
+        let (done, found) = forget_with(&format!("stop-{step}"), |f| f.stop_at(step));
+        assert!(done.is_err(), "{step}");
+        // Gone only if the others will be told. A stop between the save and
+        // the line leaves a removal that is announced and not in the ledger.
+        if found.devices == 0 {
+            assert!(found.removed || step == "queue_announcement", "{step}");
+        }
+        assert!(found.ledger.is_empty(), "{step}");
+
+        let (done, found) = forget_with(&format!("fail-{step}"), |f| f.fail_next(step));
+        assert!(done.is_err(), "{step}");
+        // A queue or a ledger that cannot be written stops no removal.
+        assert_eq!(found.devices, usize::from(step == "save_devices"), "{step}");
+    }
+    let (done, found) = forget_with("fail-nothing", |_| {});
+    assert!(done.is_ok());
+    assert_eq!(found.devices, 0);
+    assert_eq!(found.ledger, ["device_removed"]);
+    assert!(found.removed);
 }
