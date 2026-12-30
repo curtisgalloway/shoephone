@@ -537,6 +537,15 @@ impl Attests {
             .is_some_and(|a| matches!(a.state, AttestState::Approved { .. }))
     }
 
+    /// When [`Attests::tick`] next has a request to time out.
+    pub fn next_deadline(&self, policy: &Policy) -> Option<SystemTime> {
+        self.all
+            .values()
+            .filter(|a| a.state == AttestState::Waiting)
+            .map(|a| a.created + policy.pending_ttl)
+            .min()
+    }
+
     /// Time out a waiting request past `pending_ttl` (counted as a decline,
     /// as of the moment it expired) and forget finished ones past
     /// [`RESULT_TTL`] or beyond [`MAX_FINISHED`].

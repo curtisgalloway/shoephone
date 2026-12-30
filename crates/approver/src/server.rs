@@ -1411,6 +1411,66 @@ impl Daemon {
         self.announce();
     }
 
+    /// When [`Daemon::tick`] next has something to do, for a host that
+    /// sleeps in between and must be woken for it. A time that has passed
+    /// means now. All of it:
+    ///
+    /// - a pending SSH request times out;
+    /// - a window with a Live Activity ends, when there is an APNs sender to
+    ///   end the activity with (a window with none ends by itself: every
+    ///   read of it looks at the time);
+    /// - a job times out, planning, waiting for the approver, approved and
+    ///   unclaimed, or claimed (the claim's end);
+    /// - an attestation waiting for the approver times out;
+    /// - a device change waits to be announced;
+    /// - a start recorded something whose push is still held.
+    ///
+    /// Nothing that is only retention: a finished job, a ceremony, a browser
+    /// session and an approved attestation are each dropped by the next
+    /// call that would see them.
+    pub fn next_deadline(&self) -> Option<SystemTime> {
+        let now = self.host.now();
+        let policy = self.config.policy();
+        let queued = self.storage.load_announcements();
+        let inner = self.inner.lock().expect("daemon lock");
+        let due = !inner.held.is_empty() || queued.is_ok_and(|q| !q.is_empty());
+        let saved = inner.grants.snapshot();
+        let ends = self.apns.as_ref().and_then(|_| {
+            inner
+                .activities
+                .keys()
+                .map(|id| {
+                    let open = saved.windows.iter().find(|w| w.id == *id);
+                    open.map_or(now, |w| w.scope.ends_at)
+                })
+                .min()
+        });
+        let pending = saved.pending.map(|p| p.created + policy.pending_ttl);
+        [
+            due.then_some(now),
+            pending,
+            ends,
+            inner.jobs.next_deadline(),
+            inner.attests.next_deadline(&policy),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    /// Everything [`Daemon::next_deadline`] names that is due, for a host
+    /// with no timer. More than [`Daemon::reap_expired`]: it times out jobs
+    /// and attestations too, which a server that is always running leaves to
+    /// the next request. Safe to run twice; an error means nothing was
+    /// saved.
+    pub fn tick(&self) -> Result<(), String> {
+        let (now, policy) = (self.host.now(), self.config.policy());
+        self.with(|inner| settle_lapsed(inner, now, &policy))
+            .map_err(|_| "the storage did not keep what expired".to_owned())?;
+        self.announce();
+        Ok(())
+    }
+
     /// Ledger and queue the removal of a device whose enrollment was
     /// recorded and then failed.
     fn record_removal(&self, inner: &mut Inner, name: &str, now: SystemTime) {

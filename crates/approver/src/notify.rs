@@ -20,6 +20,7 @@ use std::sync::Mutex;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use serde::{Deserialize, Serialize};
 
+#[cfg_attr(feature = "test-hooks", derive(serde::Serialize))]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NotifyConfig {
@@ -368,6 +369,7 @@ fn header(name: &str, value: impl Into<String>) -> (String, String) {
 /// payload is content-free, like the topic push; the app fetches what is
 /// pending when it opens. Delivery is best effort and the loop never
 /// depends on it.
+#[cfg_attr(feature = "test-hooks", derive(serde::Serialize))]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ApnsConfig {
