@@ -61,7 +61,7 @@ use crate::request_auth::{Keep, Verifier};
 use crate::scope::{self, Action, ApplyScope, BaselineStatus, Counts, RecipeScope, TrustScope};
 use crate::signin::{self, SealKey, Session, UsedSignin, ct_eq};
 use crate::storage::Storage;
-use crate::store::{self, Device, EnrollCode, LedgerEntry, TrustRecord};
+use crate::store::{self, Announcement, Device, EnrollCode, LedgerEntry, TrustRecord};
 use crate::text::{
     MAX_FAILURE_ERROR_CHARS, MAX_FAILURE_ERRORS, MAX_PATH_CHARS, commit_id, is_hostile_char,
     plain_ascii, readable, subject,
@@ -1358,6 +1358,33 @@ impl Daemon {
     pub fn reap_expired(&self) {
         // A failed commit is logged where it fails.
         let _ = self.with(|_| ());
+        self.announce();
+    }
+
+    /// Send the device changes that wait to be announced: those made at the
+    /// console, where there is nothing to send with. Here and not at start,
+    /// because a daemon is made before there is anything to send with. They
+    /// are dropped only after the sender has them, so a stop between the two
+    /// sends them again rather than not at all.
+    fn announce(&self) {
+        let waiting = match self.storage.load_announcements() {
+            Ok(waiting) if !waiting.is_empty() => waiting,
+            Ok(_) => return,
+            Err(e) => {
+                self.host.log(&format!("shoephoned: announcements: {e}"));
+                return;
+            }
+        };
+        let (targets, badge) = {
+            let mut inner = self.inner.lock().expect("daemon lock");
+            let now = self.host.now();
+            (push_targets(&inner), badge_count(&mut inner, now))
+        };
+        let pushes = waiting.iter().map(|&change| push_for_device(change));
+        self.dispatch_pushes(pushes.collect(), targets, badge);
+        if let Err(e) = self.storage.drop_announcements(waiting.len()) {
+            self.host.log(&format!("shoephoned: announcements: {e}"));
+        }
     }
 
     /// Like [`Daemon::with`], but for calls that must refuse rather than
@@ -1550,6 +1577,7 @@ impl Daemon {
             for p in &pushes {
                 for (t, kinds) in &targets {
                     if let Some(kinds) = kinds
+                        && !p.is_for_everyone()
                         && !kinds.iter().any(|k| k == p.kind())
                     {
                         continue;
@@ -1693,6 +1721,13 @@ fn reap_activities(inner: &mut Inner, now: SystemTime) -> Vec<ActivityToken> {
 /// audit trail (DESIGN.md, custody rule 6). The match is exhaustive on
 /// purpose, with no `_` arm: a new `Event` variant does not compile until
 /// someone decides what the phone is told about it.
+fn push_for_device(change: Announcement) -> Push {
+    match change {
+        Announcement::DeviceAdded => Push::DeviceAdded,
+        Announcement::DeviceRemoved => Push::DeviceRemoved,
+    }
+}
+
 fn push_for(event: &Event) -> Push {
     match event {
         Event::Requested { .. } => Push::RequestWaiting,
@@ -3470,6 +3505,22 @@ async fn enroll_finish(
             }
             return Err(Fail::internal(e));
         }
+        // Ledgered, then announced. A device the ledger does not show is
+        // not enrolled.
+        let change = Announcement::DeviceAdded;
+        let line = LedgerEntry::device_change(change, &ceremony.device_name, now);
+        if let Err(e) = d.storage.append_ledger(&[line]) {
+            d.host.log(&format!("shoephoned: ledger: {e}"));
+            inner.ledger_failed = Some(e);
+            if let Err(rollback) = d.storage.save_devices(&inner.devices) {
+                d.host.log(&format!(
+                    "shoephoned: enroll: failed to roll back the device list ({rollback}); the state directory now disagrees with `inner.devices` until the next successful save"
+                ));
+            }
+            return Err(Daemon::ledger_unavailable());
+        }
+        // The new device has no push token yet, so this goes to the others.
+        inner.held.push(push_for_device(change));
         inner.devices = devices;
         d.host.log(&format!("shoephoned: enrolled device {:?}", ceremony.device_name));
         Ok(Json(serde_json::json!({

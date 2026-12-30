@@ -260,16 +260,28 @@ impl FileStorage {
     /// own in-memory copy.
     pub fn forget_device(&self, handle: &str) -> Result<Option<usize>, String> {
         let devices = self.load_devices()?;
+        let Some(gone) = devices.iter().find(|d| d.handle() == handle) else {
+            return Ok(None);
+        };
         let kept: Vec<Device> = devices
             .iter()
             .filter(|d| d.handle() != handle)
             .cloned()
             .collect();
-        if kept.len() == devices.len() {
-            return Ok(None);
-        }
         let remaining = kept.len();
         self.save_devices(&kept)?;
+        // The removal stands whatever follows: a lost phone must go even
+        // with a disk that will take no ledger line. The others are told
+        // either way, by the daemon when it next runs.
+        let change = Announcement::DeviceRemoved;
+        let line = LedgerEntry::device_change(change, &gone.name, SystemTime::now());
+        let ledgered = self.append_ledger(&[line]);
+        let queued = self.queue_announcement(change);
+        ledgered.and(queued).map_err(|e| {
+            format!(
+                "the device was removed, but it could not be recorded or queued to be announced: {e}"
+            )
+        })?;
         Ok(Some(remaining))
     }
 

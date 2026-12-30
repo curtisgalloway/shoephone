@@ -361,6 +361,9 @@ fn forget(config: &Config, target: &str) -> Status {
     eprintln!(
         "shoephoned: windows the device already opened stay open until they end or are killed."
     );
+    if remaining > 0 {
+        eprintln!("shoephoned: the other devices are told when the daemon starts.");
+    }
     if remaining == 0 {
         // Recoverable, but only from this console, so say so plainly rather
         // than refusing: an operator removing a lost phone may have no other

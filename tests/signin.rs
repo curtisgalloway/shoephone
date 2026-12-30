@@ -34,6 +34,7 @@ use common::*;
 struct TestHost {
     ahead: AtomicU64,
     lines: Mutex<Vec<String>>,
+    pushes: Mutex<Vec<PushRequest>>,
 }
 
 impl Host for TestHost {
@@ -49,7 +50,9 @@ impl Host for TestHost {
         self.lines.lock().unwrap().push(line.to_owned());
     }
 
-    fn deliver(&self, _batch: Vec<PushRequest>) {}
+    fn deliver(&self, batch: Vec<PushRequest>) {
+        self.pushes.lock().unwrap().extend(batch);
+    }
 }
 
 fn unix() -> u64 {
@@ -59,13 +62,20 @@ fn unix() -> u64 {
         .as_secs()
 }
 
-fn build(config: &Config, host: &Arc<TestHost>) -> axum::Router {
+/// A throwaway APNs key, the one the push tests use.
+const P8: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg+oKoPfDu7DflZp9l\nfOKPyvzrLjlwKeVXUXXgQCY5nr2hRANCAAS5mnKOiUa2BySN8XGctQKpHZYocfQ/\nWsawjDiBH7HeZz2NDpnF/f3x2j2+VT0soQ250J0rZngMDhnfYg2YrC2H\n-----END PRIVATE KEY-----\n";
+
+fn daemon(config: &Config, host: &Arc<TestHost>) -> Arc<Daemon> {
     let secrets = Secrets {
         ca_key: std::fs::read_to_string(&config.ca_key).unwrap(),
-        apns_key: None,
+        apns_key: config.apns.is_some().then(|| P8.to_owned()),
     };
     let storage = Box::new(FileStorage::new(&config.state_dir));
-    Arc::new(Daemon::new(config.clone(), secrets, storage, host.clone()).unwrap()).router()
+    Arc::new(Daemon::new(config.clone(), secrets, storage, host.clone()).unwrap())
+}
+
+fn build(config: &Config, host: &Arc<TestHost>) -> axum::Router {
+    daemon(config, host).router()
 }
 
 /// A daemon over `config` on a port of its own.
@@ -1019,6 +1029,131 @@ async fn the_seal_key_is_private() {
     with_daemon(setup("key", true), |s, _| {
         let file = std::fs::metadata(s.dir.join("seal.key")).unwrap();
         assert_eq!((file.len(), file.permissions().mode() & 0o777), (32, 0o600));
+    })
+    .await;
+}
+
+/// A setup whose daemon pushes to the app.
+fn pushing(name: &str) -> Setup {
+    let mut s = setup(name, false);
+    s.config.apns = Some(shoephone::notify::ApnsConfig {
+        key_file: s.dir.join("apns.p8"),
+        key_id: "ABC123DEFG".into(),
+        team_id: "TEAM000000".into(),
+        topic: "example.app".into(),
+        sandbox: true,
+    });
+    s
+}
+
+/// Register `token` for one kind of push only.
+fn register(base: &str, device: &Device, token: &str) {
+    let body = json!({
+        "credential_id": device.id(),
+        "secret": device.secret,
+        "token": token,
+        "kinds": ["request_waiting"],
+    });
+    post(base, "/api/push/register", &Vec::new(), body).ok();
+}
+
+/// What was pushed since the last look, as (device token, text).
+fn pushed(host: &TestHost) -> Vec<(String, String)> {
+    std::mem::take(&mut *host.pushes.lock().unwrap())
+        .into_iter()
+        .map(|p| {
+            let token = p.url.rsplit('/').next().unwrap().to_owned();
+            let body: Value = serde_json::from_slice(&p.body).unwrap();
+            let text = body["aps"]["alert"]["body"].as_str().unwrap().to_owned();
+            (token, text)
+        })
+        .collect()
+}
+
+fn push(token: &str, text: &str) -> (String, String) {
+    (token.to_owned(), text.to_owned())
+}
+
+#[tokio::test]
+async fn enrolling_tells_every_other_device() {
+    with_daemon(pushing("added"), |s, base| {
+        let first = enroll(&s.dir, &base, "first");
+        register(&base, &first, "aa");
+        pushed(&s.host);
+        let second = enroll(&s.dir, &base, "second");
+        // Though it asked for waiting requests only.
+        let told = push("aa", "An approver device was added.");
+        assert_eq!(pushed(&s.host), [told]);
+        register(&base, &second, "bb");
+        enroll(&s.dir, &base, "third");
+        let mut told: Vec<_> = pushed(&s.host).into_iter().map(|p| p.0).collect();
+        told.sort();
+        assert_eq!(told, ["aa", "bb"]);
+        let added: Vec<Value> = s
+            .ledger()
+            .into_iter()
+            .filter(|l| l["kind"] == "device_added")
+            .map(|l| l["host"].clone())
+            .collect();
+        assert_eq!(added, ["first", "second", "third"]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn forgetting_at_the_console_is_announced_at_the_next_start() {
+    let s = pushing("removed");
+    let base = serve(&s.config, &s.host).await;
+    let s = blocking(move || {
+        let kept = enroll(&s.dir, &base, "kept");
+        register(&base, &kept, "aa");
+        let lost = enroll(&s.dir, &base, "lost");
+        register(&base, &lost, "bb");
+        pushed(&s.host);
+        s
+    })
+    .await;
+    let store = Store::new(&s.dir);
+    let devices = store.load_devices().unwrap();
+    let handle = devices.iter().find(|d| d.name == "lost").unwrap().handle();
+    store.forget_device(&handle).unwrap().unwrap();
+    let line = s.ledger().pop().unwrap();
+    assert_eq!(
+        (&line["kind"], &line["host"]),
+        (&json!("device_removed"), &json!("lost"))
+    );
+
+    // A daemon that stops before it has anything to send with loses nothing.
+    drop(daemon(&s.config, &s.host));
+    assert!(pushed(&s.host).is_empty());
+    assert_eq!(store.load_announcements().unwrap().len(), 1);
+
+    let next = daemon(&s.config, &s.host);
+    next.reap_expired();
+    let told = push("aa", "An approver device was removed.");
+    assert_eq!(pushed(&s.host), [told]);
+    next.reap_expired();
+    daemon(&s.config, &s.host).reap_expired();
+    assert!(pushed(&s.host).is_empty(), "once only");
+    assert!(store.load_announcements().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_device_the_ledger_cannot_show_is_not_enrolled() {
+    with_daemon(setup("no-ledger", false), |s, base| {
+        open_enrollment(&s.dir, "phone");
+        let none = Headers::new();
+        let ccr = post(&base, "/api/enroll/start", &none, json!({ "code": CODE })).ok();
+        let key = SoftKey::new("localhost", "http://localhost");
+        let challenge = ccr["publicKey"]["challenge"].as_str().unwrap();
+        let body = json!({ "code": CODE, "credential": key.register(challenge, 0x45) });
+        let ledger = s.dir.join("ledger.jsonl");
+        let _ = std::fs::remove_file(&ledger);
+        std::fs::create_dir(&ledger).unwrap();
+        let got = post(&base, "/api/enroll/finish", &none, body);
+        assert_eq!(got.refusal(), refusal(503, "ledger_unavailable"));
+        assert!(Store::new(&s.dir).load_devices().unwrap().is_empty());
+        std::fs::remove_dir(&ledger).unwrap();
     })
     .await;
 }
