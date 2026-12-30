@@ -2567,6 +2567,34 @@ mod tests {
         assert_eq!(r.jobs.next_deadline(), None);
     }
 
+    /// What a host that sleeps until the deadline relies on: a tick at that
+    /// very moment leaves none that is due.
+    #[test]
+    fn a_tick_at_the_deadline_leaves_no_deadline_due() {
+        for stage in 0..5 {
+            let mut r = Rig::new();
+            r.request(t(0), 1, apply_kind()).unwrap();
+            if stage > 0 {
+                r.jobs.poll(t(1), &mut r.gate, "runner-a").unwrap();
+            }
+            if stage > 1 {
+                r.submit(t(2), 1, apply_scope()).unwrap();
+            }
+            if stage > 2 {
+                let nonce = r.nonce(1);
+                r.approve(t(3), 1, &nonce, &apply_scope()).unwrap();
+            }
+            if stage > 3 {
+                r.jobs.claim(t(4), "runner-a", 1).unwrap();
+            }
+            let due = r.jobs.next_deadline().expect("a job in progress");
+            let policy = r.policy.clone();
+            r.jobs.tick(due, &mut r.gate, &policy);
+            let next = r.jobs.next_deadline();
+            assert!(next.is_none_or(|n| n > due), "stage {stage}: {next:?}");
+        }
+    }
+
     #[test]
     fn claimed_job_lapses_to_outcome_unknown_after_claim_ttl() {
         let mut r = Rig::new();

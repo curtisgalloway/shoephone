@@ -307,6 +307,8 @@ pub struct Enrolled {
     pub key: SoftKey,
     /// The user handle the daemon gave the device, base64url.
     pub user_handle: String,
+    /// The device's own secret, as the app keeps it.
+    pub secret: String,
 }
 
 /// Enrolls a fresh software key with the daemon at `base`, whose state
@@ -342,7 +344,12 @@ pub fn enroll(dir: &Path, base: &str, device_name: &str) -> Enrolled {
         json!({ "code": ENROLL_CODE, "credential": credential }),
     );
     assert_eq!(http, 200, "{done}");
-    Enrolled { key, user_handle }
+    let secret = done["push_secret"].as_str().unwrap().to_owned();
+    Enrolled {
+        key,
+        user_handle,
+        secret,
+    }
 }
 
 impl Enrolled {

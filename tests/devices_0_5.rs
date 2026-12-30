@@ -212,6 +212,7 @@ async fn approves(name: &str, record: usize, mut expected: Value) {
                 origin: "http://localhost".into(),
             },
             user_handle: URL_SAFE_NO_PAD.encode([7; 16]),
+            secret: String::new(),
         };
         let filed: Value = ureq::post(format!("{base}/api/request"))
             .send_json(json!({

@@ -1470,13 +1470,19 @@ impl Daemon {
     /// Everything [`Daemon::next_deadline`] names that is due, for a host
     /// with no timer. More than [`Daemon::reap_expired`]: it times out jobs
     /// and attestations too, which a server that is always running leaves to
-    /// the next request. Safe to run twice; an error means nothing was
-    /// saved.
+    /// the next request. Safe to run twice.
+    ///
+    /// An error means something that was due may still be: nothing was saved,
+    /// or what was sent could not be taken off the queue. After a tick with
+    /// no error the next deadline is later than now, so a host that sets an
+    /// alarm for it is not woken again at once.
     pub fn tick(&self) -> Result<(), String> {
         let (now, policy) = (self.host.now(), self.config.policy());
         self.with(|inner| settle_lapsed(inner, now, &policy))
             .map_err(|_| "the storage did not keep what expired".to_owned())?;
-        self.announce();
+        if !self.announce() {
+            return Err("what was announced could not be taken off the queue".to_owned());
+        }
         Ok(())
     }
 
@@ -1499,8 +1505,9 @@ impl Daemon {
     /// there is nothing to send with. Not at start, because a daemon is made
     /// before there is anything to send with. They
     /// are dropped only after the sender has them, so a stop between the two
-    /// sends them again rather than not at all.
-    fn announce(&self) {
+    /// sends them again rather than not at all. False when the queue kept
+    /// what should be gone from it.
+    fn announce(&self) -> bool {
         // One run at a time, from the load to the drop: a second one would
         // find the first one's alerts not yet with the sender and drop them.
         // The daemon's own lock is not held while sending.
@@ -1511,12 +1518,13 @@ impl Daemon {
                 if !self.queue_error_logged.swap(true, Ordering::Relaxed) {
                     self.host.log(&format!("shoephoned: announcements: {e}"));
                 }
-                return;
+                // Nothing is due from a queue that cannot be read.
+                return true;
             }
         };
         let sent: Vec<u64> = waiting.iter().map(|q| q.id).collect();
         if sent.is_empty() {
-            return;
+            return true;
         }
         waiting.retain(|q| announced.insert(q.id));
         let (targets, badge) = {
@@ -1527,11 +1535,13 @@ impl Daemon {
         let pushes = waiting.iter().map(|q| push_for_device(q.change));
         self.dispatch_pushes(pushes.collect(), targets, badge);
         // All of them, so that one a drop failed for is tried again.
-        if let Err(e) = self.storage.drop_announcements(&sent)
+        let dropped = self.storage.drop_announcements(&sent);
+        if let Err(e) = &dropped
             && !waiting.is_empty()
         {
             self.host.log(&format!("shoephoned: announcements: {e}"));
         }
+        dropped.is_ok()
     }
 
     /// Like [`Daemon::with`], but for calls that must refuse rather than

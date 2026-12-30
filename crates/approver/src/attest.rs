@@ -624,6 +624,16 @@ mod tests {
         ["board".to_owned()].into()
     }
 
+    /// As for jobs: a tick at the deadline leaves none that is due.
+    #[test]
+    fn a_tick_at_the_deadline_leaves_no_deadline_due() {
+        let (mut a, mut gate, p) = (Attests::new(), Gate::new(), Policy::default());
+        file(&mut a, &mut gate, &p, 1, t(0)).unwrap();
+        let due = a.next_deadline(&p).expect("one waiting");
+        a.tick(due, &mut gate, &p);
+        assert_eq!(a.next_deadline(&p), None);
+    }
+
     fn file(
         a: &mut Attests,
         gate: &mut Gate,
