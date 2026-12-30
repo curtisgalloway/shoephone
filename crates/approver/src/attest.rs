@@ -21,11 +21,17 @@
 //! and it counts against the rate cap like any other request. A decline or
 //! a timeout costs the usual cooldown.
 
-use crate::host::{Duration, SystemTime};
+use crate::host::{Duration, SystemTime, UNIX_EPOCH};
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
 use crate::gate::{Gate, Occupant};
-use crate::grant::{Entropy, Policy, Refusal, constant_time_eq, hex_nonce, match_code, printable};
+use crate::grant::{
+    Entropy, LedgerFacts, Policy, Refusal, constant_time_eq, hex_nonce, match_code, printable,
+};
+use crate::job::Dropped;
 use crate::scope::{challenge_of, clean, slug};
 
 /// The first line of every attest statement.
@@ -42,7 +48,7 @@ pub const RESULT_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_FINISHED: usize = 32;
 
 /// The statement an approver signs, minus the daemon's nonce.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttestScope {
     /// The configured service the statement is for.
     pub service: String,
@@ -124,7 +130,7 @@ impl AttestScope {
 }
 
 /// Where an attest request stands.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AttestState {
     /// Shown to the approver; holds the gate's slot.
     Waiting,
@@ -150,7 +156,7 @@ impl AttestState {
 }
 
 /// One attest request.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Attest {
     pub id: u64,
     pub scope: AttestScope,
@@ -193,17 +199,166 @@ pub enum AttestEvent {
     },
 }
 
+/// Every attest request in the form that outlives the process, each as a
+/// value of its own, so that one that cannot be read is dropped without the
+/// others.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AttestsSnapshot {
+    #[serde(default)]
+    pub attests: Vec<Value>,
+    /// The latest time the instance had seen.
+    #[serde(default = "epoch")]
+    pub high_water: SystemTime,
+}
+
+fn epoch() -> SystemTime {
+    UNIX_EPOCH
+}
+
+impl Default for AttestsSnapshot {
+    fn default() -> Self {
+        AttestsSnapshot {
+            attests: Vec::new(),
+            high_water: UNIX_EPOCH,
+        }
+    }
+}
+
+impl AttestsSnapshot {
+    /// Whether `other` holds the same requests. The high-water mark moves on
+    /// every call and is not by itself a reason to write.
+    pub fn same_state(&self, other: &AttestsSnapshot) -> bool {
+        self.attests == other.attests
+    }
+
+    /// The ids [`Attests::restore`] asks the ledger about.
+    pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.attests.iter().filter_map(|a| a.get("id")?.as_u64())
+    }
+}
+
+/// Whether the ledger shows what `a`'s state claims.
+fn backed(a: &Attest, ledger: &LedgerFacts) -> bool {
+    let filed = ledger.attest_requested.get(&a.id) == Some(&a.scope.service);
+    let approved = ledger.attest_approved.contains(&a.id);
+    match a.state {
+        AttestState::Waiting => filed && !approved && !ledger.attest_ended.contains(&a.id),
+        AttestState::Approved { .. } => filed && approved,
+        AttestState::Declined | AttestState::TimedOut => true,
+    }
+}
+
 /// Every attest request the daemon remembers: at most one waiting, and the
 /// finished ones for [`RESULT_TTL`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Attests {
     all: BTreeMap<u64, Attest>,
     events: Vec<AttestEvent>,
+    /// The latest time seen. Every `now` is raised to it, as
+    /// [`crate::job::Jobs`] does, so a clock that steps backward cannot
+    /// lengthen a request's life.
+    high_water: SystemTime,
+}
+
+impl Default for Attests {
+    fn default() -> Self {
+        Attests {
+            all: BTreeMap::new(),
+            events: Vec::new(),
+            high_water: UNIX_EPOCH,
+        }
+    }
 }
 
 impl Attests {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// What [`Attests::restore`] needs to bring the requests back.
+    pub fn snapshot(&self) -> AttestsSnapshot {
+        AttestsSnapshot {
+            attests: self
+                .all
+                .values()
+                // Nothing in a request fails to serialize; a null is
+                // dropped at the next start.
+                .map(|a| serde_json::to_value(a).unwrap_or_default())
+                .collect(),
+            high_water: self.high_water,
+        }
+    }
+
+    /// Take up where a snapshot left off, keeping only what the audit ledger
+    /// stands behind: a waiting request was filed for its service and has no
+    /// verdict, an approved one was filed and approved. A declined or timed
+    /// out one hands out nothing and needs no line. Call it once, on a fresh
+    /// instance. It returns what it left out.
+    pub fn restore(&mut self, snapshot: AttestsSnapshot, ledger: &LedgerFacts) -> Vec<Dropped> {
+        self.high_water = self.high_water.max(snapshot.high_water);
+        let mut dropped = Vec::new();
+        for value in snapshot.attests {
+            let id = value.get("id").and_then(Value::as_u64);
+            let why = match serde_json::from_value::<Attest>(value) {
+                Err(_) => "it cannot be read",
+                Ok(a) if self.all.contains_key(&a.id) => "its id is saved twice",
+                Ok(a) if !a.scope.is_well_formed() => "its statement cannot be signed",
+                Ok(a) if !backed(&a, ledger) => "the ledger does not back it",
+                Ok(a) => {
+                    self.all.insert(a.id, a);
+                    continue;
+                }
+            };
+            dropped.push(Dropped {
+                what: "attest request",
+                id,
+                why,
+            });
+        }
+        dropped
+    }
+
+    /// Drop the requests for a service the configuration no longer names.
+    pub fn keep_services(&mut self, services: &BTreeSet<String>) -> Vec<Dropped> {
+        self.drop_unless("its service is no longer configured", |a| {
+            services.contains(&a.scope.service)
+        })
+    }
+
+    /// Drop the approved requests that `stands` does not hold for.
+    pub fn drop_approvals(&mut self, stands: impl Fn(u64) -> bool) -> Vec<Dropped> {
+        self.drop_unless("the device that approved it is not enrolled", |a| {
+            !matches!(a.state, AttestState::Approved { .. }) || stands(a.id)
+        })
+    }
+
+    /// [`Jobs::drop_unslotted`](crate::job::Jobs::drop_unslotted) for a
+    /// waiting request.
+    pub fn drop_unslotted(&mut self, holder: Option<Occupant>) -> Vec<Dropped> {
+        self.drop_unless("it does not hold the slot it waits in", |a| {
+            a.state != AttestState::Waiting || holder == Some(Occupant::Attest(a.id))
+        })
+    }
+
+    fn drop_unless(&mut self, why: &'static str, keep: impl Fn(&Attest) -> bool) -> Vec<Dropped> {
+        let mut dropped = Vec::new();
+        self.all.retain(|&id, a| {
+            let kept = keep(a);
+            if !kept {
+                dropped.push(Dropped {
+                    what: "attest request",
+                    id: Some(id),
+                    why,
+                });
+            }
+            kept
+        });
+        dropped
+    }
+
+    /// The ids of the requests held.
+    pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.all.keys().copied()
     }
 
     /// File a request under `id` (the daemon's shared id counter; the caller
@@ -224,7 +379,7 @@ impl Attests {
         reason: &str,
         context: Option<String>,
     ) -> Result<Attest, Refusal> {
-        self.tick(now, gate, policy);
+        let now = self.tick(now, gate, policy);
         if !services.contains(&scope.service) {
             return Err(Refusal::UnknownService);
         }
@@ -297,7 +452,7 @@ impl Attests {
         assertion: serde_json::Value,
         device: &str,
     ) -> Result<(), Refusal> {
-        self.tick(now, gate, policy);
+        let now = self.tick(now, gate, policy);
         let a = self
             .all
             .get_mut(&id)
@@ -332,7 +487,7 @@ impl Attests {
         policy: &Policy,
         id: u64,
     ) -> Result<(), Refusal> {
-        self.tick(now, gate, policy);
+        let now = self.tick(now, gate, policy);
         let a = self
             .all
             .get_mut(&id)
@@ -363,10 +518,21 @@ impl Attests {
             .is_some_and(|a| a.state == AttestState::Waiting)
     }
 
+    /// Whether `id` is approved and still held for its requester.
+    pub fn is_approved(&self, id: u64) -> bool {
+        self.all
+            .get(&id)
+            .is_some_and(|a| matches!(a.state, AttestState::Approved { .. }))
+    }
+
     /// Time out a waiting request past `pending_ttl` (counted as a decline,
     /// as of the moment it expired) and forget finished ones past
     /// [`RESULT_TTL`] or beyond [`MAX_FINISHED`].
-    pub fn tick(&mut self, now: SystemTime, gate: &mut Gate, policy: &Policy) {
+    /// Returns the time it acted as of, which is never earlier than one it
+    /// has seen.
+    pub fn tick(&mut self, now: SystemTime, gate: &mut Gate, policy: &Policy) -> SystemTime {
+        let now = now.max(self.high_water);
+        self.high_water = now;
         for a in self.all.values_mut() {
             let expiry = a.created + policy.pending_ttl;
             if a.state == AttestState::Waiting && expiry <= now {
@@ -394,6 +560,7 @@ impl Attests {
                 self.all.remove(id);
             }
         }
+        now
     }
 
     /// The events since the last call, oldest first.
@@ -655,5 +822,129 @@ mod tests {
                 .is_some()
         );
         assert!(a.get(t(1) + RESULT_TTL, &mut gate, &p, 1).is_none());
+    }
+
+    mod restore {
+        use super::*;
+
+        fn facts(events: &[AttestEvent]) -> LedgerFacts {
+            let mut facts = LedgerFacts::default();
+            for event in events {
+                facts.record(&crate::store::LedgerEntry::from(event));
+            }
+            facts
+        }
+
+        /// A request under id 7, approved or still waiting.
+        fn filed(approve: bool) -> (Attests, Vec<AttestEvent>) {
+            let (mut attests, mut gate, policy) = (Attests::new(), Gate::new(), Policy::default());
+            let services = BTreeSet::from(["board".to_owned()]);
+            let scope = AttestScope {
+                service: "board".into(),
+                fields: vec![("action".into(), "delete".into())],
+                service_nonce: "0123456789abcdef".into(),
+            };
+            let a = attests
+                .request(
+                    t(0),
+                    &mut gate,
+                    &policy,
+                    &mut Counter(0),
+                    &services,
+                    7,
+                    scope,
+                    "laptop",
+                    "tidy up",
+                    None,
+                )
+                .unwrap();
+            if approve {
+                attests
+                    .approve(
+                        t(1),
+                        &mut gate,
+                        &policy,
+                        7,
+                        &a.nonce,
+                        &a.scope,
+                        serde_json::json!({ "id": "x" }),
+                        "phone",
+                    )
+                    .unwrap();
+            }
+            let events = attests.take_events();
+            (attests, events)
+        }
+
+        fn restored(before: &Attests, facts: &LedgerFacts) -> (Attests, Vec<Dropped>) {
+            let text = serde_json::to_string(&before.snapshot()).unwrap();
+            let mut after = Attests::new();
+            let dropped = after.restore(serde_json::from_str(&text).unwrap(), facts);
+            (after, dropped)
+        }
+
+        fn held(a: &Attests) -> Option<&Attest> {
+            a.all.get(&7)
+        }
+
+        /// A clock set back across a restart reads as the latest time seen.
+        #[test]
+        fn a_clock_set_back_reads_as_the_latest_time_seen() {
+            let (mut before, events) = filed(false);
+            let (mut gate, policy) = (Gate::new(), Policy::default());
+            before.tick(t(200), &mut gate, &policy);
+            let (mut after, _) = restored(&before, &facts(&events));
+            let nonce = held(&after).unwrap().nonce.clone();
+            let scope = held(&after).unwrap().scope.clone();
+            after
+                .approve(
+                    t(10),
+                    &mut gate,
+                    &policy,
+                    7,
+                    &nonce,
+                    &scope,
+                    serde_json::json!({ "id": "x" }),
+                    "phone",
+                )
+                .unwrap();
+            assert_eq!(held(&after).unwrap().ended, Some(t(200)));
+        }
+
+        #[test]
+        fn waiting() {
+            let (before, events) = filed(false);
+            let (after, dropped) = restored(&before, &facts(&events));
+            assert_eq!(dropped, []);
+            assert_eq!(held(&after), held(&before));
+
+            let mut verdict = facts(&events);
+            verdict.attest_approved.insert(7);
+            let mut ended = facts(&events);
+            ended.attest_ended.insert(7);
+            for wrong in [LedgerFacts::default(), verdict, ended] {
+                let (after, dropped) = restored(&before, &wrong);
+                assert_eq!(dropped.len(), 1, "{wrong:?}");
+                assert_eq!(held(&after), None);
+            }
+        }
+
+        #[test]
+        fn approved() {
+            let (before, events) = filed(true);
+            let (after, dropped) = restored(&before, &facts(&events));
+            assert_eq!(dropped, []);
+            assert_eq!(held(&after), held(&before));
+
+            let mut unapproved = facts(&events);
+            unapproved.attest_approved.clear();
+            let mut unfiled = facts(&events);
+            unfiled.attest_requested.clear();
+            for wrong in [unapproved, unfiled] {
+                let (after, dropped) = restored(&before, &wrong);
+                assert_eq!(dropped.len(), 1, "{wrong:?}");
+                assert_eq!(held(&after), None);
+            }
+        }
     }
 }

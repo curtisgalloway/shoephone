@@ -11,6 +11,17 @@ use std::collections::BTreeSet;
 use crate::grant::LedgerFacts;
 use crate::store::{Device, EnrollCode, LedgerEntry, TrustRecord};
 
+/// `name` if it is one a blob may have: 1 to 64 of `a-z`, `0-9` and `-`, so
+/// that no store can be led outside its own place by one.
+pub fn blob_name(name: &str) -> Result<&str, String> {
+    let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+    if (1..=64).contains(&name.len()) && name.bytes().all(plain) {
+        Ok(name)
+    } else {
+        Err("that is not a blob name".to_owned())
+    }
+}
+
 /// The daemon's storage.
 pub trait Storage: Send + Sync {
     /// The saved state as [`Storage::save_state`] wrote it, or `None` when
@@ -59,6 +70,22 @@ pub trait Storage: Send + Sync {
         &self,
         f: &mut dyn FnMut(&mut Vec<TrustRecord>) -> Result<(), String>,
     ) -> Result<(), String>;
+
+    /// Keep `bytes` under `name`, replacing what was there. A blob is one
+    /// large item (a trust job's archive, a display text) kept outside the
+    /// state, and as private as the state. A name that [`blob_name`] refuses
+    /// is an error.
+    fn save_blob(&self, name: &str, bytes: &[u8]) -> Result<(), String>;
+
+    /// The blob, or `None` when there is none of that name.
+    fn load_blob(&self, name: &str) -> Result<Option<Vec<u8>>, String>;
+
+    /// Remove a blob. Absent already is success.
+    fn remove_blob(&self, name: &str) -> Result<(), String>;
+
+    /// Every blob held. A store may clear away here what an interrupted
+    /// write left behind.
+    fn blob_names(&self) -> Result<Vec<String>, String>;
 
     fn load_enroll_code(&self) -> Result<Option<EnrollCode>, String>;
 

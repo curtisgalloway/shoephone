@@ -271,11 +271,16 @@ journalctl -u shoephoned -f
 `init-ca` writes the key at mode 0600 and never overwrites one. The
 [systemd unit](contrib/systemd/shoephoned.service) runs as root but drops all
 capabilities, keeps the filesystem read-only outside the state directory,
-and filters system calls. A restart keeps enrolled devices, open windows, a
-pending request and any cooldown; it drops Terraform and recipe jobs in
-progress, and the recipe catalogs runners sent it (it asks for those
-again). To
-close a window, use `shoephone disavow <host>`: stopping the daemon does not.
+and filters system calls. A restart keeps enrolled devices, open windows,
+pending requests, Terraform and recipe jobs, attest requests, approvals in
+progress and any cooldown. A job or request is dropped if the audit ledger
+does not back it, if its project or recipe has moved to another runner, or if
+the device that approved it has been removed. To close a window, use
+`shoephone disavow <host>`: stopping the daemon does not.
+
+Saved jobs hold recipe parameters and Terraform variables, in `state.json`
+and `blobs/` under the state directory; keep both as private as the CA key.
+If you go back to a release that did not save jobs, delete `blobs/` by hand.
 
 ### 4. Put TLS in front
 
@@ -310,7 +315,8 @@ default every enrolled device is notified when a window opens or is killed,
 so an approval on one shows up on the others.
 
 `shoephoned devices` lists enrolled devices; `shoephoned forget --id
-<handle>` removes one.
+<handle>` removes one. Windows the device already opened stay open until they
+end or are killed.
 
 ### 6. Trust the CA on each host
 

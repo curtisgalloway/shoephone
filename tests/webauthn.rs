@@ -28,6 +28,7 @@ use shoephone::api::{
 };
 use shoephone::ca::{UserCa, UserCaFiles as _};
 use shoephone::client::Client;
+use shoephone::config::RecipeConfig;
 use shoephone::config::{AttestServiceConfig, Config, PolicyConfig};
 use shoephone::server::Daemon;
 use shoephone::session::Session;
@@ -350,12 +351,7 @@ async fn start_with(dir: &Path, policy: PolicyConfig) -> (Client, Arc<Daemon>) {
         .into(),
         recipes: Default::default(),
     };
-    let daemon = Arc::new(shoephone::native::daemon(config).unwrap());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let app = daemon.clone().router();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (Client::new(&format!("http://{addr}")), daemon)
+    common::start_config(config).await
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -652,7 +648,7 @@ async fn an_assertion_over_the_wrong_origin_is_rejected() {
         "a failed ceremony must not consume the request"
     );
 
-    // A fresh ceremony (the failed finish already consumed the first one)
+    // A ceremony started again (the failed finish left the first one open)
     // with a correctly signed assertion succeeds.
     let resp = agent
         .post(format!("{base}/api/approve/start"))
@@ -739,7 +735,7 @@ async fn an_assertion_cannot_be_replayed() {
     assert_eq!(body["approved"], reply.id);
 
     // Replaying the identical finish body: the ceremony state was consumed
-    // by the first call, win or lose.
+    // by the call whose assertion verified.
     let resp = agent
         .post(format!("{base}/api/approve/finish"))
         .send_json(finish_body)
@@ -873,7 +869,7 @@ async fn a_regressing_counter_is_rejected() {
         .unwrap();
     expect_error(resp, 403, "assertion_rejected");
 
-    // The failed finish consumed that ceremony; start a fresh one and sign
+    // Start again (the failed finish used nothing up) and sign
     // with a counter that moves forward from the stored high-water mark.
     let resp = agent
         .post(format!("{base}/api/approve/start"))
@@ -1064,12 +1060,13 @@ fn trust_for_apply(dir: &std::path::Path, project: &str) {
         project: project.into(),
         digest: hex64('1'),
         schema: hex64('2'),
-        job: 1,
+        job: common::SEEDED_JOB,
         at: 1,
     };
     shoephone::store::Store::new(dir)
         .save_trusted(&[record])
         .unwrap();
+    common::ledger_trust(dir, project, common::SEEDED_JOB);
 }
 
 /// A well-formed apply scope for `project` and the display that backs it.
@@ -1544,4 +1541,228 @@ async fn attest_returns_an_assertion_a_service_can_verify_itself() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------
+// A forgotten device's approvals do not survive a restart.
+// ---------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+enum Approved {
+    Recipe,
+    Apply,
+    Attest,
+}
+
+/// Which devices are enrolled, and which one `forget` removes before the
+/// daemon starts again. The first one always approves.
+#[derive(Debug, Clone, Copy)]
+enum Forgotten {
+    OnlyOne,
+    ApproverOfTwo,
+    OtherOne,
+}
+
+/// A daemon that serves the recipe `sweep`, the project `net` and the
+/// attest service `board`.
+fn forget_config(dir: &Path, runner: &ssh_key::PrivateKey) -> Config {
+    let mut config = common::test_config(
+        dir,
+        &dir.join("user_ca"),
+        None,
+        &[("net", "r1")],
+        &[("r1", runner)],
+    );
+    config.recipes.insert(
+        "sweep".into(),
+        RecipeConfig {
+            runner: "r1".into(),
+            parallel: false,
+        },
+    );
+    config.attest.insert(
+        "board".into(),
+        AttestServiceConfig {
+            description: "Board admin action".into(),
+        },
+    );
+    config
+}
+
+/// File a recipe run and submit its scope as the runner does.
+async fn waiting_recipe(base: &str, runner: &ssh_key::PrivateKey) -> u64 {
+    let (base, key) = (base.to_owned(), runner.clone());
+    blocking(move || {
+        let post = |path: &str, body: serde_json::Value, job| {
+            let reply = common::runner_post(&base, &key, "r1", path, &body, job);
+            assert_eq!(reply.http, 200, "{}", String::from_utf8_lossy(&reply.body));
+            reply.body
+        };
+        let entry = json!({
+            "name": "sweep", "description": "Sweep the floor",
+            "definition": hex64('d'), "timeout_minutes": 2, "params": [],
+        });
+        post("/api/runner/recipes", json!({ "recipes": [entry] }), None);
+        let filed: serde_json::Value = test_agent()
+            .post(format!("{base}/api/run"))
+            .send_json(json!({ "recipe": "sweep", "reason": "forget test" }))
+            .map(expect_ok)
+            .unwrap();
+        let id = filed["id"].as_u64().unwrap();
+        post("/api/runner/poll", json!({}), None);
+        let args: Vec<String> = Vec::new();
+        let scope = json!({
+            "kind": "recipe", "recipe": "sweep", "definition": hex64('d'),
+            "args": shoephone::scope::args_digest(&args), "tree": null,
+            "runner_nonce": hex64('e'),
+        });
+        let display = json!({
+            "recipe": { "description": "Sweep the floor", "args": args, "secrets": [] },
+        });
+        let body = json!({ "id": id, "scope": scope, "display": display });
+        post("/api/runner/submit", body, Some(id));
+        id
+    })
+    .await
+}
+
+/// Approve a request of `kind`, stop, forget a device, start again.
+/// Returns whether the approval can still be collected.
+async fn collectable_after_forget(kind: Approved, forgotten: Forgotten) -> bool {
+    let dir = scratch(&format!("forget-{kind:?}-{forgotten:?}"));
+    let runner = common::runner_key();
+    UserCa::generate("test CA")
+        .unwrap()
+        .write_openssh_file(&dir.join("user_ca"))
+        .unwrap();
+    let (client, _daemon) = common::start_config(forget_config(&dir, &runner)).await;
+    trust_for_apply(&dir, "net");
+    let client = Arc::new(client);
+    let base = client.base().to_owned();
+    let agent = test_agent();
+    let (mut key, user, _) = enroll(&dir, &base, &agent, "approver");
+    if !matches!(forgotten, Forgotten::OnlyOne) {
+        enroll(&dir, &base, &agent, "other");
+    }
+
+    let id = match kind {
+        Approved::Recipe => waiting_recipe(&base, &runner).await,
+        Approved::Apply => waiting_apply(&client, &runner).await.0,
+        Approved::Attest => {
+            let filed: serde_json::Value = expect_ok(
+                agent
+                    .post(format!("{base}/api/attest"))
+                    .send_json(json!({
+                        "service": "board",
+                        "fields": [{ "key": "action", "value": "delete" }],
+                        "service_nonce": "0123456789abcdef",
+                        "reason": "forget test",
+                    }))
+                    .unwrap(),
+            );
+            filed["id"].as_u64().unwrap()
+        }
+    };
+    let rcr: RequestChallengeResponse = expect_ok(
+        agent
+            .post(format!("{base}/api/approve/start"))
+            .send_json(json!({ "id": id }))
+            .unwrap(),
+    );
+    let challenge = b64url(rcr.public_key.challenge.as_slice());
+    let assertion = key.assert(&challenge, 0x05, &user);
+    let _: serde_json::Value = expect_ok(
+        agent
+            .post(format!("{base}/api/approve/finish"))
+            .send_json(json!({ "id": id, "credential": assertion }))
+            .unwrap(),
+    );
+
+    let store = Store::new(&dir);
+    let gone = match forgotten {
+        Forgotten::OtherOne => "other",
+        _ => "approver",
+    };
+    let handle = store.match_devices(gone).unwrap()[0].handle();
+    store.forget_device(&handle).unwrap().unwrap();
+
+    let path = match kind {
+        Approved::Attest => format!("/api/attest/{id}"),
+        _ => format!("/api/job/{id}"),
+    };
+    let mut found = Vec::new();
+    // Twice: what the first start drops, the second cannot bring back.
+    for _ in 0..2 {
+        let (client, _daemon) = common::start_config(forget_config(&dir, &runner)).await;
+        let mut reply = agent
+            .get(format!("{}{path}", client.base()))
+            .call()
+            .unwrap();
+        // A job that is gone is a 404; an attest request answers `gone`.
+        let held = match kind {
+            Approved::Attest => {
+                let body: serde_json::Value = expect_ok(reply);
+                body["state"] == "approved"
+            }
+            _ => {
+                let status = reply.status().as_u16();
+                assert!(status == 200 || status == 404, "{status}");
+                let _ = reply.body_mut().read_to_vec();
+                status == 200
+            }
+        };
+        found.push(held);
+        // Dropped from the file too, and not only from what was answered.
+        // An attest request is under `attests`, a job under `jobs`.
+        if found == [false] {
+            let state = std::fs::read_to_string(dir.join("state.json")).unwrap();
+            let state: serde_json::Value = serde_json::from_str(&state).unwrap();
+            let (list, held) = match kind {
+                Approved::Attest => ("attests", &state["attests"]["attests"]),
+                _ => ("jobs", &state["jobs"]["jobs"]),
+            };
+            assert_eq!(held, &serde_json::json!([]), "{list}");
+        }
+    }
+    let kept = found == [true, true];
+    assert!(kept || found == [false, false], "{found:?}");
+    if !matches!(kind, Approved::Attest) {
+        let (client, _daemon) = common::start_config(forget_config(&dir, &runner)).await;
+        let (base, key) = (client.base().to_owned(), runner.clone());
+        let claim = blocking(move || {
+            common::runner_post(
+                &base,
+                &key,
+                "r1",
+                "/api/runner/claim",
+                &json!({ "id": id }),
+                Some(id),
+            )
+        })
+        .await;
+        assert_eq!(claim.http, if kept { 200 } else { 404 }, "{kind:?}");
+    }
+    kept
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forgotten_devices_approval_does_not_come_back() {
+    for kind in [Approved::Recipe, Approved::Apply, Approved::Attest] {
+        for forgotten in [Forgotten::OnlyOne, Forgotten::ApproverOfTwo] {
+            assert!(
+                !collectable_after_forget(kind, forgotten).await,
+                "{kind:?} {forgotten:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forgetting_another_device_keeps_an_approval() {
+    for kind in [Approved::Recipe, Approved::Apply, Approved::Attest] {
+        assert!(
+            collectable_after_forget(kind, Forgotten::OtherOne).await,
+            "{kind:?}"
+        );
+    }
 }

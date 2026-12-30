@@ -2881,6 +2881,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "tower",
  "ureq",
  "webauthn-rs",
 ]

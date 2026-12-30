@@ -28,6 +28,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use crate::store::LedgerEntry;
+
 use crate::gate::{Gate, Occupant};
 use crate::words::WORDS;
 
@@ -407,8 +409,10 @@ impl Snapshot {
     }
 }
 
-/// What the audit ledger says about SSH grant ids, for [`Grants::restore`]
-/// to check a snapshot against. It comes from [`Storage::ledger_facts`].
+/// What the audit ledger says about some ids, for [`Grants::restore`],
+/// [`Jobs::restore`](crate::job::Jobs::restore) and
+/// [`Attests::restore`](crate::attest::Attests::restore) to check a snapshot
+/// against. It comes from [`Storage::ledger_facts`].
 ///
 /// [`Storage::ledger_facts`]: crate::storage::Storage::ledger_facts
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -421,6 +425,64 @@ pub struct LedgerFacts {
     pub ended: BTreeSet<u64>,
     /// Ids with a `killed` line.
     pub killed: BTreeSet<u64>,
+    /// For each id with a job's filing line, the kind (`trust`, `apply` or
+    /// `recipe`) and the project or recipe it names.
+    pub job_requested: BTreeMap<u64, (String, String)>,
+    /// Ids with a `job_approved` line.
+    pub job_approved: BTreeSet<u64>,
+    /// Ids with a line that ends a job.
+    pub job_ended: BTreeSet<u64>,
+    /// For each id with an `attest_requested` line, the service it names.
+    pub attest_requested: BTreeMap<u64, String>,
+    /// Ids with an `attest_approved` line.
+    pub attest_approved: BTreeSet<u64>,
+    /// Ids with an `attest_declined` or `attest_timed_out` line.
+    pub attest_ended: BTreeSet<u64>,
+}
+
+impl LedgerFacts {
+    /// Take in one ledger line. Every [`Storage`](crate::storage::Storage)
+    /// answers through this, so that all of them read a line alike. The
+    /// kinds are the ones [`LedgerEntry`] is built with.
+    pub fn record(&mut self, entry: &LedgerEntry) {
+        let Some(id) = entry.id else { return };
+        match entry.kind.as_str() {
+            "requested" => {
+                self.requested.insert(id);
+            }
+            "approved" => {
+                self.approved.insert(id);
+            }
+            "declined" | "timed_out" => {
+                self.ended.insert(id);
+            }
+            "killed" => {
+                self.killed.insert(id);
+            }
+            kind @ ("trust_requested" | "apply_requested" | "recipe_requested") => {
+                let kind = kind.trim_end_matches("_requested").to_owned();
+                self.job_requested.insert(id, (kind, entry.host.clone()));
+            }
+            "job_approved" => {
+                self.job_approved.insert(id);
+            }
+            "plan_refused" | "trusted" | "applied" | "apply_failed" | "recipe_ran"
+            | "recipe_failed" | "outcome_unknown" | "job_declined" | "job_timed_out"
+            | "job_killed" => {
+                self.job_ended.insert(id);
+            }
+            "attest_requested" => {
+                self.attest_requested.insert(id, entry.host.clone());
+            }
+            "attest_approved" => {
+                self.attest_approved.insert(id);
+            }
+            "attest_declined" | "attest_timed_out" => {
+                self.attest_ended.insert(id);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Something [`Grants::restore`] found in a snapshot and refused to bring
@@ -505,6 +567,12 @@ impl Grants {
         self.next_id
     }
 
+    /// Never hand out `used` or an id below it again, whatever the counter
+    /// file says.
+    pub fn skip_ids(&mut self, used: u64) {
+        self.next_id = self.next_id.max(used.saturating_add(1));
+    }
+
     /// What [`Grants::restore`] needs to bring this state back.
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
@@ -532,14 +600,26 @@ impl Grants {
     /// - Either is dropped if its host's principal is not the one in the
     ///   table now: the approver signed for a principal this daemon no
     ///   longer hands out.
-    /// - The gate's slot is kept only for the pending request that came
-    ///   back. A Terraform job does not survive a restart, so a slot one
-    ///   held is freed; its acceptance still counts against the rate cap.
+    /// - The gate's slot is kept only for something that came back: the
+    ///   pending request, or the job or attest request named to
+    ///   [`Grants::restore_beside`]. A slot whose holder was dropped is
+    ///   freed; its acceptance still counts against the rate cap.
     ///
     /// Expiry needs no rule here: the next call ticks, which closes windows
     /// that ended and times out a request that waited too long, with the
     /// usual ledger lines.
     pub fn restore(&mut self, snapshot: Snapshot, ledger: &LedgerFacts) -> Vec<Dropped> {
+        self.restore_beside(snapshot, ledger, None)
+    }
+
+    /// [`Grants::restore`] where a job or attest request that came back may
+    /// hold the slot: `other` is the one that waits for a verdict, if any.
+    pub fn restore_beside(
+        &mut self,
+        snapshot: Snapshot,
+        ledger: &LedgerFacts,
+        other: Option<Occupant>,
+    ) -> Vec<Dropped> {
         let mut dropped = Vec::new();
         let principal_current = |scope: &Scope, principals: &BTreeMap<String, String>| {
             principals.get(&scope.host) == Some(&scope.principal)
@@ -576,7 +656,7 @@ impl Grants {
             keep
         });
         self.gate = snapshot.gate;
-        let holder = self.pending.as_ref().map(|p| Occupant::Ssh(p.id));
+        let holder = self.pending.as_ref().map(|p| Occupant::Ssh(p.id)).or(other);
         if self.gate.busy() != holder {
             self.gate.vacate();
             // A request that came back without its slot would let a second

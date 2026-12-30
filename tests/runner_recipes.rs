@@ -1458,7 +1458,8 @@ async fn the_catalog_is_sent_again_when_the_daemon_asks() {
     let runner = step(runner).await;
     assert_eq!(b.uploads.load(Ordering::SeqCst), 1, "not again unasked");
 
-    // The daemon restarts and forgets the catalog, which lives in memory.
+    // The daemon restarts having lost its state, and the catalog with it.
+    std::fs::remove_file(fx.root.join("daemon/state.json")).unwrap();
     let (client, daemon) =
         start_config(daemon_config(&fx.root.join("daemon"), &fx.key, true)).await;
     *b.upstream.lock().unwrap() = client.base().to_owned();
@@ -1531,12 +1532,14 @@ async fn a_result_the_restarted_daemon_forgot_is_ledgered_outcome_unknown() {
     let id = fx.filed(PARAMS).await;
     let runner = step(runner).await;
     fx.approve(id).await;
-    // The command runs; its finish never arrives, and the daemon restarts.
+    // The command runs; its finish never arrives, and the daemon restarts
+    // having lost its state.
     runner.test_hooks_fault("/api/runner/finish", Fault::Unreachable);
     let (runner, r) = try_step(runner).await;
     assert!(r.is_err());
     assert_eq!(fx.recipe_record().matches("call\n").count(), 1);
     drop(runner);
+    std::fs::remove_file(fx.root.join("daemon/state.json")).unwrap();
     let (client, daemon) =
         start_config(daemon_config(&fx.root.join("daemon"), &fx.key, true)).await;
     fx.base = client.base().to_owned();

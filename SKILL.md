@@ -215,7 +215,7 @@ others are a finished job's `outcome` and `category`.
 | before filing | a missing `--reason` or recipe name, a `--param` that is not `name=value`, a name given twice, a line break in a value | 2 | usage; no request was sent | fix the argument stderr names |
 | before filing | `params_too_large` | 30 | the parameters come to more than 16 KiB | shorten them |
 | filing | `unknown_recipe` | 30 | the daemon has no recipe of that name | `shoephone recipes` |
-| filing | `recipe_unavailable` | 3 | the recipe exists, and its runner has not listed it, so nothing can run it now | tell the person; right after a daemon restart, one retry a minute later is reasonable |
+| filing | `recipe_unavailable` | 3 | the recipe exists, and its runner has not listed it, so nothing can run it now | tell the person; right after the runner or the daemon has started, one retry a minute later is reasonable |
 | filing | `recipe_timeout_too_long` | 3 | the recipe's time limit is longer than the daemon will wait | tell the person; the operator must change it |
 | filing | 404 with no error document | 3 | the daemon is older than recipes, or the path is hidden | recipes cannot be used there; the other commands work |
 | filing | `busy` | 20 | another request is waiting for a verdict | wait for it; a retry is free |

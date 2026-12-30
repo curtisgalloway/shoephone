@@ -6,7 +6,7 @@
 
 mod common;
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -17,7 +17,7 @@ use shoephone::host::{Duration, Host, Instant, Secrets, SystemTime, UNIX_EPOCH};
 use shoephone::native::NativeHost;
 use shoephone::notify::PushRequest;
 use shoephone::server::Daemon;
-use shoephone::storage::Storage;
+use shoephone::storage::{Storage, blob_name};
 use shoephone::store::{Device, EnrollCode, LedgerEntry, TrustRecord};
 
 mod storage_suite {
@@ -28,6 +28,37 @@ mod storage_suite {
         facts_cover_only_the_asked_ids(make());
         a_failed_update_leaves_trusted_unchanged(make());
         a_kill_with_a_failing_disk_still_closes_the_window(make());
+        a_blob_of_16_mib_round_trips(make());
+        a_blob_name_with_a_slash_is_refused(make());
+    }
+
+    fn a_blob_of_16_mib_round_trips(storage: Box<dyn Storage>) {
+        let bytes: Vec<u8> = (0..16 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+        assert_eq!(storage.load_blob("archive-7").unwrap(), None);
+        storage.save_blob("archive-7", &bytes).unwrap();
+        storage.save_blob("display-7", b"short").unwrap();
+        assert!(storage.load_blob("archive-7").unwrap() == Some(bytes));
+        storage.save_blob("display-7", b"replaced").unwrap();
+        assert_eq!(
+            storage.load_blob("display-7").unwrap().as_deref(),
+            Some(&b"replaced"[..])
+        );
+        let mut names = storage.blob_names().unwrap();
+        names.sort();
+        assert_eq!(names, ["archive-7", "display-7"]);
+        storage.remove_blob("archive-7").unwrap();
+        storage.remove_blob("archive-7").unwrap();
+        assert_eq!(storage.load_blob("archive-7").unwrap(), None);
+        assert_eq!(storage.blob_names().unwrap(), ["display-7"]);
+    }
+
+    fn a_blob_name_with_a_slash_is_refused(storage: Box<dyn Storage>) {
+        for name in ["a/b", "../state", "/etc", "..", "", "a.b"] {
+            assert!(storage.save_blob(name, b"x").is_err(), "{name:?}");
+            assert!(storage.load_blob(name).is_err(), "{name:?}");
+            assert!(storage.remove_blob(name).is_err(), "{name:?}");
+        }
+        assert!(storage.blob_names().unwrap().is_empty());
     }
 
     fn line(kind: &str, id: u64) -> LedgerEntry {
@@ -74,6 +105,7 @@ mod storage_suite {
                 approved: only_one.clone(),
                 ended: only_one.clone(),
                 killed: only_one,
+                ..LedgerFacts::default()
             }
         );
         assert_eq!(
@@ -204,17 +236,23 @@ fn windows(base: &str) -> usize {
         .len()
 }
 
-/// Which operations are to fail the next time they are asked.
+/// Which operations are to fail the next time they are asked, and how many
+/// times each.
 #[derive(Clone, Default)]
-struct Failing(Arc<Mutex<BTreeSet<&'static str>>>);
+struct Failing(Arc<Mutex<BTreeMap<&'static str, usize>>>);
 
 impl Failing {
     fn fail_next(&self, op: &'static str) {
-        self.0.lock().unwrap().insert(op);
+        *self.0.lock().unwrap().entry(op).or_default() += 1;
     }
 
     fn take(&self, op: &'static str) -> Result<(), String> {
-        if self.0.lock().unwrap().remove(op) {
+        let mut pending = self.0.lock().unwrap();
+        if let Some(left) = pending.get_mut(op) {
+            *left -= 1;
+            if *left == 0 {
+                pending.remove(op);
+            }
             return Err(format!("{op}: injected failure"));
         }
         Ok(())
@@ -223,6 +261,93 @@ impl Failing {
     fn all_taken(&self) -> bool {
         self.0.lock().unwrap().is_empty()
     }
+
+    fn pending(&self) -> Vec<&'static str> {
+        self.0.lock().unwrap().keys().copied().collect()
+    }
+}
+
+/// A daemon over files in `dir` whose writes can be made to fail, with one
+/// project, `net`. `before` sets up the failures of the start itself.
+fn faulty_daemon(
+    dir: &Path,
+    before: &[&'static str],
+) -> (tokio::runtime::Runtime, String, Failing) {
+    let ca_key = dir.join("user_ca");
+    UserCa::generate("test CA")
+        .unwrap()
+        .write_openssh_file(&ca_key)
+        .unwrap();
+    let key = common::runner_key();
+    let config = common::test_config(dir, &ca_key, None, &[("net", "r1")], &[("r1", &key)]);
+    let secrets = Secrets {
+        ca_key: std::fs::read_to_string(&ca_key).unwrap(),
+        apns_key: None,
+    };
+    let failing = Failing::default();
+    for op in before {
+        failing.fail_next(op);
+    }
+    let storage = Box::new(Faulty {
+        inner: Box::new(FileStorage::new(dir)),
+        failing: failing.clone(),
+    });
+    let host = Arc::new(NativeHost::new(&config).unwrap());
+    let daemon = Arc::new(Daemon::new(config, secrets, storage, host).unwrap());
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = daemon.router();
+    runtime.spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (runtime, base, failing)
+}
+
+/// `b"archive"` in base64.
+const ARCHIVE_BASE64: &str = "YXJjaGl2ZQ==";
+
+/// A trust with a blank reason is refused before its archive is written.
+#[test]
+fn a_refused_trust_writes_no_archive() {
+    let dir = common::scratch("storage-refused-trust");
+    let (_runtime, base, failing) = faulty_daemon(&dir, &[]);
+    failing.fail_next("save_blob");
+    failing.fail_next("remove_blob");
+    let body = serde_json::json!({ "project": "net", "archive": ARCHIVE_BASE64, "reason": "  " });
+    let (http, refused) = post(&base, "/api/trust", body);
+    assert_eq!(http, 400, "{refused}");
+    assert_eq!(failing.pending(), ["remove_blob", "save_blob"]);
+    assert!(!dir.join("blobs").exists());
+}
+
+/// A blob left behind by a stop, and not yet removed, has the name the next
+/// job's archive gets. Writing that archive takes it off the list to remove.
+#[test]
+fn a_blob_written_again_is_not_removed_as_a_dead_one() {
+    let dir = common::scratch("storage-live-blob");
+    FileStorage::new(&dir)
+        .save_blob("archive-1", b"left behind")
+        .unwrap();
+    // The start and the check before the archive is decoded each try the
+    // removal.
+    let (_runtime, base, failing) = faulty_daemon(&dir, &["remove_blob", "remove_blob"]);
+    let body =
+        serde_json::json!({ "project": "net", "archive": ARCHIVE_BASE64, "reason": "deploy" });
+    let (http, filed) = post(&base, "/api/trust", body);
+    assert_eq!(
+        (http, &filed["id"]),
+        (200, &serde_json::json!(1)),
+        "{filed}"
+    );
+    assert!(failing.all_taken(), "both removals were tried");
+    assert_eq!(
+        FileStorage::new(&dir)
+            .load_blob("archive-1")
+            .unwrap()
+            .as_deref(),
+        Some(&b"archive"[..])
+    );
 }
 
 /// A storage whose writes can be made to fail.
@@ -281,6 +406,20 @@ impl Storage for Faulty {
         self.failing.take("update_trusted")?;
         self.inner.update_trusted(f)
     }
+    fn save_blob(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        self.failing.take("save_blob")?;
+        self.inner.save_blob(name, bytes)
+    }
+    fn load_blob(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+        self.inner.load_blob(name)
+    }
+    fn remove_blob(&self, name: &str) -> Result<(), String> {
+        self.failing.take("remove_blob")?;
+        self.inner.remove_blob(name)
+    }
+    fn blob_names(&self) -> Result<Vec<String>, String> {
+        self.inner.blob_names()
+    }
     fn load_enroll_code(&self) -> Result<Option<EnrollCode>, String> {
         self.inner.load_enroll_code()
     }
@@ -309,6 +448,7 @@ struct Kept {
     devices: Vec<Device>,
     trusted: Vec<TrustRecord>,
     code: Option<EnrollCode>,
+    blobs: BTreeMap<String, Vec<u8>>,
 }
 
 impl Memory {
@@ -351,16 +491,9 @@ impl Storage for Memory {
     fn ledger_facts(&self, ids: &BTreeSet<u64>) -> Result<LedgerFacts, String> {
         let mut facts = LedgerFacts::default();
         for entry in &self.kept().ledger {
-            let Some(id) = entry.id.filter(|id| ids.contains(id)) else {
-                continue;
-            };
-            match entry.kind.as_str() {
-                "requested" => facts.requested.insert(id),
-                "approved" => facts.approved.insert(id),
-                "declined" | "timed_out" => facts.ended.insert(id),
-                "killed" => facts.killed.insert(id),
-                _ => false,
-            };
+            if entry.id.is_some_and(|id| ids.contains(&id)) {
+                facts.record(entry);
+            }
         }
         Ok(facts)
     }
@@ -398,6 +531,21 @@ impl Storage for Memory {
         f(&mut next)?;
         kept.trusted = next;
         Ok(())
+    }
+    fn save_blob(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        let name = blob_name(name)?.to_owned();
+        self.kept().blobs.insert(name, bytes.to_vec());
+        Ok(())
+    }
+    fn load_blob(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(self.kept().blobs.get(blob_name(name)?).cloned())
+    }
+    fn remove_blob(&self, name: &str) -> Result<(), String> {
+        self.kept().blobs.remove(blob_name(name)?);
+        Ok(())
+    }
+    fn blob_names(&self) -> Result<Vec<String>, String> {
+        Ok(self.kept().blobs.keys().cloned().collect())
     }
     fn load_enroll_code(&self) -> Result<Option<EnrollCode>, String> {
         Ok(self.kept().code.clone())

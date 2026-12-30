@@ -1640,22 +1640,42 @@ async fn a_recipe_whose_outcome_is_lost_ends_outcome_unknown() {
     assert_eq!(ledger_kinds(&s.base, 9001).await, ["outcome_unknown"]);
 }
 
-/// Rule 4: nothing about a recipe job is saved; `state.json` has the fields
-/// it had before.
+/// A recipe job is saved, so that a restart keeps it. What it was given
+/// stays in `state.json` and, while it waits, in its display blob, both of
+/// which only the daemon's user can read. Rule 4: the fields added are ones an older daemon ignores.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_recipe_job_adds_nothing_to_the_saved_state() {
+async fn a_recipe_job_is_saved_in_the_private_state_and_nowhere_else() {
     let key = runner_key();
     let s = setup("recipe-state", &[(RECIPE, "r1")], &[("r1", &key)], |_| {}).await;
     let rig = Rig::new(&s.client, "r1", &key);
     rig.upload(json!([entry(RECIPE, 2)])).await;
     let id = file_run(&s.base, RECIPE, "name=PARAMVALUE123\ntype=A").await;
-    claim_recipe(
-        &rig,
-        &s.base,
-        id,
-        &["--name", "PARAMVALUE123", "--type", "A"],
+    let polled = rig.poll().await;
+    assert_eq!(polled["id"], id);
+    let (scope, display) = recipe_pair(RECIPE, &["--name", "PARAMVALUE123", "--type", "A"]);
+    rig.ok(
+        "/api/runner/submit",
+        json!({ "id": id, "scope": scope, "display": display }),
+        Some(id),
     )
     .await;
+
+    // While the job waits, what it is shown with is a blob of its own.
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let blobs = s.dir.join("blobs");
+    let shown = blobs.join(format!("display-{id}"));
+    assert_eq!((mode(&blobs), mode(&shown)), (0o700, 0o600));
+    assert!(
+        std::fs::read_to_string(&shown)
+            .unwrap()
+            .contains("PARAMVALUE123")
+    );
+    approve(&s.base, id).await;
+    rig.ok("/api/runner/claim", json!({ "id": id }), Some(id))
+        .await;
+    let left: Vec<_> = std::fs::read_dir(&blobs).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
 
     let saved = read_state(&s.dir);
     let state: Value = serde_json::from_str(&saved).unwrap();
@@ -1666,21 +1686,42 @@ async fn a_recipe_job_adds_nothing_to_the_saved_state() {
         .map(String::as_str)
         .collect();
     keys.sort();
-    assert_eq!(keys, ["activities", "grants", "version"]);
+    assert_eq!(
+        keys,
+        [
+            "activities",
+            "approvals",
+            "approve",
+            "approvers",
+            "attests",
+            "catalogs",
+            "certificates",
+            "claimed",
+            "enroll",
+            "grants",
+            "jobs",
+            "meta",
+            "nonces",
+            "runs",
+            "summaries",
+            "version"
+        ]
+    );
     assert_eq!(state["version"], 1);
-    for private in ["PARAMVALUE123", RECIPE, "recipe"] {
-        assert!(!saved.contains(private), "{private} in {saved}");
-    }
-    // Nor is the catalog written anywhere in the state directory.
+    let mode = std::fs::metadata(s.dir.join("state.json")).unwrap();
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&mode.permissions()) & 0o777,
+        0o600
+    );
+    assert!(saved.contains("PARAMVALUE123"), "kept for the job");
+    assert!(saved.contains("Delete one DNS record"), "the catalog");
     for file in std::fs::read_dir(&s.dir).unwrap() {
         let path = file.unwrap().path();
-        if path.is_file() && path.file_name().unwrap() != "ledger.jsonl" {
+        if path.is_file() && path.file_name().unwrap() != "state.json" {
             let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
-            assert!(
-                !text.contains("Delete one DNS record"),
-                "{}",
-                path.display()
-            );
+            for private in ["PARAMVALUE123", "Delete one DNS record"] {
+                assert!(!text.contains(private), "{private} in {}", path.display());
+            }
         }
     }
 }

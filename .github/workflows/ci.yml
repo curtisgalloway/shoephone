@@ -15,6 +15,20 @@ permissions:
   contents: read
 
 jobs:
+  # The last release starts on the state this build writes, and this build on
+  # that release's. It checks that release out, so it needs the history.
+  upgrade:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1 (stable)
+        with:
+          toolchain: stable
+      - run: cargo test --test restart the_previous_release_starts_on_this_state -- --exact
+        env:
+          SHOEPHONE_UPGRADE_TEST: "1"
   check:
     runs-on: ubuntu-latest
     steps:
@@ -27,6 +41,11 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      # The same HTTP suites against a daemon that is started afresh for
+      # every request, so that nothing depends on what a process remembers.
+      - run: cargo test --test webauthn --test loop --test jobs --test recipe_jobs
+        env:
+          SHOEPHONE_TEST_RESTART: "1"
       - run: cargo build --release
       # The core stays something a Cloudflare Worker can be built from.
       - run: cargo check -p shoephone-approver --target wasm32-unknown-unknown

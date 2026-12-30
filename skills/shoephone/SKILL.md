@@ -166,9 +166,11 @@ What must hold:
   WebAuthn requires.
 - `rp_origin` and `rp_id` are **exactly** the https origin the phone loads
   and its hostname, or every enrollment and approval fails.
-- A restart keeps enrolled devices, open windows, a pending request and any
-  cooldown (saved in `state.json` in the state dir). It drops Terraform jobs
-  in progress. Restarting is not a way to close a window; `disavow` is.
+- A restart keeps enrolled devices, open windows, pending requests, Terraform
+  and recipe jobs, attest requests and any cooldown (saved in the state dir,
+  which therefore holds recipe parameters and Terraform variables). An
+  approved job is dropped if the device that approved it has been removed.
+  Restarting is not a way to close a window; `disavow` is.
 - Clocks are synced everywhere. A host running slow honors a certificate past
   the approved window.
 

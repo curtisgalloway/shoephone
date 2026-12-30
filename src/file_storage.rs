@@ -4,14 +4,23 @@
 //! the console verbs do to them.
 
 use std::collections::{BTreeSet, VecDeque};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::grant::LedgerFacts;
-use crate::storage::Storage;
+use crate::storage::{Storage, blob_name};
 use crate::store::{Device, EnrollCode, LedgerEntry, TrustRecord, parse_devices, unix};
+
+/// Why [`FileStorage::lock`] did not return a lock.
+#[derive(Debug)]
+pub enum LockError {
+    /// Another process holds it.
+    Held,
+    /// It cannot be had here, such as on a file system without locks.
+    Unavailable(String),
+}
 
 #[derive(Debug, Clone)]
 pub struct FileStorage {
@@ -23,6 +32,55 @@ impl FileStorage {
         Self {
             dir: dir.to_path_buf(),
         }
+    }
+
+    /// Take the state directory for one daemon, until the returned file is
+    /// dropped. A second daemon on it would rewrite the state and remove
+    /// blobs by its own configuration.
+    ///
+    /// It does not create the directory: a missing one is a mistake in the
+    /// configuration, which the daemon's own start reports.
+    pub fn lock(&self) -> Result<File, LockError> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = self.dir.join("lock");
+        let unavailable =
+            |e: std::io::Error| LockError::Unavailable(format!("locking {}: {e}", path.display()));
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(unavailable)?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(TryLockError::WouldBlock) => Err(LockError::Held),
+            Err(TryLockError::Error(e)) => Err(unavailable(e)),
+        }
+    }
+
+    /// Remove the temp files of state and blob writes that a stop left
+    /// unfinished. Only for the holder of [`FileStorage::lock`]: another
+    /// daemon's write may be in progress.
+    pub fn remove_temp_files(&self) -> Result<(), String> {
+        for (dir, prefix) in [(self.dir.clone(), "state."), (self.blobs_dir(), "")] {
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("reading {}: {e}", dir.display())),
+            };
+            for entry in entries {
+                let entry = entry.map_err(|e| format!("reading {}: {e}", dir.display()))?;
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with(prefix) && name.contains("tmp.") {
+                    fs::remove_file(entry.path())
+                        .map_err(|e| format!("removing {}: {e}", entry.path().display()))?;
+                }
+            }
+        }
+        Ok(())
     }
 
     fn devices_path(&self) -> PathBuf {
@@ -47,6 +105,14 @@ impl FileStorage {
 
     fn state_path(&self) -> PathBuf {
         self.dir.join("state.json")
+    }
+
+    fn blobs_dir(&self) -> PathBuf {
+        self.dir.join("blobs")
+    }
+
+    fn blob_path(&self, name: &str) -> Result<PathBuf, String> {
+        Ok(self.blobs_dir().join(blob_name(name)?))
     }
 
     /// The persisted id/serial counter, so a restart does not reuse an id
@@ -111,8 +177,8 @@ impl FileStorage {
         write_atomic(&self.next_id_path(), next_id.to_string().as_bytes())
     }
 
-    /// What the ledger says about the grant ids in `ids`, for checking a
-    /// saved state against (see [`crate::grant::Grants::restore`]). Streams
+    /// What the ledger says about the ids in `ids`, for checking a saved
+    /// state against (see [`crate::grant::Grants::restore`]). Streams
     /// the file, so memory is bounded by the number of ids, not the ledger's
     /// size.
     ///
@@ -133,17 +199,9 @@ impl FileStorage {
             let Ok(entry) = serde_json::from_str::<LedgerEntry>(&line) else {
                 continue;
             };
-            let Some(id) = entry.id else { continue };
-            if !ids.contains(&id) {
-                continue;
+            if entry.id.is_some_and(|id| ids.contains(&id)) {
+                facts.record(&entry);
             }
-            match entry.kind.as_str() {
-                "requested" => facts.requested.insert(id),
-                "approved" => facts.approved.insert(id),
-                "declined" | "timed_out" => facts.ended.insert(id),
-                "killed" => facts.killed.insert(id),
-                _ => false,
-            };
         }
         Ok(facts)
     }
@@ -452,7 +510,7 @@ impl Storage for FileStorage {
     /// Written whole, atomically, mode 0600 and synced: the file says which
     /// windows are open, so only the daemon's user may read or change it.
     fn save_state(&self, json: &str) -> Result<(), String> {
-        write_atomic_private(&self.state_path(), json.as_bytes())
+        write_atomic_durable(&self.state_path(), json.as_bytes())
     }
 
     /// Remove the saved state, so the next start has nothing open. Absent
@@ -515,6 +573,64 @@ impl Storage for FileStorage {
         })?
     }
 
+    /// `blobs/<name>`, mode 0600 in a directory of mode 0700, written whole
+    /// and synced like the state: a blob can hold what a job was given.
+    fn save_blob(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let path = self.blob_path(name)?;
+        let dir = self.blobs_dir();
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .and_then(|()| fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)))
+            .map_err(|e| format!("creating {}: {e}", dir.display()))?;
+        write_atomic_private(&path, bytes)
+    }
+
+    fn load_blob(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+        let path = self.blob_path(name)?;
+        match fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("reading {}: {e}", path.display())),
+        }
+    }
+
+    fn remove_blob(&self, name: &str) -> Result<(), String> {
+        let path = self.blob_path(name)?;
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("removing {}: {e}", path.display())),
+        }
+    }
+
+    /// Also removes the temp file of a write that never finished, which no
+    /// name would ever lead to again.
+    fn blob_names(&self) -> Result<Vec<String>, String> {
+        let dir = self.blobs_dir();
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("reading {}: {e}", dir.display())),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("reading {}: {e}", dir.display()))?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if blob_name(&name).is_ok() {
+                names.push(name);
+            } else if name.contains(".tmp.") {
+                fs::remove_file(entry.path())
+                    .map_err(|e| format!("removing {}: {e}", entry.path().display()))?;
+            }
+        }
+        Ok(names)
+    }
+
     fn load_enroll_code(&self) -> Result<Option<EnrollCode>, String> {
         Self::load_enroll_code(self)
     }
@@ -545,7 +661,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 /// [`write_atomic`] with the temp file created 0600, so the final file never
-/// exists with wider permissions.
+/// exists with wider permissions, and removed again if the write fails. After
+/// an error the old file is still the one in place.
 fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::os::unix::fs::OpenOptionsExt;
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
@@ -564,8 +681,31 @@ fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
         f.write_all(bytes)?;
         f.sync_all()
     };
-    write().map_err(|e| format!("writing {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| format!("renaming into {}: {e}", path.display()))
+    write()
+        .map_err(|e| format!("writing {}: {e}", tmp.display()))
+        .and_then(|()| {
+            fs::rename(&tmp, path).map_err(|e| format!("renaming into {}: {e}", path.display()))
+        })
+        .inspect_err(|_| {
+            // There may be nothing to remove, and the error to report is
+            // the write's.
+            let _ = fs::remove_file(&tmp);
+        })
+}
+
+/// [`write_atomic_private`], and then sync the directory, so that a power cut
+/// cannot bring the old file back. An error can mean that the new file is in
+/// place but may not stay, so this is only for the state, whose caller
+/// removes the file after any error.
+fn write_atomic_durable(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_atomic_private(path, bytes)?;
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| format!("syncing {}: {e}", dir.display()))
 }
 
 #[cfg(test)]
@@ -875,6 +1015,96 @@ mod tests {
         assert_eq!(ledger[0].host, "web");
         assert_eq!(ledger[0].id, Some(gone.job));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn blob_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp("blob-mode");
+        let store = Store::new(&dir);
+        store.save_blob("display-1", b"x").unwrap();
+        let mode = |p: PathBuf| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(dir.join("blobs")), 0o700);
+        assert_eq!(mode(dir.join("blobs/display-1")), 0o600);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_temp_file() {
+        let dir = tmp("write-fails");
+        let store = Store::new(&dir);
+        // A directory in the way makes the rename fail, after the write.
+        fs::create_dir_all(dir.join("state.json/in-the-way")).unwrap();
+        fs::create_dir_all(dir.join("blobs/display-1/in-the-way")).unwrap();
+        assert!(store.save_state("{}").is_err());
+        assert!(store.save_blob("display-1", b"x").is_err());
+        assert_eq!(names(&dir), ["blobs", "state.json"]);
+        assert_eq!(names(&dir.join("blobs")), ["display-1"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A directory that can be written but not read cannot be opened to be
+    /// synced, which shows that a write which could not sync it says so.
+    #[test]
+    fn a_write_whose_directory_cannot_be_synced_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp("dir-sync");
+        let store = Store::new(&dir);
+        let mode = |m| fs::set_permissions(&dir, fs::Permissions::from_mode(m)).unwrap();
+        mode(0o300);
+        // Root can open it whatever the mode says.
+        let root = File::open(&dir).is_ok();
+        let saved = store.save_state("{}");
+        // Its caller takes an error to mean the old file is still there.
+        store.save_trusted(&[]).unwrap();
+        mode(0o700);
+        if !root {
+            let e = saved.unwrap_err();
+            assert!(e.contains("syncing"), "{e}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn leftover_temp_files_of_state_and_blobs_are_removed() {
+        let dir = tmp("temp-files");
+        let store = Store::new(&dir);
+        store.save_state("{}").unwrap();
+        store.save_blob("display-1", b"x").unwrap();
+        fs::write(dir.join("state.tmp.123"), "half").unwrap();
+        fs::write(dir.join("blobs/archive-2.tmp.123"), "half").unwrap();
+        fs::write(dir.join("trusted.tmp.123"), "another writer's").unwrap();
+        store.remove_temp_files().unwrap();
+        assert_eq!(names(&dir), ["blobs", "state.json", "trusted.tmp.123"]);
+        assert_eq!(names(&dir.join("blobs")), ["display-1"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_state_directory_is_locked_once() {
+        let dir = tmp("lock");
+        let store = Store::new(&dir);
+        let held = store.lock().unwrap();
+        assert!(matches!(store.lock(), Err(LockError::Held)));
+        drop(held);
+        store.lock().unwrap();
+        let mode = fs::metadata(dir.join("lock")).unwrap().permissions();
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+            0o600
+        );
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(matches!(store.lock(), Err(LockError::Unavailable(_))));
+        assert!(!dir.exists(), "a missing state directory is not made");
     }
 
     fn record(project: &str, digest: &str) -> TrustRecord {
