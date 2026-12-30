@@ -459,6 +459,7 @@ impl Fx {
                 origins: vec!["http://localhost".into()],
                 allow_synced_credentials: false,
                 max_age_minutes: 15,
+                terraform: Default::default(),
             }),
             approvers: [("phone".to_string(), approver)].into(),
         };

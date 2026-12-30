@@ -809,8 +809,9 @@ pub struct ApprovalWire {
 }
 
 /// What `POST /api/runner/claim` answers: the scope that was approved and,
-/// for a recipe job a device approved, the approval itself. `approval` is
-/// absent, and not written, for a trust or an apply, so their answer is the
+/// for a job a device approved whose runner checks the approval (every
+/// recipe, and a trust or an apply that said so), the approval itself.
+/// Otherwise `approval` is absent, and not written, so the answer is the
 /// bytes it always was; a runner from before the field reads the scope and
 /// ignores the rest.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -971,6 +972,11 @@ pub struct SubmitBody {
     pub id: u64,
     pub scope: JobScopeWire,
     pub display: DisplayWire,
+    /// Set on an apply by a runner that checks the approval itself, so
+    /// that the daemon keeps it for the claim. A trust says so with its
+    /// scope's `runner_nonce`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checks_approval: bool,
 }
 
 /// `POST /api/runner/refuse`

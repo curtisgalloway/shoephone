@@ -172,6 +172,13 @@ impl ProjectPaths {
         self.dir.join("nonce.json")
     }
 
+    /// The saved plans an approval was spent on (see
+    /// [`crate::runner::journal::UsedPlans`]). A project's, beside its
+    /// journal.
+    pub fn used_plans_json(&self) -> PathBuf {
+        self.dir.join("used-plans.json")
+    }
+
     /// Root's copies of saved plans, one per job.
     pub fn plans_dir(&self) -> PathBuf {
         self.dir.join("plans")

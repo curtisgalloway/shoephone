@@ -112,12 +112,12 @@ use crate::client::Error;
 use crate::exit::Status;
 use crate::job::Failure;
 use crate::runner::POLICY_VERSION;
-use crate::runner::approval::{Approvers, Unverified};
+use crate::runner::approval::{Approvers, Signed, Unverified};
 use crate::runner::client::RunnerClient;
 use crate::runner::config::{ProjectConfig, RunnerConfig};
 use crate::runner::exec;
 use crate::runner::journal::{
-    Journal, NonceRecord, SpendError, Unfinished, forget_recipe_job, recipe_job_ids,
+    Journal, NonceRecord, SpendError, Unfinished, UsedPlans, forget_recipe_job, recipe_job_ids,
 };
 use crate::runner::recipe::{Recipe, args_digest, fresh_runner_nonce, parse_params};
 use crate::runner::review::{self, Modes, Review, Warning};
@@ -570,6 +570,31 @@ fn state_paths(state_dir: &Path, recipe: bool, name: &str) -> Result<ProjectPath
 /// The record of the runner nonce submitted for job `id` of `recipe`.
 fn nonce_record(state_dir: &Path, recipe: &str, id: u64) -> Result<NonceRecord, String> {
     ProjectPaths::for_recipe_job(state_dir, recipe, id).map(|p| NonceRecord::new(&p))
+}
+
+/// Why an approval was refused goes to the runner's log; the daemon is told
+/// only `approval_unverified`.
+fn unverified(id: u64, why: Unverified) -> Failure {
+    eprintln!("shoephone-runner: job {id}: not run: {why}");
+    failure("approval_unverified")
+}
+
+/// A fault of this runner's own storage, not of the approval.
+fn unrecorded(id: u64, e: &dyn fmt::Display) -> Failure {
+    eprintln!("shoephone-runner: job {id}: not run: approval record: {e}");
+    failure("journal_unavailable")
+}
+
+/// Whether job `id`'s approval was marked used, for the first time.
+fn spent(id: u64, marked: Result<(), SpendError>) -> Result<(), Failure> {
+    match marked {
+        Ok(()) => Ok(()),
+        Err(SpendError::Refused(why)) => {
+            eprintln!("shoephone-runner: approval record for job {id}: {why}");
+            Err(unverified(id, Unverified::NonceSpent))
+        }
+        Err(e @ SpendError::Io(_)) => Err(unrecorded(id, &e)),
+    }
 }
 
 /// What to report for a recipe job that a restart, or a worker that
@@ -2353,10 +2378,13 @@ impl Runner {
                 return Ok(());
             }
         };
+        let checks_approval =
+            self.cfg.checks_terraform() && matches!(scope, JobScopeWire::Apply(_));
         let body = SubmitBody {
             id: j.id,
             scope,
             display,
+            checks_approval,
         };
         let pending = Pending {
             id: j.id,
@@ -2504,9 +2532,11 @@ impl Runner {
                 errors: Vec::new(),
             }));
         }
-        let scope = review
+        let mut scope = review
             .scope
             .ok_or_else(|| plan_failed(failure("review_failed")))?;
+        // The nonce is this runner's to set, never the worker's.
+        scope.runner_nonce = None;
 
         // The worker's word is not enough: root reviews its own unpack and
         // every signed field must agree, the shown diff included.
@@ -2555,6 +2585,15 @@ impl Runner {
                 ..DisplayWire::default()
             },
         };
+        if self.cfg.checks_terraform() {
+            // Drawn and on disk before anyone is asked to sign it.
+            let nonce = fresh_runner_nonce();
+            NonceRecord::new(&paths).submit(j.id, &nonce).map_err(|e| {
+                eprintln!("shoephone-runner: job {}: nonce record: {e}", j.id);
+                plan_failed(failure("journal_unavailable"))
+            })?;
+            scope.runner_nonce = Some(nonce);
+        }
         Ok((Work::Trust { archive }, JobScopeWire::Trust(scope), display))
     }
 
@@ -2782,10 +2821,32 @@ impl Runner {
         if matches!(p.work, Work::Recipe { .. }) {
             return self.start_recipe(p, claimed);
         }
+        // Before the daemon's own scope is compared: what it says counts
+        // for nothing until a listed device's signature has been seen.
+        let approved = if self.cfg.checks_terraform() {
+            let approval = claimed.as_ref().and_then(|c| c.approval.as_ref());
+            self.recipe_ctx()
+                .verify_terraform(&p, self.recipe_ctx().age(&p), approval)
+        } else {
+            Ok(())
+        };
         let same = claimed
             .as_ref()
             .is_none_or(|c| same_scope(&c.scope, &p.scope));
-        let (result, f, install) = if !same {
+        let (result, f, install) = if let Err(f) = approved {
+            if let (Ok(pcfg), Work::Apply { .. }) = (self.project(&p.project), &p.work) {
+                exec::discard_plan(
+                    &self.cfg,
+                    &exec::Job {
+                        project: &p.project,
+                        id: p.id,
+                        dir: &p.job_dir,
+                        module: &pcfg.path,
+                    },
+                );
+            }
+            ("apply_failed", Some(f), false)
+        } else if !same {
             ("apply_failed", Some(failure("scope_mismatch")), false)
         } else {
             match (&p.work, &p.scope) {
@@ -3180,27 +3241,20 @@ impl RecipeCtx {
         (monotonic, wall)
     }
 
-    /// The runner's own check that a listed device approved exactly the
-    /// scope this runner submitted for job `id`, that the approval arrived
+    /// The part of the check every kind of job shares: the answer came
     /// within the runner's own time limit (`age` is how long ago the scope
     /// was submitted, by the monotonic clock and by the wall clock; see
-    /// [`RecipeCtx::age`]), and that it has not been acted on before. The
-    /// daemon's word that the job is approved counts for nothing here.
+    /// [`RecipeCtx::age`]), and a listed device signed exactly `signed`.
+    /// The daemon's word that the job is approved counts for nothing here.
     /// Every refusal is `approval_unverified`, with the reason in the
-    /// runner's own log and not sent to the daemon; a nonce record that
-    /// cannot be read or written is `journal_unavailable`. Nothing runs
-    /// after either.
-    fn verify_approval(
+    /// runner's own log and not sent to the daemon.
+    fn check_approval(
         &self,
         id: u64,
         age: (Duration, Option<Duration>),
-        submitted: &RecipeScopeWire,
+        signed: Signed<'_>,
         approval: Option<&ApprovalWire>,
     ) -> Result<(), Failure> {
-        let refuse = |why: Unverified| {
-            eprintln!("shoephone-runner: job {id}: not run: {why}");
-            failure("approval_unverified")
-        };
         // The daemon decides when a claim's answer arrives; the runner
         // decides how late is too late, on its own clock.
         let (monotonic, wall) = age;
@@ -3214,8 +3268,28 @@ impl RecipeCtx {
                     |w| format!("{} s ago", w.as_secs())
                 )
             );
-            return Err(refuse(Unverified::TooOld));
+            return Err(unverified(id, Unverified::TooOld));
         }
+        let device = self
+            .approvers
+            .verify(signed, approval)
+            .map_err(|why| unverified(id, why))?;
+        eprintln!("shoephone-runner: job {id}: approval by device {device:?} verified");
+        Ok(())
+    }
+
+    /// [`RecipeCtx::check_approval`] over the recipe scope this runner
+    /// submitted, and then the job's nonce spent, so that the same approval
+    /// handed over again, for this job or another, finds it used. A nonce
+    /// record that cannot be read or written is `journal_unavailable`.
+    /// Nothing runs after either refusal.
+    fn verify_approval(
+        &self,
+        id: u64,
+        age: (Duration, Option<Duration>),
+        submitted: &RecipeScopeWire,
+        approval: Option<&ApprovalWire>,
+    ) -> Result<(), Failure> {
         let scope = RecipeScope {
             recipe: submitted.recipe.clone(),
             definition: submitted.definition.clone(),
@@ -3223,26 +3297,41 @@ impl RecipeCtx {
             tree: submitted.tree.clone(),
             runner_nonce: submitted.runner_nonce.clone(),
         };
-        let device = self.approvers.verify(&scope, approval).map_err(refuse)?;
-        // Spent on disk before anything starts: the same approval handed
-        // over again, for this job or another, finds the nonce used.
-        let unavailable = |e: &dyn fmt::Display| {
-            eprintln!("shoephone-runner: job {id}: not run: nonce record: {e}");
-            failure("journal_unavailable")
-        };
+        self.check_approval(id, age, Signed::Recipe(&scope), approval)?;
         let record = nonce_record(&self.cfg.state_dir, &submitted.recipe, id)
-            .map_err(|e| unavailable(&e))?;
-        match record.spend(id, &submitted.runner_nonce) {
-            Ok(()) => {}
-            Err(SpendError::Refused(why)) => {
-                eprintln!("shoephone-runner: nonce record for job {id}: {why}");
-                return Err(refuse(Unverified::NonceSpent));
+            .map_err(|e| unrecorded(id, &e))?;
+        spent(id, record.spend(id, &submitted.runner_nonce))
+    }
+
+    /// The same check for a trust or an apply, over the scope this runner
+    /// submitted for `p`: a trust spends its runner nonce, an apply its
+    /// saved plan, before anything is trusted or applied.
+    fn verify_terraform(
+        &self,
+        p: &Pending,
+        age: (Duration, Option<Duration>),
+        approval: Option<&ApprovalWire>,
+    ) -> Result<(), Failure> {
+        let paths =
+            ProjectPaths::new(&self.cfg.state_dir, &p.project).map_err(|e| unrecorded(p.id, &e))?;
+        match &p.scope {
+            JobScopeWire::Trust(submitted) => {
+                let scope = submitted.to_scope();
+                self.check_approval(p.id, age, Signed::Trust(&scope), approval)?;
+                let Some(nonce) = &scope.runner_nonce else {
+                    return Err(unverified(p.id, Unverified::NonceSpent));
+                };
+                spent(p.id, NonceRecord::new(&paths).spend(p.id, nonce))
             }
-            // A fault of this runner's own storage, not of the approval.
-            Err(e @ SpendError::Io(_)) => return Err(unavailable(&e)),
+            JobScopeWire::Apply(submitted) => {
+                let scope = submitted
+                    .to_scope()
+                    .ok_or_else(|| unverified(p.id, Unverified::Malformed))?;
+                self.check_approval(p.id, age, Signed::Apply(&scope), approval)?;
+                spent(p.id, UsedPlans::new(&paths).spend(&scope.plan))
+            }
+            JobScopeWire::Recipe(_) => Err(unverified(p.id, Unverified::Malformed)),
         }
-        eprintln!("shoephone-runner: job {id}: approval by device {device:?} verified");
-        Ok(())
     }
 
     /// Everything between the claim and the command's end. In order: a
@@ -3395,6 +3484,12 @@ pub fn run(cfg: RunnerConfig) -> ExitCode {
         }
     };
     signal::install();
+    let checked = if runner.cfg.checks_terraform() {
+        "required"
+    } else {
+        "off"
+    };
+    eprintln!("shoephone-runner: Terraform approval check: {checked}");
     let mut delay = POLL_INTERVAL;
     loop {
         match runner.startup() {

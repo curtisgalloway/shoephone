@@ -62,6 +62,10 @@ rp_id = "approve.example.internal"
 origins = ["https://approve.example.internal"]
 # Minutes from the submit within which the approval must arrive.
 max_age_minutes = 15
+# Also check the approval of a trust and of an apply here, against the
+# [approvers] below, which then must list at least one. Off by default.
+# Turn it on last: RUNNER.md, "Checking Terraform approvals".
+# terraform = "required"
 
 # One table per approver device goes here. The tables come ONLY from
 # `shoephoned devices --export-keys`, run at the daemon's console when a

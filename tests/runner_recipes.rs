@@ -98,6 +98,7 @@ fn approval_table() -> ApprovalConfig {
         origins: vec!["http://localhost".into()],
         allow_synced_credentials: false,
         max_age_minutes: 15,
+        terraform: Default::default(),
     }
 }
 

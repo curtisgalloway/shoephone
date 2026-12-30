@@ -116,6 +116,31 @@ fn check_config_reports_recipe_errors_without_starting() {
     assert_eq!(out.status.code(), Some(3), "{out:?}");
 }
 
+/// `run` and `check-config` load the file the same way, so what one refuses
+/// the other does.
+#[test]
+fn a_required_terraform_check_with_no_approver_is_refused_by_both_verbs() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("r.toml");
+    std::fs::write(
+        &file,
+        format!(
+            "{EXAMPLE}\n[approval]\nrp_id = \"approve.example.internal\"\n\
+             origins = [\"https://approve.example.internal\"]\nterraform = \"required\"\n"
+        ),
+    )
+    .unwrap();
+    for verb in ["check-config", "run"] {
+        let out = runner(&["--config", file.to_str().unwrap(), verb]);
+        assert!(!out.status.success(), "{verb}: {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("needs at least one [approvers]"),
+            "{verb}: {err}"
+        );
+    }
+}
+
 #[test]
 fn check_config_says_when_recipes_have_no_approver_and_lists_the_ones_there_are() {
     let dir = tempfile::tempdir().unwrap();
