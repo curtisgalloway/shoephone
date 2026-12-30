@@ -547,7 +547,7 @@ const withChallenge = async (job, bytes) => {
   { const j = await signed(pin); j.scope.tree = 'd'.repeat(64); await refused(j, 'the tree digest changed after the challenge'); }
   { const j = await signed(pin); j.scope.tree = null; delete j.display.recipe.source; await refused(j, 'the tree dropped after the challenge'); }
   // The commit id is hex of a fixed length, and the subject one readable
-  // line: the rules of src/text.rs.
+  // line: the rules of crates/approver/src/text.rs.
   for (const bad of ['', 'a1b2c3d4'.repeat(5).toUpperCase(), 'a'.repeat(39), 'a'.repeat(41), 'a'.repeat(63), 'g'.repeat(40), 'a'.repeat(39) + ' ', 'a'.repeat(39) + '\n', String.fromCharCode(0x430).repeat(40), 7]) {
     await refused(await signed(j => { pin(j); j.display.recipe.source.commit = bad; }), 'commit ' + JSON.stringify(bad));
   }
@@ -762,8 +762,9 @@ fn rust_side() -> String {
             plain.push(cp);
         }
     }
-    // Commit ids and subject lines, each with what `src/text.rs` says of
-    // it, for the page's own copy of the two rules to be held to.
+    // Commit ids and subject lines, each with what
+    // `crates/approver/src/text.rs` says of it, for the page's own copy of the
+    // two rules to be held to.
     let commits: Vec<serde_json::Value> = [
         "a1b2c3d4".repeat(5),
         "f0".repeat(32),

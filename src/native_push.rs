@@ -24,9 +24,10 @@ impl Sender {
         Ok(Self { agent, apns })
     }
 
-    /// Send without blocking the caller: the topic's pushes one after another
-    /// on a blocking thread, and APNs' one after another on a task. Failures
-    /// are logged, never retried.
+    /// Send without blocking a caller inside the runtime: the topic's pushes
+    /// one after another on a blocking thread, and APNs' one after another on
+    /// a task. Outside a runtime the topic's are sent on the caller's thread
+    /// and APNs' are dropped. Failures are logged, never retried.
     pub fn deliver(&self, batch: Vec<PushRequest>) {
         let (ntfy, apns): (Vec<_>, Vec<_>) =
             batch.into_iter().partition(|r| r.channel == Channel::Ntfy);
@@ -46,12 +47,17 @@ impl Sender {
                 Err(_) => send(),
             }
         }
-        // APNs is async and needs the runtime; outside one there is nothing
-        // to push to anyway.
+        // APNs is async and needs the runtime.
         if !apns.is_empty()
             && let Some(client) = &self.apns
-            && let Ok(h) = tokio::runtime::Handle::try_current()
         {
+            let Ok(h) = tokio::runtime::Handle::try_current() else {
+                eprintln!(
+                    "shoephoned: apns: no async runtime to send on; {} push(es) dropped",
+                    apns.len()
+                );
+                return;
+            };
             let client = client.clone();
             h.spawn(async move {
                 for request in apns {

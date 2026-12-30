@@ -408,7 +408,9 @@ impl Snapshot {
 }
 
 /// What the audit ledger says about SSH grant ids, for [`Grants::restore`]
-/// to check a snapshot against. The daemon builds it from the ledger file.
+/// to check a snapshot against. It comes from [`Storage::ledger_facts`].
+///
+/// [`Storage::ledger_facts`]: crate::storage::Storage::ledger_facts
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LedgerFacts {
     /// Ids with a `requested` line.

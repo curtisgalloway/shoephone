@@ -11,7 +11,7 @@ use std::time::SystemTime;
 
 use crate::grant::LedgerFacts;
 use crate::storage::Storage;
-use crate::store::{Device, EnrollCode, LedgerEntry, TrustRecord, unix};
+use crate::store::{Device, EnrollCode, LedgerEntry, TrustRecord, parse_devices, unix};
 
 #[derive(Debug, Clone)]
 pub struct FileStorage {
@@ -151,7 +151,7 @@ impl FileStorage {
     pub fn load_devices(&self) -> Result<Vec<Device>, String> {
         let path = self.devices_path();
         match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
+            Ok(bytes) => parse_devices(&bytes, &|line| eprintln!("{line}"))
                 .map_err(|e| format!("parsing {}: {e}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(format!("reading {}: {e}", path.display())),

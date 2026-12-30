@@ -1584,7 +1584,7 @@ async fn a_recipe_job_nothing_picks_up_times_out_and_frees_the_slot() {
 /// Rule 1: a claimed recipe whose runner lost track of it ends
 /// `outcome_unknown`, as a claimed apply does. (That a claimed job nobody
 /// reports on lapses to the same result is a state-machine test in
-/// `src/job.rs`.)
+/// `crates/approver/src/job.rs`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recipe_whose_outcome_is_lost_ends_outcome_unknown() {
     let key = runner_key();

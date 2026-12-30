@@ -3,9 +3,9 @@
 //! The user CA: turns a [`grant::Certificate`] into an OpenSSH certificate.
 //!
 //! This is the only module that touches key material. It is deliberately
-//! small: load an ed25519 CA key from a root-only file, canonicalize the
-//! public keys the CLI sends, and sign what [`grant::Grants::issue`] already
-//! decided. Every field on the certificate comes from the grant; nothing here
+//! small: parse an ed25519 CA key from the text the program hands it,
+//! canonicalize the public keys the CLI sends, and sign what
+//! [`grant::Grants::issue`] already decided. Every field on the certificate comes from the grant; nothing here
 //! makes a policy decision.
 
 use std::fmt;

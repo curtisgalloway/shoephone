@@ -10,6 +10,7 @@
 use crate::host::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use webauthn_rs::prelude::SecurityKey;
 
 use crate::grant::Event;
@@ -69,6 +70,76 @@ impl Device {
             _ => None,
         }
     }
+}
+
+/// Read a device list in its stored form. Every [`Storage`] loads through
+/// this, so that a stored attestation certificate never decides whether a
+/// device loads: nothing reads it after enrollment, and a newer certificate
+/// parser may refuse one that an older daemon stored.
+///
+/// A record that does not parse as it is gets one more try with its
+/// attestation data replaced by "None", and `log` is told which device.
+/// Every other field parses as strictly as ever, and a list with a record
+/// that is still bad fails with the error it had at first. Nothing is
+/// written here; the next save drops what was left out.
+pub fn parse_devices(json: &[u8], log: &dyn Fn(&str)) -> Result<Vec<Device>, serde_json::Error> {
+    serde_json::from_slice(json).or_else(|first| {
+        let Ok(records) = serde_json::from_slice::<Vec<&RawValue>>(json) else {
+            return Err(first);
+        };
+        let mut devices = Vec::new();
+        let mut stripped = Vec::new();
+        for record in records {
+            if let Ok(device) = serde_json::from_str::<Device>(record.get()) {
+                devices.push(device);
+            } else if let Some(device) = without_attestation(record.get()) {
+                stripped.push(device.name.clone());
+                devices.push(device);
+            } else {
+                return Err(first);
+            }
+        }
+        for name in stripped {
+            log(&format!(
+                "shoephoned: device {name:?} has stored attestation data that cannot be read; \
+                 loading the device without it"
+            ));
+        }
+        Ok(devices)
+    })
+}
+
+/// The device in `record` with its attestation data replaced by "None", if it
+/// parses that way. The text is spliced, not parsed and written out again,
+/// which would quietly merge a field that appears twice.
+fn without_attestation(record: &str) -> Option<Device> {
+    #[derive(Deserialize)]
+    struct Record<'a> {
+        #[serde(borrow)]
+        key: Key<'a>,
+    }
+    #[derive(Deserialize)]
+    struct Key<'a> {
+        #[serde(borrow)]
+        cred: Cred<'a>,
+    }
+    #[derive(Deserialize)]
+    struct Cred<'a> {
+        #[serde(borrow)]
+        attestation: Attestation<'a>,
+    }
+    #[derive(Deserialize)]
+    struct Attestation<'a> {
+        #[serde(borrow)]
+        data: &'a RawValue,
+    }
+    let found: Record = serde_json::from_str(record).ok()?;
+    let data = found.key.cred.attestation.data.get();
+    // `data` is a slice of `record`, so this is where it starts.
+    let at = data.as_ptr() as usize - record.as_ptr() as usize;
+    let mut spliced = record.to_owned();
+    spliced.replace_range(at..at + data.len(), "\"None\"");
+    serde_json::from_str(&spliced).ok()
 }
 
 /// The enrolled devices' public keys as `[approvers.<handle>]` tables, the

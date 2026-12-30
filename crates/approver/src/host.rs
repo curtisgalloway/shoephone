@@ -16,8 +16,9 @@ pub trait Host: Send + Sync {
     /// One line for the operator: stderr, or the Worker's log.
     fn log(&self, line: &str);
 
-    /// Send these pushes. Never blocks and never fails the caller: what goes
-    /// wrong is logged and the push is not retried.
+    /// Send these pushes. Does not block when called inside the program's
+    /// async runtime, and never fails the caller: what goes wrong, and what
+    /// an implementation cannot send, is logged, and the push is not retried.
     fn deliver(&self, batch: Vec<PushRequest>);
 }
 

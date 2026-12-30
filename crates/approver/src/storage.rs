@@ -40,6 +40,7 @@ pub trait Storage: Send + Sync {
 
     fn save_next_id(&self, next_id: u64) -> Result<(), String>;
 
+    /// Stored JSON is read with [`crate::store::parse_devices`].
     fn load_devices(&self) -> Result<Vec<Device>, String>;
 
     fn save_devices(&self, devices: &[Device]) -> Result<(), String>;
