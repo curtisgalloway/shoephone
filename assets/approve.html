@@ -129,7 +129,7 @@ async function api(path, body) {
   const r = await fetch(path, body === undefined ? {} : {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify(body)});
   const j = await r.json().catch(() => ({}));
   if (!r.ok) {
-    if (r.status === 401) signedOut();
+    if (r.status === 401 || j.code === 'synced_credential') signedOut();
     throw new Error(j.error || `${r.status}`);
   }
   return j;
@@ -137,9 +137,13 @@ async function api(path, body) {
 
 // Only a daemon with sign-in on answers 401. What was on screen is taken off
 // it, so that nothing is approved from a view that can no longer be checked.
-let signedIn = false;
+// Null until the daemon has said which it is. That a session ended stays up
+// until the next sign-in, over every later poll.
+let signedIn = null;
 function signedOut() {
-  $('signintext').textContent = signedIn ? 'Your session has ended. Sign in again.' : 'Sign in to see what is waiting.';
+  if (signedIn !== false) {
+    $('signintext').textContent = signedIn ? 'Your session has ended. Sign in again.' : 'Sign in to see what is waiting.';
+  }
   signedIn = false;
   current = null;
   currentJob = null;

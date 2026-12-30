@@ -210,7 +210,9 @@ pub struct Queued {
 /// The announcement is queued first, so that no removal goes untold, then
 /// the list is saved, then the ledger line written. A lost phone has to go
 /// even with a disk that will take nothing new, so a queue or a ledger that
-/// cannot be written stops nothing; it is reported after the removal.
+/// cannot be written stops nothing; it is reported after the removal. A list
+/// that was not saved for sure is an error that says so: the device may or
+/// may not be gone, and running it again settles it.
 pub fn forget_device(
     storage: &dyn Storage,
     handle: &str,
@@ -227,7 +229,9 @@ pub fn forget_device(
         .collect();
     let change = Announcement::DeviceRemoved;
     let queued = storage.queue_announcement(change);
-    storage.save_devices(&kept)?;
+    storage.save_devices(&kept).map_err(|e| {
+        format!("it is uncertain whether the device was removed; run forget again: {e}")
+    })?;
     let line = LedgerEntry::device_change(change, &gone.name, now);
     let ledgered = storage.append_ledger(&[line]);
     ledgered.and(queued).map_err(|e| {

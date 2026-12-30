@@ -486,6 +486,9 @@ impl Storage for Faulty {
     fn load_or_create_seal_key(&self) -> Result<[u8; 32], String> {
         self.inner.load_or_create_seal_key()
     }
+    fn replace_seal_key(&self) -> Result<[u8; 32], String> {
+        self.inner.replace_seal_key()
+    }
     fn queue_announcement(&self, announcement: Announcement) -> Result<(), String> {
         self.failing.take("queue_announcement")?;
         self.inner.queue_announcement(announcement)
@@ -629,6 +632,14 @@ impl Storage for Memory {
     }
     fn load_or_create_seal_key(&self) -> Result<[u8; 32], String> {
         Ok(*self.kept().seal_key.get_or_insert([9; 32]))
+    }
+    fn replace_seal_key(&self) -> Result<[u8; 32], String> {
+        let mut kept = self.kept();
+        let key = kept
+            .seal_key
+            .map_or([10; 32], |k| k.map(|b| b.wrapping_add(1)));
+        kept.seal_key = Some(key);
+        Ok(key)
     }
     fn queue_announcement(&self, change: Announcement) -> Result<(), String> {
         let mut kept = self.kept();
@@ -1069,4 +1080,146 @@ fn a_queue_that_cannot_be_read_stops_an_enrollment_and_not_a_removal() {
     let (done, found) = forget_with("queue-unread", |f| f.fail_next("queue_announcement"));
     assert!(done.is_err(), "reported");
     assert_eq!(found.devices, 0);
+}
+
+#[test]
+fn the_queue_goes_on_where_there_is_no_lock_to_take() {
+    let dir = common::scratch("storage-queue-unlocked");
+    // A lock file that cannot be opened, as where there is no lock.
+    std::fs::create_dir(dir.join("announcements.lock")).unwrap();
+    let storage = FileStorage::new(&dir);
+    storage
+        .queue_announcement(Announcement::DeviceAdded)
+        .unwrap();
+    let id = storage.load_announcements().unwrap()[0].id;
+    storage.drop_announcements(&[id]).unwrap();
+    assert!(storage.load_announcements().unwrap().is_empty());
+}
+
+#[test]
+fn a_device_list_not_saved_for_sure_is_reported_as_uncertain() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = common::scratch("storage-forget-unsynced");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/state-f5b2a08");
+    std::fs::copy(fixtures.join("devices.json"), dir.join("devices.json")).unwrap();
+    let storage = FileStorage::new(&dir);
+    let devices = storage.load_devices().unwrap();
+    // Written and renamed into, but the directory cannot be opened to sync it.
+    let mode = |mode| {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o300);
+    if std::fs::File::open(&dir).is_ok() {
+        mode(0o700);
+        return; // Root opens it whatever it says.
+    }
+    let done = shoephone::store::forget_device(&storage, &devices[0].handle(), SystemTime::now());
+    mode(0o700);
+    let why = done.unwrap_err();
+    assert!(why.contains("uncertain"), "{why}");
+    assert!(why.contains("run forget again"), "{why}");
+    assert_eq!(storage.load_devices().unwrap().len(), devices.len() - 1);
+}
+
+#[test]
+fn a_start_removes_what_unfinished_key_and_queue_writes_left() {
+    let dir = common::scratch("storage-leftovers");
+    let storage = FileStorage::new(&dir);
+    let leftovers = [
+        "seal.key.123",
+        "seal.key.tmp.123",
+        "seal.tmp.123",
+        "announcements.tmp.123",
+    ];
+    let kept = ["seal.key", "announcements.json", "seal.key.old", "notes"];
+    for name in leftovers.iter().chain(&kept) {
+        std::fs::write(dir.join(name), "x").unwrap();
+    }
+    let _lock = storage.lock().unwrap();
+    storage.remove_temp_files().unwrap();
+    for name in leftovers {
+        assert!(!dir.join(name).exists(), "{name}");
+    }
+    for name in kept {
+        assert!(dir.join(name).exists(), "{name}");
+    }
+}
+
+/// Delivers only when told to, and says when it was asked.
+struct Held {
+    asked: Mutex<std::sync::mpsc::Sender<()>>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+    sent: Mutex<usize>,
+}
+
+impl Host for Held {
+    fn now(&self) -> SystemTime {
+        SystemTime::now()
+    }
+
+    fn monotonic(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn log(&self, _line: &str) {}
+
+    fn deliver(&self, batch: Vec<PushRequest>) {
+        if batch.is_empty() {
+            return;
+        }
+        self.asked.lock().unwrap().send(()).unwrap();
+        self.release.lock().unwrap().recv().unwrap();
+        *self.sent.lock().unwrap() += batch.len();
+    }
+}
+
+#[test]
+fn an_alert_stays_queued_until_the_sender_has_it() {
+    let dir = common::scratch("storage-queue-overlap");
+    let (ca_key, mut config) = {
+        let ca_key = dir.join("user_ca");
+        UserCa::generate("test CA")
+            .unwrap()
+            .write_openssh_file(&ca_key)
+            .unwrap();
+        let config = common::test_config(&dir, &ca_key, None, &[], &[]);
+        (ca_key, config)
+    };
+    config.notify = Some(shoephone::notify::NotifyConfig {
+        url: "http://127.0.0.1:9/topic".to_owned(),
+        token: None,
+        click: None,
+    });
+    let secrets = Secrets {
+        ca_key: std::fs::read_to_string(&ca_key).unwrap(),
+        apns_key: None,
+    };
+    let (asked, was_asked) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let host = Arc::new(Held {
+        asked: Mutex::new(asked),
+        release: Mutex::new(released),
+        sent: Mutex::new(0),
+    });
+    let storage = Box::new(FileStorage::new(&dir));
+    let daemon = Daemon::new(config, secrets, storage, host.clone()).unwrap();
+    FileStorage::new(&dir)
+        .queue_announcement(Announcement::DeviceRemoved)
+        .unwrap();
+    let wait = std::time::Duration::from_millis(300);
+    std::thread::scope(|runs| {
+        runs.spawn(|| daemon.reap_expired());
+        was_asked.recv().unwrap();
+        let second = runs.spawn(|| daemon.reap_expired());
+        std::thread::sleep(wait);
+        let waiting = FileStorage::new(&dir).load_announcements().unwrap();
+        let second_done = second.is_finished();
+        // Let both runs end before anything here can fail.
+        release.send(()).unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert!(!second_done, "the second run did not wait");
+    });
+    assert_eq!(*host.sent.lock().unwrap(), 1);
+    let waiting = FileStorage::new(&dir).load_announcements().unwrap();
+    assert!(waiting.is_empty());
 }

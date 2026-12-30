@@ -898,6 +898,8 @@ const assert = require('node:assert/strict');
   signedInNow = false;
   await refresh();
   assert.equal(at('signintext').textContent, 'Your session has ended. Sign in again.');
+  await refresh();
+  assert.equal(at('signintext').textContent, 'Your session has ended. Sign in again.', 'a later poll keeps it');
   assert.equal(hidden.signin, false);
   assert.equal(hidden.pending, true);
   assert.equal(hidden.windows, true);

@@ -13,8 +13,9 @@
 //! The daemon checks that the signer is known, that the timestamp is within
 //! 60 s of its clock and that the signature verifies, and only then that the
 //! nonce is new. For a runner the time is checked before the signature; a
-//! caller is told that the clocks differ only once its signature holds, so
-//! that a stranger learns no caller's name. A nonce is recorded only after
+//! caller is told that the clocks differ only once its signature holds. A
+//! caller's name is not a secret: the daemon reads a body only for a name it
+//! knows, and a stranger can see that. A nonce is recorded only after
 //! the signature verifies, so a sender without a key cannot fill the cache,
 //! or change it at all. [`Verifier::check`] is the part that changes nothing,
 //! and needs no lock.

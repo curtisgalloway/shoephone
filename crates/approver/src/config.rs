@@ -71,8 +71,10 @@ pub struct Config {
     pub runners: BTreeMap<String, RunnerConfig>,
     /// The programs that may ask for things, by name, each with the key it
     /// signs its requests with. With this table, even an empty one, every
-    /// route but the page and enrollment takes only signed requests; without
-    /// it, as before, none but the runners' do.
+    /// route takes only what `access::ROUTES` names for it: a caller's or a
+    /// runner's signature, a device's headers or cookie, or nothing for the
+    /// page, enrollment and sign-in. Without it, as before, only the
+    /// runners' routes ask for anything.
     #[serde(default)]
     pub callers: Option<BTreeMap<String, CallerConfig>>,
     /// Terraform projects, each served by exactly one configured runner.

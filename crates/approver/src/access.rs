@@ -209,6 +209,15 @@ fn claim(scheme: &Scheme, headers: &HeaderMap) -> Option<Claim> {
     })
 }
 
+/// The runner routes whose signature names the job the body does. The poll
+/// and the catalog upload are signed for no job, whatever their bodies hold.
+const JOB_IN_BODY: &[&str] = &[
+    "/api/runner/submit",
+    "/api/runner/refuse",
+    "/api/runner/claim",
+    "/api/runner/finish",
+];
+
 /// The `id` a runner request body names, read before the signature is
 /// checked only so the signed message can be rebuilt. Nothing else in the
 /// body is looked at until the signature holds.
@@ -356,7 +365,9 @@ async fn identify(
             Some(_) => {}
         }
     }
-    let id = if route.path.contains("{id}") {
+    // A caller signs the path it sent, so its handler reads the id, once the
+    // signature holds.
+    let id = if signs == Signs::Runner && route.path.contains("{id}") {
         match Path::<u64>::from_request_parts(&mut parts, &()).await {
             Ok(Path(id)) => Some(id),
             Err(rejected) if !on => return Err(rejected.into_response()),
@@ -383,7 +394,13 @@ async fn identify(
                 Some(id) => route.path.replace("{id}", &id.to_string()),
                 None => route.path.to_owned(),
             };
-            (route.method.as_str(), path, id.or_else(|| body_id(&signed)))
+            let named = || {
+                JOB_IN_BODY
+                    .contains(&route.path)
+                    .then(|| body_id(&signed))
+                    .flatten()
+            };
+            (route.method.as_str(), path, id.or_else(named))
         }
         Signs::Caller => (parts.method.as_str(), parts.uri.path().to_owned(), None),
     };

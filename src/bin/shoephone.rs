@@ -176,6 +176,7 @@ fn run(args: &[String]) -> Status {
     match (verb, host) {
         (Some("doctor"), _) => doctor(&opts),
         (Some("keygen"), None) => keygen(&opts),
+        (Some("keygen"), Some(_)) => keygen_usage(),
         (Some("status"), _) => status(&opts),
         (Some("request"), Some(h)) => request(&opts, h),
         (Some("renew"), Some(h)) => renew(&opts, h),
@@ -223,12 +224,16 @@ fn caller_key_path() -> Result<PathBuf, String> {
     Ok(Session::default_dir()?.join("caller_ed25519"))
 }
 
+/// `caller = "..."` in the config file.
+fn configured_caller() -> Option<String> {
+    config_file()?.get("caller")?.as_str().map(str::to_owned)
+}
+
 /// The caller's name from the config file, and the key to sign with: both, or
 /// requests go unsigned. A key that is there and cannot be used is an error,
 /// not a reason to send unsigned.
 fn caller_key() -> Result<Option<(String, PrivateKey)>, String> {
-    let Some(name) = config_file().and_then(|t| t.get("caller")?.as_str().map(str::to_owned))
-    else {
+    let Some(name) = configured_caller() else {
         return Ok(None);
     };
     let path = caller_key_path()?;
@@ -284,12 +289,16 @@ fn write_new_key(path: &Path, key: &str) -> std::io::Result<()> {
 
 /// `keygen`: make the key this machine signs with, and print the daemon's
 /// table for it. The private half goes to the file and nowhere else.
+fn keygen_usage() -> Status {
+    eprintln!(
+        "shoephone: keygen needs --name, 1 to 64 letters, digits, dots, underscores or hyphens; try --skill"
+    );
+    Status::Usage
+}
+
 fn keygen(opts: &Opts) -> Status {
     let Some(name) = opts.name.as_deref().filter(|n| slug(n)) else {
-        eprintln!(
-            "shoephone: keygen needs --name, 1 to 64 letters, digits, dots, underscores or hyphens; try --skill"
-        );
-        return Status::Usage;
+        return keygen_usage();
     };
     let path = match caller_key_path() {
         Ok(p) => p,
@@ -468,11 +477,17 @@ fn doctor(opts: &Opts) -> Status {
     match &signer {
         Ok(Some((name, _))) => notes.push(format!("signing requests as {name}")),
         Ok(None) => {
-            if let Some(path) = caller_key_path().ok().filter(|p| p.exists()) {
-                notes.push(format!(
+            let path = caller_key_path().ok();
+            match (configured_caller(), path) {
+                (Some(name), Some(path)) => problems.push(format!(
+                    "requests are not signed: caller = {name:?} is configured and {} is not there",
+                    path.display()
+                )),
+                (None, Some(path)) if path.exists() => notes.push(format!(
                     "requests are not signed: {} is there and no caller = \"...\" is configured",
                     path.display()
-                ));
+                )),
+                _ => {}
             }
         }
         Err(e) => problems.push(e.clone()),

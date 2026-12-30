@@ -175,6 +175,10 @@ fn keygen_prints_a_table_the_daemon_reads_as_that_name() {
         let table: toml::Table = printed.parse().unwrap();
         assert!(table["callers"][name]["public_key"].is_str());
     }
+    let m = Machine::new("no-flag");
+    let out = m.run(&["keygen", "laptop"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(err(&out).contains("keygen needs --name"), "{}", err(&out));
     let m = Machine::new("bad-name");
     for args in [&["keygen", "--name", "a b"][..], &["keygen"]] {
         assert_eq!(m.run(args).status.code(), Some(2));
@@ -284,6 +288,21 @@ async fn doctor_reports_a_key_the_daemon_does_not_know() {
         let doctor = m.run(&["doctor"]);
         assert_eq!(doctor.status.code(), Some(11), "{}", err(&doctor));
         assert!(err(&doctor).contains("wrong_caller"), "{}", err(&doctor));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn doctor_reports_a_caller_with_no_key() {
+    let m = Machine::new("no-key");
+    let dir = scratch("caller-no-key-daemon");
+    let (client, _d) = start_config(config(&dir, None, &runner_key())).await;
+    let base = client.base().to_owned();
+    blocking(move || {
+        m.configure(&base, Some("agent"));
+        let doctor = m.run(&["doctor"]);
+        assert_eq!(doctor.status.code(), Some(3), "{}", err(&doctor));
+        assert!(err(&doctor).contains("is not there"), "{}", err(&doctor));
     })
     .await;
 }

@@ -1199,3 +1199,156 @@ async fn a_device_the_ledger_cannot_show_is_not_enrolled() {
     })
     .await;
 }
+
+/// Add `entry` to the saved list `list`, as a damaged file would hold it.
+fn damage(dir: &Path, list: &str, entry: Value) {
+    let path = dir.join("state.json");
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    saved[list].as_array_mut().unwrap().push(entry);
+    std::fs::write(path, serde_json::to_vec(&saved).unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn a_saved_sign_in_that_cannot_be_read_costs_itself_and_every_older_seal() {
+    let s = setup("damaged", true);
+    trust_net(&s.dir);
+    let base = serve(&s.config, &s.host).await;
+    let (s, mut phone, cookie, used, unused, older, job) = blocking(move || {
+        let mut phone = enroll(&s.dir, &base, "phone");
+        let window = s.file_request(&base);
+        approve(&base, &phone.headers(), &mut phone, window);
+        let job = waiting_apply(&s, &base);
+        // Declined, so that there is a cooldown to come back too.
+        let body = json!({ "id": job });
+        post(&base, "/api/decline", &phone.headers(), body).ok();
+        // Signed after the approval, so that the key's counter is in order.
+        let used = phone.signing_in(&base);
+        let unused = phone.signing_in(&base);
+        let older = phone.signing_in(&base);
+        let got = post(&base, "/api/signin/finish", &Vec::new(), used.clone());
+        got.ok();
+        let cookie = got.cookie.unwrap().split(';').next().unwrap().to_owned();
+        (s, phone, cookie, used, unused, older, job)
+    })
+    .await;
+    let before = s.saved();
+    assert!(!before["grants"].is_null());
+    let key = std::fs::read(s.dir.join("seal.key")).unwrap();
+
+    // A session that cannot be read is dropped, and nothing else.
+    damage(&s.dir, "sessions", json!({ "cookie_sha256": 1 }));
+    let base = serve(&s.config, &s.host).await;
+    let (s, cookie, unused) = blocking(move || {
+        get(&base, "/api/pending", &with_cookie(&cookie)).ok();
+        post(&base, "/api/signin/finish", &Vec::new(), unused.clone()).ok();
+        (s, cookie, unused)
+    })
+    .await;
+    assert_eq!(std::fs::read(s.dir.join("seal.key")).unwrap(), key);
+
+    // A used sign-in that cannot be read: no seal made before is taken.
+    damage(&s.dir, "signins", json!({ "nonce": 5 }));
+    let base = serve(&s.config, &s.host).await;
+    let s = blocking(move || {
+        get(&base, "/api/pending", &with_cookie(&cookie)).ok();
+        for body in [used, unused, older] {
+            let got = post(&base, "/api/signin/finish", &Vec::new(), body);
+            assert_eq!(got.refusal(), refusal(403, "bad_signin"));
+        }
+        phone.sign_in(&base);
+        let status = signed(&CALLER, "agent", &s.agent, "GET", "/api/status", b"", None);
+        let status = get(&base, "/api/status", &status).ok();
+        assert_eq!(status["windows"][0]["host"], "web01", "{status}");
+        let path = format!("/api/job/{job}");
+        let headers = signed(&CALLER, "agent", &s.agent, "GET", &path, b"", None);
+        assert_eq!(get(&base, &path, &headers).ok()["id"], job);
+        s
+    })
+    .await;
+    assert_ne!(std::fs::read(s.dir.join("seal.key")).unwrap(), key);
+    let after = s.saved();
+    assert_eq!(
+        after["grants"]["gate"]["cooldown_until"],
+        before["grants"]["gate"]["cooldown_until"]
+    );
+    assert!(
+        !after["grants"]["gate"]["cooldown_until"].is_null(),
+        "{after}"
+    );
+    let lines = s.host.lines.lock().unwrap();
+    for what in ["a saved session", "a saved used sign-in"] {
+        assert!(lines.iter().any(|l| l.contains(what)), "{what}: {lines:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_synced_device_is_refused_once_the_configuration_stops_taking_them() {
+    // Backup eligible, at registration and at every assertion after it.
+    const BE: u8 = 0x08;
+    let mut s = setup("synced", true);
+    s.config.allow_synced_credentials = true;
+    let base = serve(&s.config, &s.host).await;
+    let (mut s, device, cookie) = blocking(move || {
+        open_enrollment(&s.dir, "phone");
+        let none = Headers::new();
+        let ccr = post(&base, "/api/enroll/start", &none, json!({ "code": CODE })).ok();
+        let key = SoftKey::new("localhost", "http://localhost");
+        let challenge = ccr["publicKey"]["challenge"].as_str().unwrap();
+        let user_handle = ccr["publicKey"]["user"]["id"].as_str().unwrap().to_owned();
+        let body = json!({ "code": CODE, "credential": key.register(challenge, 0x45 | BE) });
+        let done = post(&base, "/api/enroll/finish", &none, body).ok();
+        let mut device = Device {
+            key,
+            user_handle,
+            secret: done["push_secret"].as_str().unwrap().to_owned(),
+        };
+        let started = post(&base, "/api/signin/start", &none, json!({})).ok();
+        let challenge = started["options"]["publicKey"]["challenge"]
+            .as_str()
+            .unwrap();
+        let credential = device.key.assert(challenge, 0x05 | BE, &device.user_handle);
+        let body = json!({ "sealed": started["sealed"], "credential": credential });
+        let got = post(&base, "/api/signin/finish", &none, body);
+        got.ok();
+        let cookie = got.cookie.unwrap().split(';').next().unwrap().to_owned();
+        get(&base, "/api/pending", &with_cookie(&cookie)).ok();
+        get(&base, "/api/pending", &device.headers()).ok();
+        (s, device, cookie)
+    })
+    .await;
+    s.config.allow_synced_credentials = false;
+    with_daemon(s, move |_, base| {
+        for headers in [with_cookie(&cookie), device.headers()] {
+            let got = get(&base, "/api/pending", &headers);
+            assert_eq!(got.refusal(), refusal(403, "synced_credential"));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_page_cannot_be_framed() {
+    for callers in [false, true] {
+        with_daemon(setup("framed", callers), |_, base| {
+            let page = ureq::get(format!("{base}/")).call().unwrap();
+            let header = |name: &str| page.headers().get(name).map(|v| v.to_str().unwrap());
+            assert_eq!(
+                header("content-security-policy"),
+                Some("frame-ancestors 'none'")
+            );
+            assert_eq!(header("x-frame-options"), Some("DENY"));
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn enrollment_needs_no_lock_for_the_announcement_queue() {
+    with_daemon(setup("no-lock", false), |s, base| {
+        // A lock file that cannot be opened, as where there is no lock.
+        std::fs::create_dir(s.dir.join("announcements.lock")).unwrap();
+        enroll(&s.dir, &base, "phone");
+        assert_eq!(Store::new(&s.dir).load_devices().unwrap().len(), 1);
+    })
+    .await;
+}

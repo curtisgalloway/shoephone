@@ -621,12 +621,12 @@ pub struct JobStatus {
 
 /// Why a job did not complete, in the runner's words.
 ///
-/// For a recipe job the daemon takes a closed form only, because
-/// `GET /api/job/{id}` serves this without authentication and nothing a
-/// command printed, and no parameter value, may reach it. A refusal before
-/// the approver was asked (`refused`, `plan_failed`) may name parameters in
-/// `addresses`, each `^[a-z_][a-z0-9_]{0,63}$` and at most 32, and carries
-/// no `detail`. A `recipe_failed` carries no `addresses`, and its `detail`
+/// For a recipe job the daemon takes a closed form only, because without a
+/// `[callers]` table `GET /api/job/{id}` serves this without authentication,
+/// and nothing a command printed, and no parameter value, may reach it. A
+/// refusal before the approver was asked (`refused`, `plan_failed`) may name
+/// parameters in `addresses`, each `^[a-z_][a-z0-9_]{0,63}$` and at most 32,
+/// and carries no `detail`. A `recipe_failed` carries no `addresses`, and its `detail`
 /// is absent or an exit status in decimal (`^-?[0-9]{1,11}$`).
 ///
 /// `errors` is the one place Terraform's own words reach the agent, and

@@ -303,9 +303,9 @@ struct SavedState {
     /// The web page's sessions, and the sign-ins that opened one, each left
     /// out when there is none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    sessions: Vec<Session>,
+    sessions: Vec<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    signins: Vec<UsedSignin>,
+    signins: Vec<Value>,
 }
 
 /// The ledger lines of what a caller can do: file, decline and kill.
@@ -328,6 +328,15 @@ fn saved_nonces(verifier: &Verifier) -> Vec<Value> {
         .saved()
         .iter()
         .map(|n| serde_json::to_value(n).unwrap_or_default())
+        .collect()
+}
+
+/// A saved list, each entry as a value of its own, so that a restart reads
+/// each on its own.
+fn values<T: serde::Serialize>(of: &[T]) -> Vec<Value> {
+    of.iter()
+        // None of these fails to serialize; a null is dropped at a restart.
+        .map(|v| serde_json::to_value(v).unwrap_or_default())
         .collect()
 }
 
@@ -377,8 +386,8 @@ impl SavedState {
             certificates: kept(&inner.issued),
             nonces: saved_nonces(&inner.verifier),
             caller_nonces: saved_nonces(&inner.caller_nonces),
-            sessions: inner.sessions.clone(),
-            signins: inner.signins.clone(),
+            sessions: values(&inner.sessions),
+            signins: values(&inner.signins),
         }
     }
 
@@ -684,8 +693,15 @@ impl Daemon {
         }
         let runner_keys = Verifier::new(config.runner_keys()?);
         let caller_keys = config.caller_keys()?.map(Verifier::callers);
+        // A used sign-in that cannot be read is one a seal may still open, so
+        // no seal made before this start is taken: the key is replaced.
+        let forgotten = saved.as_ref().is_some_and(|s| {
+            let unreadable = |v| <UsedSignin as serde::Deserialize>::deserialize(v).is_err();
+            s.signins.iter().any(unreadable)
+        });
         let seal = match caller_keys {
             // Made here, so that no stranger's request is what writes it.
+            Some(_) if forgotten => Some(SealKey(storage.replace_seal_key()?)),
             Some(_) => Some(SealKey(storage.load_or_create_seal_key()?)),
             None => None,
         };
@@ -875,10 +891,10 @@ impl Daemon {
             }
         }
         // A session stands only while its device is enrolled.
-        inner.sessions = state.sessions;
+        inner.sessions = self.read_each("session", state.sessions);
         let devices = &inner.devices;
         inner.sessions.retain(|s| is_enrolled(devices, &s.device));
-        inner.signins = state.signins;
+        inner.signins = self.read_each("used sign-in", state.signins);
         // Drops what is kept beside a job that is no longer there.
         prune_jobs(inner, now);
 
@@ -909,6 +925,22 @@ impl Daemon {
                     ));
                     None
                 }
+            })
+            .collect()
+    }
+
+    /// The entries of a saved list, without the ones that cannot be read.
+    fn read_each<T: serde::de::DeserializeOwned>(&self, what: &str, saved: Vec<Value>) -> Vec<T> {
+        saved
+            .into_iter()
+            .filter_map(|value| {
+                let read = serde_json::from_value(value).ok();
+                if read.is_none() {
+                    self.host.log(&format!(
+                        "shoephoned: a saved {what} cannot be read; dropping it"
+                    ));
+                }
+                read
             })
             .collect()
     }
@@ -1225,8 +1257,9 @@ impl Daemon {
     }
 
     /// Remember the nonce of a request whose signature has verified. The
-    /// outer error is that it could not be saved, the inner that it was
-    /// already used.
+    /// outer error is a failed storage commit, and the inner that the nonce
+    /// was already used. A state file that cannot be written does not refuse
+    /// the request: the write is tried again later.
     pub(crate) fn record_nonce(
         &self,
         signs: Signs,
@@ -1391,6 +1424,10 @@ impl Daemon {
     /// are dropped only after the sender has them, so a stop between the two
     /// sends them again rather than not at all.
     fn announce(&self) {
+        // One run at a time, from the load to the drop: a second one would
+        // find the first one's alerts not yet with the sender and drop them.
+        // The daemon's own lock is not held while sending.
+        let mut announced = self.announced.lock().expect("announced lock");
         let mut waiting = match self.storage.load_announcements() {
             Ok(waiting) => waiting,
             Err(e) => {
@@ -1404,10 +1441,7 @@ impl Daemon {
         if sent.is_empty() {
             return;
         }
-        {
-            let mut announced = self.announced.lock().expect("announced lock");
-            waiting.retain(|q| announced.insert(q.id));
-        }
+        waiting.retain(|q| announced.insert(q.id));
         let (targets, badge) = {
             let mut inner = self.inner.lock().expect("daemon lock");
             let now = self.host.now();
@@ -1753,10 +1787,7 @@ fn reap_activities(inner: &mut Inner, now: SystemTime) -> Vec<ActivityToken> {
         .collect()
 }
 
-/// Every ledger event becomes a push; the device, not the daemon, keeps the
-/// audit trail (DESIGN.md, custody rule 6). The match is exhaustive on
-/// purpose, with no `_` arm: a new `Event` variant does not compile until
-/// someone decides what the phone is told about it.
+/// What the phone is told of a change to the enrolled devices.
 fn push_for_device(change: Announcement) -> Push {
     match change {
         Announcement::DeviceAdded => Push::DeviceAdded,
@@ -1764,6 +1795,10 @@ fn push_for_device(change: Announcement) -> Push {
     }
 }
 
+/// Every ledger event becomes a push; the device, not the daemon, keeps the
+/// audit trail (DESIGN.md, custody rule 6). The match is exhaustive on
+/// purpose, with no `_` arm: a new `Event` variant does not compile until
+/// someone decides what the phone is told about it.
 fn push_for(event: &Event) -> Push {
     match event {
         Event::Requested { .. } => Push::RequestWaiting,
@@ -1834,7 +1869,7 @@ fn push_for_attest(event: &AttestEvent) -> Push {
     }
 }
 
-/// Each device's push token with the kinds it asked for; `None` means all.
+/// What the access middleware asks of the daemon about a device or a page.
 impl Daemon {
     /// Whether the phone's two headers name an enrolled device and hold its
     /// secret. Reads only; nothing is written or logged either way.
@@ -1853,34 +1888,58 @@ impl Daemon {
         };
         let bytes = URL_SAFE_NO_PAD.decode(id).map_err(|_| reenroll())?;
         let inner = self.inner.lock().expect("daemon lock");
-        let device = inner
-            .devices
-            .iter()
-            .find(|d| AsRef::<[u8]>::as_ref(d.key.cred_id()) == bytes)
-            .ok_or_else(reenroll)?;
-        check_push_secret(device.push_secret_sha256.as_deref(), secret).map_err(
-            |_| match device.push_secret_sha256 {
-                Some(_) => refuse("bad_secret", "wrong device secret"),
-                None => reenroll(),
-            },
-        )?;
+        let theirs = |device: &Device| {
+            check_push_secret(device.push_secret_sha256.as_deref(), secret).map_err(
+                |_| match device.push_secret_sha256 {
+                    Some(_) => refuse("bad_secret", "wrong device secret"),
+                    None => reenroll(),
+                },
+            )
+        };
+        self.usable_device(&inner.devices, &bytes, reenroll, theirs)?;
         Ok(id.to_owned())
+    }
+
+    /// The enrolled device with this credential id, once `proof` shows the
+    /// request is from it. A synced credential enrolled while the
+    /// configuration took them is refused once it no longer does.
+    fn usable_device<'a>(
+        &self,
+        devices: &'a [Device],
+        id: &[u8],
+        unknown: impl FnOnce() -> Fail,
+        proof: impl FnOnce(&Device) -> Result<(), Fail>,
+    ) -> Result<&'a Device, Fail> {
+        let device = devices
+            .iter()
+            .find(|d| AsRef::<[u8]>::as_ref(d.key.cred_id()) == id)
+            .ok_or_else(unknown)?;
+        proof(device)?;
+        let cred = webauthn_rs::prelude::Credential::from(device.key.clone());
+        refuse_synced(
+            cred.backup_eligible,
+            cred.backup_state,
+            self.config.allow_synced_credentials,
+        )?;
+        Ok(device)
     }
 
     /// The device whose session `cookie` opens, while it is enrolled.
     pub(crate) fn device_by_cookie(&self, cookie: &str) -> Result<String, Fail> {
         let now = self.host.now();
         let inner = self.inner.lock().expect("daemon lock");
-        signin::session(&inner.sessions, cookie, now)
-            .filter(|s| is_enrolled(&inner.devices, &s.device))
-            .map(|s| URL_SAFE_NO_PAD.encode(AsRef::<[u8]>::as_ref(&s.device)))
-            .ok_or_else(|| {
-                Fail::new(
-                    StatusCode::UNAUTHORIZED,
-                    "session_ended",
-                    "the session has ended; sign in again",
-                )
-            })
+        let ended = || {
+            Fail::new(
+                StatusCode::UNAUTHORIZED,
+                "session_ended",
+                "the session has ended; sign in again",
+            )
+        };
+        let session = signin::session(&inner.sessions, cookie, now).ok_or_else(ended)?;
+        let id: &[u8] = session.device.as_ref();
+        // The session is the proof: it was opened by the device's key.
+        self.usable_device(&inner.devices, id, ended, |_| Ok(()))?;
+        Ok(URL_SAFE_NO_PAD.encode(id))
     }
 
     /// Whether the page's cookie is a `__Host-` one, sent over https only.
@@ -2065,6 +2124,7 @@ async fn signin_finish(State(d): App, Json(body): Json<SigninFinish>) -> Result<
         .into_response())
 }
 
+/// Each device's push token with the kinds it asked for; `None` means all.
 fn push_targets(inner: &Inner) -> Vec<(String, Option<Vec<String>>)> {
     inner
         .devices
@@ -2201,8 +2261,14 @@ fn settle_lapsed(inner: &mut Inner, now: SystemTime, policy: &Policy) {
     inner.attests.tick(now, inner.grants.gate_mut(), policy);
 }
 
-async fn page() -> Html<&'static str> {
-    Html(PAGE)
+/// The page, which no other page may frame: a frame laid over a signed-in
+/// one could turn the approver's clicks into End or Decline.
+async fn page() -> ([(header::HeaderName, &'static str); 2], Html<&'static str>) {
+    let unframed = [
+        (header::CONTENT_SECURITY_POLICY, "frame-ancestors 'none'"),
+        (header::X_FRAME_OPTIONS, "DENY"),
+    ];
+    (unframed, Html(PAGE))
 }
 
 async fn status(State(d): App) -> Reply<StatusReply> {
@@ -2758,12 +2824,13 @@ fn timeout_fits(timeout_minutes: u32, policy: &Policy) -> bool {
     Duration::from_secs(u64::from(timeout_minutes) * 60) < policy.claim_ttl
 }
 
-/// `POST /api/run`: ask for one run of a named recipe. Unauthenticated like
-/// `trust` and `apply`: it shares the gate, the body is bounded, and
-/// nothing runs without the approver's signature. Refused before anything
-/// is queued, ledgered or pushed: an unknown or unavailable recipe, then
-/// whatever admission and the gate refuse, then an oversized parameters
-/// text. The daemon does not read the parameters; the runner checks them.
+/// `POST /api/run`: ask for one run of a named recipe. Without a
+/// `[callers]` table it is unauthenticated, like `trust` and `apply`: it
+/// shares the gate, the body is bounded, and nothing runs without the
+/// approver's signature. Refused before anything is queued, ledgered or
+/// pushed: an unknown or unavailable recipe, then whatever admission and
+/// the gate refuse, then an oversized parameters text. The daemon does not
+/// read the parameters; the runner checks them.
 async fn run(
     State(d): App,
     Extension(by): Extension<Identity>,
@@ -2805,10 +2872,11 @@ async fn run(
     }))
 }
 
-/// `GET /api/recipes`: what an agent may ask for now. Unauthenticated and
-/// read-only. Built from the configuration and the runners' catalogs:
-/// names, descriptions, parameter declarations, digests. A catalog has no
-/// field for a secret's name or value, so none can appear here.
+/// `GET /api/recipes`: what an agent may ask for now. Read-only, and
+/// without a `[callers]` table unauthenticated. Built from the
+/// configuration and the runners' catalogs: names, descriptions, parameter
+/// declarations, digests. A catalog has no field for a secret's name or
+/// value, so none can appear here.
 async fn recipes(State(d): App) -> Reply<RecipesReply> {
     let policy = d.config.policy();
     let recipes = d.with(|inner| {
@@ -2895,7 +2963,8 @@ fn job_status(job: &Job, summary: Option<&SummaryView>, run: Option<&RunView>) -
     }
 }
 
-/// `GET /api/job/{id}`. A runner that signed sees only its own jobs.
+/// `GET /api/job/{id}`. With sign-in on, a runner that signed sees only its
+/// own jobs.
 async fn job(
     State(d): App,
     Extension(by): Extension<Identity>,
@@ -2977,9 +3046,10 @@ fn approver_key(device: &Device) -> Option<ApproverKey> {
 }
 
 /// `POST /api/attest`: an outside service's statement for the approver to
-/// sign. Unauthenticated like `request`: it is rate-capped by the shared
-/// gate, the service must be configured, and nothing comes of it without
-/// the approver's signature, which the service checks itself.
+/// sign. Without a `[callers]` table it is unauthenticated, like `request`:
+/// it is rate-capped by the shared gate, the service must be configured,
+/// and nothing comes of it without the approver's signature, which the
+/// service checks itself.
 async fn attest(
     State(d): App,
     Extension(by): Extension<Identity>,
@@ -3450,7 +3520,9 @@ async fn enroll_start(
 /// code, and only then add the device to `inner.devices`. A stop or a
 /// failure at any step can leave an enrollment recorded and announced that
 /// did not happen, and never a device that neither shows. A failure after
-/// the ledger line is followed by a removal, so that the record ends true.
+/// the ledger line is followed by a removal, so that the record ends true,
+/// unless the old device list cannot be written back: then no removal is
+/// recorded and the `device_added` line stands.
 async fn enroll_finish(
     State(d): App,
     Json(body): Json<EnrollFinish<RegisterPublicKeyCredential>>,
@@ -4217,13 +4289,13 @@ fn check_no_errors(f: &Failure, what: &str) -> Result<(), Fail> {
     }
 }
 
-/// Hold a recipe job's failure to a closed form before it is kept: it is
-/// served without authentication by `GET /api/job/{id}`, and nothing a
-/// command printed, and no parameter value, may reach it, whatever the
-/// runner sent. A refusal before the approver was asked (`ended` false)
-/// may name parameters, as the runner's own checks do, and carries no
-/// detail. A failed run (`ended` true) names nothing, and its detail is
-/// absent or an exit status in decimal.
+/// Hold a recipe job's failure to a closed form before it is kept: without
+/// a `[callers]` table `GET /api/job/{id}` serves it without
+/// authentication, and nothing a command printed, and no parameter value,
+/// may reach it, whatever the runner sent. A refusal before the approver
+/// was asked (`ended` false) may name parameters, as the runner's own
+/// checks do, and carries no detail. A failed run (`ended` true) names
+/// nothing, and its detail is absent or an exit status in decimal.
 fn check_recipe_failure(f: &Failure, ended: bool) -> Result<(), Fail> {
     check_no_errors(f, "a recipe job")?;
     if ended {
@@ -4750,12 +4822,13 @@ async fn runner_finish(
     }
 }
 
-/// Check the run report a finish carries, before anything changes. It is
-/// served without authentication by `GET /api/job/{id}`, so the daemon
-/// holds it to the runner's own limits whatever the runner sent: `ran`
-/// needs a report with exit status 0; `recipe_failed` may carry one but no
-/// fields; no other result may carry one at all. Each field name is a plain
-/// name and each value one readable line.
+/// Check the run report a finish carries, before anything changes. Without
+/// a `[callers]` table `GET /api/job/{id}` serves it without
+/// authentication, so the daemon holds it to the runner's own limits
+/// whatever the runner sent: `ran` needs a report with exit status 0;
+/// `recipe_failed` may carry one but no fields; no other result may carry
+/// one at all. Each field name is a plain name and each value one readable
+/// line.
 fn check_run(req: &FinishBody) -> Result<(), Fail> {
     let Some(run) = &req.run else {
         return match req.result.as_str() {

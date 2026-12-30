@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Curtis Galloway
 // SPDX-License-Identifier: Apache-2.0
-//! Sign-in: with a `[callers]` table every route but the page and enrollment
-//! refuses whoever has not signed the request, and without one nothing
-//! changes. Driven by the daemon's own route table.
+//! Sign-in: with a `[callers]` table every route but the page, enrollment
+//! and sign-in refuses whoever does not show the credential the route names,
+//! and without one nothing changes. Driven by the daemon's own route table.
 
 mod common;
 
@@ -560,4 +560,52 @@ async fn a_runner_sees_only_its_own_jobs() {
         assert_eq!(send(&base, "GET", &path, &caller, b"").json()["id"], id);
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_bad_id_is_told_only_to_a_caller_whose_signature_holds() {
+    let s = setup("bad-id", true);
+    let (base, _host) = run(&s.config).await;
+    blocking(move || {
+        for path in ["/api/job/abc", "/api/request/abc", "/api/attest/abc"] {
+            let good = s.agent().at(unix(), path, "GET", path, b"", None);
+            assert_eq!(send(&base, "GET", path, &good, b"").http, 400, "{path}");
+            // No name, known or not, is told apart by what is signed wrong.
+            for name in ["agent", "nobody"] {
+                let forged = Signer {
+                    scheme: &CALLER,
+                    key: &s.r1,
+                    name,
+                };
+                let headers = forged.at(unix(), name, "GET", path, b"", None);
+                assert_eq!(
+                    send(&base, "GET", path, &headers, b"").refusal(),
+                    (401, "wrong_caller".into()),
+                    "{path} {name}"
+                );
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_poll_is_signed_for_no_job_whatever_its_body_holds() {
+    for callers in [false, true] {
+        let s = setup("poll-id", callers);
+        let (base, _host) = run(&s.config).await;
+        blocking(move || {
+            for path in ["/api/runner/poll", "/api/runner/recipes"] {
+                let body: &[u8] = if path.ends_with("poll") {
+                    br#"{"id":7}"#
+                } else {
+                    br#"{"id":7,"recipes":[]}"#
+                };
+                let headers = s.r1().at(unix(), path, "POST", path, body, None);
+                let got = send(&base, "POST", path, &headers, body);
+                assert_eq!(got.http, 200, "{path} {callers}: {}", got.json());
+            }
+        })
+        .await;
+    }
 }
