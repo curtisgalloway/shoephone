@@ -82,12 +82,17 @@ impl FileStorage {
             seal || (name.starts_with("state.") && name.contains("tmp."))
         })?;
         remove_files(&self.blobs_dir(), |name| name.contains("tmp."))?;
-        match self.locked("announcements.lock") {
-            Ok(_lock) => remove_files(&self.dir, |name| {
-                name.strip_prefix("announcements.tmp.").is_some_and(is_pid)
-            }),
-            Err(_) => Ok(()),
+        let queue = |name: &str| name.strip_prefix("announcements.tmp.").is_some_and(is_pid);
+        // Looked for first, so that a start makes no lock file for nothing.
+        let left = fs::read_dir(&self.dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| queue(&entry.file_name().to_string_lossy()));
+        if left && let Ok(_lock) = self.locked("announcements.lock") {
+            remove_files(&self.dir, queue)?;
         }
+        Ok(())
     }
 
     fn devices_path(&self) -> PathBuf {

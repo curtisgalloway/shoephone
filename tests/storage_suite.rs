@@ -1125,6 +1125,8 @@ fn a_device_list_not_saved_for_sure_is_reported_as_uncertain() {
 fn a_start_removes_what_unfinished_key_and_queue_writes_left() {
     let dir = common::scratch("storage-leftovers");
     let storage = FileStorage::new(&dir);
+    storage.remove_temp_files().unwrap();
+    assert!(!dir.join("announcements.lock").exists());
     let leftovers = [
         "seal.key.123",
         "seal.key.tmp.123",
