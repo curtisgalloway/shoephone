@@ -418,3 +418,69 @@ async fn wants_catalog(base: &str, key: &PrivateKey) -> bool {
     })
     .await
 }
+
+/// A trust job, planned and approved.
+async fn approved_trust(rig: &Rig) -> u64 {
+    let id = rig.file_trust().await;
+    rig.plan(id, "+ x\n").await;
+    let url = format!("{}/api/test/approve_job", rig.client.base());
+    blocking(move || ureq::post(url).send_json(json!({ "id": id })).unwrap()).await;
+    id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_that_cannot_be_saved_is_refused_and_can_be_retried() {
+    let mut rig = Rig::new("claim-unsaved").await;
+    let id = approved_trust(&rig).await;
+    // An approval assertion of the kind the claim hands out, once.
+    let mut state = rig.state_file();
+    let approval = json!({
+        "nonce": "n", "credential_id": "c", "authenticator_data": "a",
+        "client_data_json": "j", "signature": "s",
+    });
+    state["approvals"][id.to_string()] = approval.clone();
+    rig.write_state_file(&state);
+    rig.restart().await;
+
+    // A directory where the state file goes: nothing can be saved there.
+    let path = rig.dir.join("state.json");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir_all(path.join("in-the-way")).unwrap();
+    let ledger = std::fs::read(rig.dir.join("ledger.jsonl")).unwrap();
+    for _ in 0..2 {
+        let reply = rig.claim(id).await;
+        assert_eq!(
+            (reply.http, reply.code().as_str()),
+            (503, "state_unavailable")
+        );
+        assert!(!reply.json().to_string().contains("candidate"));
+        assert_eq!(rig.job_state(id).await, "approved");
+    }
+    assert_eq!(
+        std::fs::read(rig.dir.join("ledger.jsonl")).unwrap(),
+        ledger,
+        "a claim writes no ledger line"
+    );
+
+    std::fs::remove_dir_all(&path).unwrap();
+    let reply = rig.claim(id).await;
+    assert_eq!(reply.http, 200, "{}", String::from_utf8_lossy(&reply.body));
+    assert_eq!(reply.json()["approval"], approval);
+    let body = json!({ "id": id, "result": "trusted" });
+    let reply = rig.runner("/api/runner/finish", body, Some(id)).await;
+    assert_eq!(reply.http, 200, "{}", String::from_utf8_lossy(&reply.body));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claimed_job_is_never_handed_out_after_a_restart() {
+    let mut rig = Rig::new("claim-restart").await;
+    let id = approved_trust(&rig).await;
+    assert_eq!(rig.claim(id).await.http, 200);
+    rig.restart().await;
+    let reply = rig.claim(id).await;
+    assert_eq!(reply.code(), "already_claimed", "{}", reply.http);
+    let body = json!({ "id": id, "result": "trusted" });
+    let reply = rig.runner("/api/runner/finish", body, Some(id)).await;
+    assert_eq!(reply.http, 200, "{}", String::from_utf8_lossy(&reply.body));
+    assert_eq!(rig.job_state(id).await, "done");
+}

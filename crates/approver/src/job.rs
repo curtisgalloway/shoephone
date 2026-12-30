@@ -293,6 +293,9 @@ struct Entry {
     claimed_at: Option<SystemTime>,
     /// When the job reached `Done`, for [`Jobs::prune`].
     done_at: Option<SystemTime>,
+    /// The scope a claim by this instance took, for [`Jobs::unclaim`].
+    #[serde(skip)]
+    claimed_from: Option<JobScope>,
 }
 
 impl Entry {
@@ -632,6 +635,12 @@ impl Jobs {
     /// approval, and an approved or claimed one has. A finished job can
     /// grant nothing and needs no line. A job whose project or recipe now
     /// has another runner, or none, is dropped whatever its state.
+    ///
+    /// The ledger proves that a job was filed and approved, not what was
+    /// approved: no line carries a digest of the scope. Someone who can
+    /// write `state.json` can normally write the ledger too, and a recipe's
+    /// runner checks the approver's signature over the scope itself. A
+    /// Terraform runner does not do that yet.
     pub fn restore(&mut self, snapshot: JobsSnapshot, ledger: &LedgerFacts) -> Vec<Dropped> {
         let mut dropped = Vec::new();
         for value in snapshot.jobs {
@@ -927,6 +936,7 @@ impl Jobs {
             claim_ttl: policy.claim_ttl,
             claimed_at: None,
             done_at: None,
+            claimed_from: None,
         });
         Ok(job)
     }
@@ -1197,6 +1207,28 @@ impl Jobs {
         Ok(())
     }
 
+    /// Take back the claim just made, which the daemon could not save: the
+    /// job is `Approved` again, as it was before [`Jobs::claim`]. A claim
+    /// writes no ledger line, so there is none to contradict this. Only for
+    /// use under the lock the claim was made under, before anything has been
+    /// handed out. `false` if `id` has no claim of this instance's to take
+    /// back.
+    pub fn unclaim(&mut self, id: u64) -> bool {
+        let Some(i) = self.index(id) else {
+            return false;
+        };
+        let entry = &mut self.entries[i];
+        if entry.job.state != JobState::Claimed {
+            return false;
+        }
+        let Some(scope) = entry.claimed_from.take() else {
+            return false;
+        };
+        entry.job.state = JobState::Approved { scope };
+        entry.claimed_at = None;
+        true
+    }
+
     /// The runner takes the approval, once, and gets the scope that was
     /// signed. A trust whose baseline moved, or an apply whose revision is no
     /// longer trusted (a live `untrust`), is refused instead, with no strike.
@@ -1232,6 +1264,7 @@ impl Jobs {
                 }
                 entry.job.state = JobState::Claimed;
                 entry.claimed_at = Some(now);
+                entry.claimed_from = Some(scope.clone());
                 Ok(scope)
             }
             JobState::Claimed => Err(Refusal::AlreadyClaimed),
@@ -3567,6 +3600,18 @@ mod tests {
         #[test]
         fn claimed() {
             row("claimed", &ended(), Some(true));
+        }
+
+        #[test]
+        fn a_claim_is_taken_back_once() {
+            let mut rig = Rig::new();
+            at("approved", 7, &mut rig);
+            let before = rig.jobs.snapshot().jobs;
+            rig.jobs.claim(t(4), "runner-a", 7).unwrap();
+            assert!(rig.jobs.unclaim(7));
+            assert_eq!(rig.jobs.snapshot().jobs, before);
+            assert!(!rig.jobs.unclaim(7), "nothing left to take back");
+            rig.jobs.claim(t(5), "runner-a", 7).unwrap();
         }
 
         #[test]

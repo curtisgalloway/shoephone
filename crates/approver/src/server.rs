@@ -910,7 +910,9 @@ impl Daemon {
     /// the disk then recovers, and the daemon restarts before the next retry
     /// lands. In that case alone a killed window is open again after the
     /// restart, until its approved end.
-    fn persist_state(&self, inner: &mut Inner) {
+    ///
+    /// Returns whether the file now holds what is in memory.
+    fn persist_state(&self, inner: &mut Inner) -> bool {
         let current = SavedState::of(inner);
         if inner
             .saved
@@ -918,12 +920,13 @@ impl Daemon {
             .is_some_and(|saved| saved.same_state(&current))
         {
             self.remove_dead_blobs(inner);
-            return;
+            return true;
         }
         match Self::write_state(self.storage.as_ref(), &current) {
             Ok(()) => {
                 inner.saved = Some(current);
                 self.remove_dead_blobs(inner);
+                true
             }
             Err(e) => {
                 self.host.log(&format!(
@@ -935,6 +938,7 @@ impl Daemon {
                         "shoephoned: {e}; a restart may load an older saved state"
                     ));
                 }
+                false
             }
         }
     }
@@ -989,6 +993,19 @@ impl Daemon {
         f: impl FnOnce(&mut Inner) -> Result<(T, U), Fail>,
         undo: impl FnOnce(&mut Inner, U),
     ) -> Result<T, Fail> {
+        self.audited_and_saved(f, undo, false)
+    }
+
+    /// [`Daemon::audited_or_undo`], and with `must_save` for a change that
+    /// may not be answered until it is saved: if the state cannot be
+    /// written, `undo` runs under the same lock and the caller is told
+    /// `state_unavailable`.
+    fn audited_and_saved<T, U>(
+        &self,
+        f: impl FnOnce(&mut Inner) -> Result<(T, U), Fail>,
+        undo: impl FnOnce(&mut Inner, U),
+        must_save: bool,
+    ) -> Result<T, Fail> {
         let mut inner = self.inner.lock().expect("daemon lock");
         if inner.ledger_failed.is_some() {
             return Err(Self::ledger_unavailable());
@@ -1001,7 +1018,7 @@ impl Daemon {
                 let out = f(&mut inner);
                 let mut pushes = self.drain_and_append(&mut inner);
                 let append_failed = inner.ledger_failed.is_some();
-                let out = match out {
+                let (mut out, mut taken) = match out {
                     Ok((_, taken)) if append_failed => {
                         if let Some(undo) = undo.take() {
                             undo(&mut inner, taken);
@@ -1010,17 +1027,30 @@ impl Daemon {
                         // not written, so the phone must not be told it
                         // happened.
                         pushes.clear();
-                        Err(Self::ledger_unavailable())
+                        (Err(Self::ledger_unavailable()), None)
                     }
-                    Ok((value, _)) => Ok(value),
-                    Err(e) => Err(e),
+                    Ok((value, taken)) => (Ok(value), Some(taken)),
+                    Err(e) => (Err(e), None),
                 };
                 let targets = push_targets(&inner);
                 let badge = badge_count(&mut inner, self.host.now());
                 let reaped = reap_activities(&mut inner, self.host.now());
                 prune_jobs(&mut inner, self.host.now());
-                self.persist_state(&mut inner);
-                done = Some((out, append_failed, pushes, targets, badge, reaped));
+                if !self.persist_state(&mut inner)
+                    && must_save
+                    && let (Some(taken), Some(undo)) = (taken.take(), undo.take())
+                {
+                    undo(&mut inner, taken);
+                    out = Err(Self::state_unavailable());
+                }
+                done = Some((
+                    std::mem::replace(&mut out, Err(Self::state_unavailable())),
+                    append_failed,
+                    pushes,
+                    targets,
+                    badge,
+                    reaped,
+                ));
                 Ok(())
             })
             .map_err(|e| self.commit_failed(&e))?;
@@ -1033,6 +1063,14 @@ impl Daemon {
             return Err(Self::ledger_unavailable());
         }
         out
+    }
+
+    fn state_unavailable() -> Fail {
+        Fail::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "state_unavailable",
+            "the daemon could not save this, so nothing was handed out; try again",
+        )
     }
 
     fn ledger_unavailable() -> Fail {
@@ -3851,20 +3889,38 @@ async fn runner_claim(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<C
     )?;
     let req: ById = parse_body(&body)?;
     let now = d.host.now();
-    d.audited(|inner| {
-        refresh_trusted(&d, inner)?;
-        let scope = inner.jobs.claim(now, &runner, req.id)?;
-        if let JobScope::Trust(t) = &scope {
-            inner.claimed.insert(req.id, t.clone());
-        }
-        // Handed out once, with the one claim; only a recipe job has one.
-        let approval = inner.approvals.remove(&req.id);
-        prune_jobs(inner, now);
-        Ok(Json(ClaimReply {
-            scope: scope_to_wire(&scope),
-            approval,
-        }))
-    })
+    // The claim is saved before it is answered, so that a restart never
+    // hands the job out again. A claim writes no ledger line, so one that
+    // cannot be saved is taken back with nothing to contradict it, and a
+    // restart then finds the job approved and never yet handed out. A stop
+    // after the save and before the reply leaves it claimed and never
+    // handed out: that is the side to fail on.
+    d.audited_and_saved(
+        |inner| {
+            refresh_trusted(&d, inner)?;
+            let scope = inner.jobs.claim(now, &runner, req.id)?;
+            if let JobScope::Trust(t) = &scope {
+                inner.claimed.insert(req.id, t.clone());
+            }
+            // Handed out once, with the one claim; only a recipe job has
+            // one.
+            let approval = inner.approvals.remove(&req.id);
+            prune_jobs(inner, now);
+            let reply = ClaimReply {
+                scope: scope_to_wire(&scope),
+                approval: approval.clone(),
+            };
+            Ok((Json(reply), approval))
+        },
+        |inner, approval| {
+            inner.jobs.unclaim(req.id);
+            inner.claimed.remove(&req.id);
+            if let Some(approval) = approval {
+                inner.approvals.insert(req.id, approval);
+            }
+        },
+        true,
+    )
 }
 
 async fn runner_finish(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<serde_json::Value> {
