@@ -94,6 +94,37 @@ pub async fn start_runners(
     start_everything(dir, &ca_key, None, projects, runners).await
 }
 
+/// The job a trust record written by hand is credited to: far from the ids
+/// a test's own jobs get, so that its ledger line ends none of them.
+pub const SEEDED_JOB: u64 = 1_000_000;
+
+/// The ledger line that stands behind a trust record a test writes by hand,
+/// without which a daemon drops the record when it starts.
+pub fn ledger_trust(dir: &Path, project: &str, job: u64) {
+    let entry = serde_json::json!({ "at": 1, "kind": "trusted", "host": project, "id": job });
+    let entry = serde_json::from_value(entry).unwrap();
+    shoephone::store::Store::new(dir)
+        .append_ledger(&[entry])
+        .unwrap();
+}
+
+/// [`start_runners`] with [`start_remembering`]: for a test that breaks the
+/// disk under the daemon. A daemon started then would, on purpose, start
+/// with nothing open or not start at all, and one already running keeps in
+/// memory what it could not write, such as that the ledger has failed.
+pub async fn start_broken_disk(
+    dir: &Path,
+    projects: &[(&str, &str)],
+    runners: &[(&str, &PrivateKey)],
+) -> (Client, Arc<Daemon>) {
+    let ca_key = dir.join("user_ca");
+    UserCa::generate("test CA")
+        .unwrap()
+        .write_openssh_file(&ca_key)
+        .unwrap();
+    start_remembering(test_config(dir, &ca_key, None, projects, runners)).await
+}
+
 /// What a runner request came back with.
 pub struct RunnerReply {
     pub http: u16,
@@ -238,14 +269,49 @@ pub fn test_config(
     }
 }
 
-/// Start a daemon with exactly `config`, on a port of its own.
+/// Start a daemon with exactly `config`, on a port of its own. With
+/// `SHOEPHONE_TEST_RESTART=1` it is [`start_forgetful`] instead.
 pub async fn start_config(config: Config) -> (Client, Arc<Daemon>) {
+    if std::env::var_os("SHOEPHONE_TEST_RESTART").is_some_and(|v| v == "1") {
+        return start_forgetful(config).await;
+    }
+    start_remembering(config).await
+}
+
+/// One daemon for the whole test, whatever `SHOEPHONE_TEST_RESTART` says.
+/// Only for a test about something a daemon holds in memory on purpose,
+/// which says which where it calls this.
+pub async fn start_remembering(config: Config) -> (Client, Arc<Daemon>) {
     let daemon = Arc::new(shoephone::native::daemon(config).unwrap());
+    let app = daemon.clone().router();
+    (Client::new(&serve(app).await), daemon)
+}
+
+/// A daemon that remembers nothing between requests: each one is served by a
+/// daemon built fresh from the state directory, as if the process had been
+/// stopped and started in between. Requests take turns, since two daemons
+/// must not share a directory at once. The handle returned is the one built
+/// at the start, for its configuration.
+pub async fn start_forgetful(config: Config) -> (Client, Arc<Daemon>) {
+    let first = Arc::new(shoephone::native::daemon(config.clone()).unwrap());
+    let turn = Arc::new(tokio::sync::Mutex::new(()));
+    let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+        let (config, turn) = (config.clone(), turn.clone());
+        async move {
+            let _turn = turn.lock().await;
+            let daemon = Arc::new(shoephone::native::daemon(config).unwrap());
+            tower::ServiceExt::oneshot(daemon.router(), request).await
+        }
+    });
+    (Client::new(&serve(app).await), first)
+}
+
+/// Serve `app` on a port of its own and return its base URL.
+async fn serve(app: axum::Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = daemon.clone().router();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (Client::new(&format!("http://{addr}")), daemon)
+    format!("http://{addr}")
 }
 
 /// A stand-in ntfy topic: answers every POST with 200 and a closed

@@ -52,7 +52,7 @@ use crate::job::{
     TrustedRevision,
 };
 use crate::notify::{Apns, Notifier, Push};
-use crate::runner_auth::{self, Verifier};
+use crate::runner_auth::{self, Keep, Verifier};
 use crate::scope::{self, Action, ApplyScope, BaselineStatus, Counts, RecipeScope, TrustScope};
 use crate::storage::Storage;
 use crate::store::{self, Device, EnrollCode, LedgerEntry, TrustRecord};
@@ -144,10 +144,10 @@ struct Inner {
     /// uploaded it and already checked. Only entries for recipes the
     /// configuration gives that runner are kept.
     catalogs: BTreeMap<String, Vec<CatalogRecipe>>,
-    /// The runners whose restored catalog lacks a recipe the configuration
-    /// gives them, to be asked again (see [`CATALOG_HEADER`]) while what
-    /// they sent before stays listed.
-    catalog_wanted: BTreeSet<String>,
+    /// The recipes the configuration gave each runner when it sent that
+    /// catalog. One it has been given since is why to ask again (see
+    /// [`CATALOG_HEADER`]) while what it sent stays listed.
+    catalog_asked: BTreeMap<String, BTreeSet<String>>,
     /// What each finished recipe run reported, by job id, for
     /// `GET /api/job`: an exit status, a duration and the declared result
     /// fields. Never ledgered or pushed. Dropped with the job.
@@ -186,7 +186,7 @@ impl Inner {
             verifier: Verifier::new(BTreeMap::new()),
             job_meta: HashMap::new(),
             catalogs: BTreeMap::new(),
-            catalog_wanted: BTreeSet::new(),
+            catalog_asked: BTreeMap::new(),
             runs: HashMap::new(),
             attests: Attests::new(),
             saved: None,
@@ -217,9 +217,9 @@ const STATE_VERSION: u32 = 1;
 
 /// What the daemon saves so a restart loses no request: the grant state, the
 /// Live Activity token of each window so its `end` push can still be sent,
-/// the jobs and attest requests with what is kept beside them, and the
-/// runners' recipe catalogs. WebAuthn ceremonies in progress and the
-/// signed-certificate cache are not saved; a restart drops those.
+/// the jobs and attest requests with what is kept beside them, the runners'
+/// recipe catalogs, the WebAuthn ceremonies in progress, the certificates
+/// that may be handed out again, and the nonces of recent runner calls.
 ///
 /// Each job's entry in a map is a value of its own, read one by one at a
 /// restart, so that one that cannot be read costs only that job. The file can
@@ -249,6 +249,16 @@ struct SavedState {
     runs: Kept,
     #[serde(default)]
     catalogs: BTreeMap<String, Value>,
+    #[serde(default)]
+    approve: Option<Value>,
+    #[serde(default)]
+    enroll: Option<Value>,
+    /// By window id. Certificates are public: without the session's private
+    /// key one is no use.
+    #[serde(default)]
+    certificates: Kept,
+    #[serde(default)]
+    nonces: Vec<Value>,
 }
 
 /// What is saved beside the jobs, by job id.
@@ -278,7 +288,28 @@ impl SavedState {
             catalogs: inner
                 .catalogs
                 .iter()
-                .map(|(runner, c)| (runner.clone(), serde_json::to_value(c).unwrap_or_default()))
+                .map(|(runner, recipes)| {
+                    let saved = serde_json::json!({
+                        "recipes": recipes,
+                        "asked": inner.catalog_asked.get(runner),
+                    });
+                    (runner.clone(), saved)
+                })
+                .collect(),
+            approve: inner
+                .approve
+                .as_ref()
+                .map(|c| serde_json::to_value(&c.over).unwrap_or_default()),
+            enroll: inner
+                .enroll
+                .as_ref()
+                .map(|c| serde_json::to_value(c).unwrap_or_default()),
+            certificates: kept(&inner.issued),
+            nonces: inner
+                .verifier
+                .saved()
+                .iter()
+                .map(|n| serde_json::to_value(n).unwrap_or_default())
                 .collect(),
         }
     }
@@ -295,6 +326,10 @@ impl SavedState {
             && self.approvers == other.approvers
             && self.runs == other.runs
             && self.catalogs == other.catalogs
+            && self.approve == other.approve
+            && self.enroll == other.enroll
+            && self.certificates == other.certificates
+            && self.nonces == other.nonces
     }
 
     /// The ids a restart asks the ledger about.
@@ -319,7 +354,7 @@ struct JobMeta {
 /// already signed so a reuse does not need a fresh signing operation, and
 /// so the caller gets back the exact same certificate string, not merely an
 /// equivalent one.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct CachedCertificate {
     certificate: String,
     serial: u64,
@@ -335,24 +370,64 @@ struct ActivityToken {
     ends_at: SystemTime,
 }
 
-/// What an approval ceremony is over: the SSH request or the Terraform job
-/// that was waiting when it started. At most one of the two exists.
+/// What an approval ceremony is over: the SSH request, job or attest request
+/// that was waiting when it started. At most one of them exists.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 enum CeremonyScope {
     Ssh(Scope),
     Job(JobScope),
     Attest(AttestScope),
 }
 
+impl CeremonyScope {
+    /// The challenge the device signs for this scope and `nonce`, or `None`
+    /// for a scope that cannot be signed.
+    fn challenge(&self, nonce: &str) -> Option<[u8; 32]> {
+        match self {
+            CeremonyScope::Ssh(s) => Some(grant::bound_challenge(s, nonce)),
+            CeremonyScope::Job(s) => s.bytes_to_sign(nonce).map(|b| scope::challenge_of(&b)),
+            CeremonyScope::Attest(s) => s.challenge(nonce),
+        }
+    }
+}
+
 struct ApproveCeremony {
+    /// The part that is saved.
+    over: ApprovalOver,
+    /// The library's state, made from `over` and the enrolled devices; it is
+    /// made again after a restart and never read from a file.
+    auth: SecurityKeyAuthentication,
+}
+
+/// What an approval ceremony is, apart from the library's state.
+///
+/// Changing a saved one gains nothing. The library's state, which names the
+/// keys that may answer and the challenge they must sign, is not saved: it
+/// is made again from the enrolled devices and from the challenge of this
+/// `scope` and `nonce`. The finish then requires the same `id`, `nonce` and
+/// `scope` of what is waiting. So an edited one either describes something
+/// that is not waiting, and is refused, or asks for a signature over what
+/// the phone already shows. A later `started` keeps it open longer, which
+/// gives no one more than starting it again would.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct ApprovalOver {
     id: u64,
     nonce: String,
     scope: CeremonyScope,
-    auth: SecurityKeyAuthentication,
     started: SystemTime,
 }
 
+/// An enrollment in progress. It is saved with the library's state, whose
+/// challenge is random and can be made again from nothing else. A changed
+/// one could move the challenge or widen the algorithms offered, but the
+/// finish still needs the console code, which is enough to enroll a device
+/// without changing anything.
+#[derive(serde::Serialize, serde::Deserialize)]
 struct EnrollCeremony {
     device_name: String,
+    /// The console code it began with, by hash. It comes back only while
+    /// that code is still the open one.
+    code_sha256: String,
     reg: SecurityKeyRegistration,
     started: SystemTime,
 }
@@ -570,7 +645,7 @@ impl Daemon {
                 verifier,
                 job_meta: HashMap::new(),
                 catalogs: BTreeMap::new(),
-                catalog_wanted: BTreeSet::new(),
+                catalog_asked: BTreeMap::new(),
                 runs: HashMap::new(),
                 attests: Attests::new(),
                 saved: None,
@@ -666,6 +741,14 @@ impl Daemon {
         }
         inner.activities = state.activities;
         self.restore_catalogs(inner, state.catalogs);
+        self.restore_certificates(inner, state.certificates);
+        self.restore_ceremonies(inner, state.approve, state.enroll);
+        let nonces = state
+            .nonces
+            .into_iter()
+            .filter_map(|n| serde_json::from_value(n).ok())
+            .collect();
+        inner.verifier.restore(now, self.host.monotonic(), nonces);
         // Drops what is kept beside a job that is no longer there.
         prune_jobs(inner, now);
 
@@ -752,6 +835,101 @@ impl Daemon {
         lacking
     }
 
+    /// Take up the saved certificates that this daemon's CA signed for the
+    /// window they are saved under, as that window is now.
+    fn restore_certificates(&self, inner: &mut Inner, saved: Kept) {
+        let now = self.host.now();
+        let windows = inner.grants.windows(now);
+        for (id, value) in saved {
+            let matching = serde_json::from_value::<CachedCertificate>(value)
+                .ok()
+                .filter(|c| {
+                    windows
+                        .iter()
+                        .any(|w| w.id == id && self.certificate_fits(c, w))
+                });
+            match matching {
+                Some(c) => {
+                    inner.issued.insert(id, c);
+                }
+                None => self.host.log(&format!(
+                    "shoephoned: not restoring the certificate of window {id}: it does not match an open window"
+                )),
+            }
+        }
+    }
+
+    /// Whether `c` is the certificate last issued for `window`: this CA's
+    /// signature over its key, principal, serial and times.
+    fn certificate_fits(&self, c: &CachedCertificate, window: &grant::Window) -> bool {
+        let Ok(cert) = ssh_key::Certificate::from_openssh(&c.certificate) else {
+            return false;
+        };
+        let Ok(subject) = ssh_key::PublicKey::from_openssh(&window.scope.public_key) else {
+            return false;
+        };
+        c.window_ends_at == window.scope.ends_at
+            && window
+                .last_issued
+                .is_some_and(|l| l.serial == c.serial && l.valid_before == c.valid_before)
+            && cert.serial() == c.serial
+            && cert.valid_before() == store::unix(c.valid_before)
+            && cert.public_key() == subject.key_data()
+            && cert.valid_principals() == std::slice::from_ref(&window.scope.principal)
+            && cert.key_id() == format!("shoephone:{}:{}", window.scope.host, c.serial)
+            && cert
+                .validate_at(cert.valid_after(), [&self.ca.fingerprint()])
+                .is_ok()
+    }
+
+    /// Take up the ceremonies that have not expired.
+    fn restore_ceremonies(&self, inner: &mut Inner, approve: Option<Value>, enroll: Option<Value>) {
+        let now = self.host.now();
+        let open = |started: SystemTime| started <= now && started + CEREMONY_TTL > now;
+        if let Some(over) = approve
+            .and_then(|v| serde_json::from_value::<ApprovalOver>(v).ok())
+            .filter(|over| open(over.started) && !inner.devices.is_empty())
+        {
+            let started = over
+                .scope
+                .challenge(&over.nonce)
+                .ok_or_else(|| "its scope cannot be signed".to_owned())
+                .and_then(|bound| self.start_authentication(&inner.devices, &bound));
+            match started {
+                Ok((_, auth)) => inner.approve = Some(ApproveCeremony { over, auth }),
+                Err(e) => self.host.log(&format!(
+                    "shoephoned: not restoring the approval in progress: {e}"
+                )),
+            }
+        }
+        inner.enroll = enroll
+            .and_then(|v| serde_json::from_value::<EnrollCeremony>(v).ok())
+            .filter(|c| open(c.started))
+            .filter(|c| {
+                matches!(
+                    self.storage.load_enroll_code(),
+                    Ok(Some(code)) if code.sha256 == c.code_sha256
+                        && code.device_name == c.device_name
+                        && code.expires_at > store::unix(now)
+                )
+            });
+    }
+
+    /// Start the library's side of an approval: any enrolled device may
+    /// answer, by signing `bound`.
+    fn start_authentication(
+        &self,
+        devices: &[Device],
+        bound: &[u8; 32],
+    ) -> Result<(RequestChallengeResponse, SecurityKeyAuthentication), String> {
+        let keys: Vec<SecurityKey> = devices.iter().map(|x| x.key.clone()).collect();
+        let (challenge, auth) = self
+            .webauthn
+            .start_securitykey_authentication(&keys)
+            .map_err(|e| format!("webauthn: {e}"))?;
+        bind_challenge(challenge, auth, bound)
+    }
+
     /// Take up each runner's catalog, holding it to what an upload is held
     /// to, under the configuration as it is now.
     fn restore_catalogs(&self, inner: &mut Inner, saved: BTreeMap<String, Value>) {
@@ -766,11 +944,16 @@ impl Daemon {
             if configured().next().is_none() {
                 continue;
             }
-            let catalog = serde_json::from_value(value)
+            #[derive(serde::Deserialize)]
+            struct SavedCatalog {
+                recipes: Vec<CatalogRecipe>,
+                asked: BTreeSet<String>,
+            }
+            let saved = serde_json::from_value::<SavedCatalog>(value)
                 .ok()
-                .map(|recipes| CatalogBody { recipes })
-                .filter(|catalog| check_catalog(catalog).is_ok());
-            let Some(mut catalog) = catalog else {
+                .map(|c| (CatalogBody { recipes: c.recipes }, c.asked))
+                .filter(|(catalog, _)| check_catalog(catalog).is_ok());
+            let Some((mut catalog, asked)) = saved else {
                 self.host.log(&format!(
                     "shoephoned: the saved recipe catalog of runner {runner:?} cannot be used; asking again"
                 ));
@@ -779,9 +962,7 @@ impl Daemon {
             catalog
                 .recipes
                 .retain(|r| configured().any(|name| *name == r.name));
-            if configured().any(|name| !catalog.recipes.iter().any(|r| r.name == *name)) {
-                inner.catalog_wanted.insert(runner.clone());
-            }
+            inner.catalog_asked.insert(runner.clone(), asked);
             inner.catalogs.insert(runner, catalog.recipes);
         }
     }
@@ -1629,12 +1810,11 @@ async fn issue(State(d): App, Json(body): Json<IssueBody>) -> Reply<IssueReply> 
                     ends_at: store::unix(cached.window_ends_at),
                 }));
             }
-            // Should not happen: `Grants::issue` said to reuse, but this
-            // daemon has no signed certificate cached for that window
-            // (the cache does not survive a restart, but neither does
-            // `last_issued`, so a fresh process cannot reach this from a
-            // cold cache; a defensive fallback anyway, not the expected
-            // path). Force a fresh certificate rather than fail the call.
+            // `Grants::issue` said to reuse, but no certificate is cached
+            // for that window. The cache is saved along with what `issue`
+            // remembers, so this takes a saved certificate that was dropped
+            // at a restart, or a stop between the two writes. Force a fresh
+            // certificate rather than fail the call.
             d.audited(
                 |inner| match inner.grants.issue(now, &body.host, &key, true) {
                     Ok(grant::Issuance::Fresh(cert)) => Ok(cert),
@@ -1832,7 +2012,13 @@ fn is_enrolled(devices: &[Device], credential: &CredentialID) -> bool {
 /// `Working`, the display once it is not `Waiting`, the claimed trust scope
 /// once it is not `Claimed`, the requester notes once it is over, and the
 /// apply summary and the recipe run's report once the job itself is gone.
+/// A cached certificate goes with its window, and a ceremony with its time.
 fn prune_jobs(inner: &mut Inner, now: SystemTime) {
+    prune_issued_cache(inner, now);
+    inner
+        .approve
+        .take_if(|c| c.over.started + CEREMONY_TTL <= now);
+    inner.enroll.take_if(|c| c.started + CEREMONY_TTL <= now);
     let ids: HashSet<u64> = inner
         .archives
         .iter()
@@ -2435,31 +2621,23 @@ async fn approve_start(State(d): App, Json(body): Json<ById>) -> Reply<RequestCh
                 },
             },
         };
-        let bound = match &scope {
-            CeremonyScope::Ssh(s) => Some(grant::bound_challenge(s, &nonce)),
-            CeremonyScope::Job(s) => s.bytes_to_sign(&nonce).map(|b| scope::challenge_of(&b)),
-            CeremonyScope::Attest(s) => s.challenge(&nonce),
-        }
-        .ok_or_else(|| {
+        let over = ApprovalOver {
+            id: body.id,
+            nonce,
+            scope,
+            started: now,
+        };
+        let bound = over.scope.challenge(&over.nonce).ok_or_else(|| {
             Fail::new(
                 StatusCode::CONFLICT,
                 "malformed_scope",
                 "the waiting scope is malformed and cannot be signed",
             )
         })?;
-        let keys: Vec<SecurityKey> = inner.devices.iter().map(|x| x.key.clone()).collect();
         let (challenge, auth) = d
-            .webauthn
-            .start_securitykey_authentication(&keys)
-            .map_err(|e| Fail::internal(format!("webauthn: {e}")))?;
-        let (challenge, auth) = bind_challenge(challenge, auth, &bound).map_err(Fail::internal)?;
-        inner.approve = Some(ApproveCeremony {
-            id: body.id,
-            nonce,
-            scope,
-            auth,
-            started: now,
-        });
+            .start_authentication(&inner.devices, &bound)
+            .map_err(Fail::internal)?;
+        inner.approve = Some(ApproveCeremony { over, auth });
         Ok(Json(challenge))
     })?
 }
@@ -2473,7 +2651,7 @@ async fn approve_finish(
         let ceremony = inner
             .approve
             .take()
-            .filter(|c| c.id == body.id && c.started + CEREMONY_TTL > now)
+            .filter(|c| c.over.id == body.id && c.over.started + CEREMONY_TTL > now)
             .ok_or_else(|| {
                 Fail::new(
                     StatusCode::CONFLICT,
@@ -2514,13 +2692,12 @@ async fn approve_finish(
                 .save_devices(&inner.devices)
                 .map_err(Fail::internal)?;
         }
-        match ceremony.scope {
+        let ApprovalOver {
+            id, nonce, scope, ..
+        } = ceremony.over;
+        match scope {
             CeremonyScope::Ssh(scope) => {
-                let approval = Approval {
-                    id: ceremony.id,
-                    nonce: ceremony.nonce,
-                    scope,
-                };
+                let approval = Approval { id, nonce, scope };
                 let window = inner.grants.approve(now, &approval)?;
                 Ok(Json(serde_json::json!({
                     "approved": window.id,
@@ -2535,27 +2712,21 @@ async fn approve_finish(
                 // counts.
                 refresh_trusted(&d, inner)?;
                 recipe_needs_es256(&scope, has_es256_key)?;
-                inner.jobs.approve(
-                    now,
-                    inner.grants.gate_mut(),
-                    &policy,
-                    ceremony.id,
-                    &ceremony.nonce,
-                    &scope,
-                )?;
-                inner.approvers.insert(ceremony.id, approver);
+                inner
+                    .jobs
+                    .approve(now, inner.grants.gate_mut(), &policy, id, &nonce, &scope)?;
+                inner.approvers.insert(id, approver);
                 // A recipe's runner checks the approval itself, so the
                 // assertion is kept exactly as the device sent it, with the
                 // nonce that ends the signed bytes. A trust or an apply
                 // keeps nothing.
                 if matches!(scope, JobScope::Recipe(_)) {
-                    inner.approvals.insert(
-                        ceremony.id,
-                        approval_wire(&ceremony.nonce, &body.credential),
-                    );
+                    inner
+                        .approvals
+                        .insert(id, approval_wire(&nonce, &body.credential));
                 }
                 Ok(Json(serde_json::json!({
-                    "approved": ceremony.id,
+                    "approved": id,
                     "device": device_name,
                 })))
             }
@@ -2568,15 +2739,15 @@ async fn approve_finish(
                     now,
                     inner.grants.gate_mut(),
                     &policy,
-                    ceremony.id,
-                    &ceremony.nonce,
+                    id,
+                    &nonce,
                     &scope,
                     assertion,
                     &device_name,
                 )?;
-                inner.approvers.insert(ceremony.id, approver);
+                inner.approvers.insert(id, approver);
                 Ok(Json(serde_json::json!({
-                    "approved": ceremony.id,
+                    "approved": id,
                     "device": device_name,
                 })))
             }
@@ -2674,6 +2845,7 @@ async fn enroll_start(
         let (challenge, reg) = bind_algorithms(challenge, reg).map_err(Fail::internal)?;
         inner.enroll = Some(EnrollCeremony {
             device_name: code.device_name,
+            code_sha256: code.sha256,
             reg,
             started: now,
         });
@@ -3033,6 +3205,13 @@ fn authenticate(
     let timestamp: u64 = get(TIMESTAMP_HEADER)
         .and_then(|t| t.parse().ok())
         .ok_or_else(unsigned)?;
+    // A call that may change something keeps its nonce across a restart;
+    // the ones a runner repeats all day do not (see `Keep`).
+    let keep = if method == "GET" || path == "/api/runner/poll" {
+        Keep::Memory
+    } else {
+        Keep::Saved
+    };
     d.with(|inner| {
         inner.verifier.verify(
             d.host.now(),
@@ -3040,6 +3219,7 @@ fn authenticate(
             runner,
             signature,
             (method, path, body, job, timestamp, nonce),
+            keep,
         )
     })?
     .map_err(runner_refusal)?;
@@ -3657,9 +3837,13 @@ async fn runner_poll(
         let job = inner.jobs.poll(now, inner.grants.gate_mut(), &runner);
         let mut out = HeaderMap::new();
         let serves_recipes = d.config.recipes.values().any(|r| r.runner == runner);
-        if serves_recipes
-            && (!inner.catalogs.contains_key(&runner) || inner.catalog_wanted.contains(&runner))
-        {
+        let added = |asked: &BTreeSet<String>| {
+            d.config
+                .recipes
+                .iter()
+                .any(|(name, r)| r.runner == runner && !asked.contains(name))
+        };
+        if serves_recipes && inner.catalog_asked.get(&runner).is_none_or(added) {
             out.insert(
                 CATALOG_HEADER,
                 axum::http::HeaderValue::from_static(CATALOG_WANTED),
@@ -3786,8 +3970,15 @@ async fn runner_recipes(State(d): App, headers: HeaderMap, body: Bytes) -> Reply
             "shoephoned: runner {runner:?} did not list configured recipe {name:?}; requests for it are refused"
         ));
     }
+    let asked = d
+        .config
+        .recipes
+        .iter()
+        .filter(|(_, r)| r.runner == runner)
+        .map(|(name, _)| name.clone())
+        .collect();
     d.with(|inner| {
-        inner.catalog_wanted.remove(&runner);
+        inner.catalog_asked.insert(runner.clone(), asked);
         inner.catalogs.insert(runner, kept);
     })?;
     Ok(Json(reply))

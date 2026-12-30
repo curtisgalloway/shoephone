@@ -351,12 +351,7 @@ async fn start_with(dir: &Path, policy: PolicyConfig) -> (Client, Arc<Daemon>) {
         .into(),
         recipes: Default::default(),
     };
-    let daemon = Arc::new(shoephone::native::daemon(config).unwrap());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let app = daemon.clone().router();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    (Client::new(&format!("http://{addr}")), daemon)
+    common::start_config(config).await
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
@@ -1065,12 +1060,13 @@ fn trust_for_apply(dir: &std::path::Path, project: &str) {
         project: project.into(),
         digest: hex64('1'),
         schema: hex64('2'),
-        job: 1,
+        job: common::SEEDED_JOB,
         at: 1,
     };
     shoephone::store::Store::new(dir)
         .save_trusted(&[record])
         .unwrap();
+    common::ledger_trust(dir, project, common::SEEDED_JOB);
 }
 
 /// A well-formed apply scope for `project` and the display that backs it.
@@ -1722,8 +1718,6 @@ async fn collectable_after_forget(kind: Approved, forgotten: Forgotten) -> bool 
     if !matches!(kind, Approved::Attest) {
         let (client, _daemon) = common::start_config(forget_config(&dir, &runner)).await;
         let (base, key) = (client.base().to_owned(), runner.clone());
-        // Written with no ledger line, so each start dropped it.
-        trust_for_apply(&dir, "net");
         let claim = blocking(move || {
             common::runner_post(
                 &base,

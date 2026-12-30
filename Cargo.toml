@@ -76,6 +76,9 @@ similar = "3.2.1"
 [dev-dependencies]
 shoephone = { path = ".", features = ["test-hooks"] }
 tempfile = "3.27.0"
+# Already in Cargo.lock through axum; the harness that restarts the daemon
+# between requests hands each one to a router of its own with it.
+tower = { version = "0.5.3", default-features = false, features = ["util"] }
 # The integration tests name its types; the daemon's use of it is in the core.
 webauthn-rs = { version = "0.6.3", features = [
     "danger-allow-state-serialisation",

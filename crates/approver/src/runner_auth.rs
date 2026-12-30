@@ -10,13 +10,17 @@
 //! runner is known, the timestamp is within 60 s of its clock, the
 //! signature verifies, and only then that the nonce is new. A nonce is
 //! recorded only after the signature verifies, so a caller without a key
-//! cannot fill the cache.
+//! cannot fill the cache, or change it at all.
+//!
+//! The nonces of calls that change something are saved by the daemon, so
+//! that one is refused if it is replayed after a restart (see [`Keep`]).
 
 use crate::host::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::collections::{BTreeMap, VecDeque};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde::{Deserialize, Serialize};
 
 use ssh_key::sha2::{Digest, Sha256};
 use ssh_key::{HashAlg, LineEnding, PrivateKey, PublicKey, SshSig};
@@ -76,14 +80,37 @@ pub fn sign(key: &PrivateKey, message: &[u8]) -> Result<String, String> {
 /// The pieces of a request that [`canonical`] covers, in its argument order.
 pub type MessageParts<'a> = (&'a str, &'a str, &'a [u8], Option<u64>, u64, &'a str);
 
+/// Whether a request's nonce is to outlive the process.
+///
+/// `Memory` is for `/api/runner/poll` and every `GET`, which a runner sends
+/// every few seconds and which would otherwise write the state each time. A
+/// restart forgets those, so one of them can be replayed for as long as its
+/// timestamp is accepted (60 s), by someone who saw the signed request as it
+/// was sent. What it gets back is what that request's own reply carried, or
+/// for a poll the job waiting for the runner now, which the runner is handed
+/// again on its next poll. Neither approves, claims or ends anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keep {
+    Memory,
+    Saved,
+}
+
+/// A nonce as it is saved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedNonce {
+    pub runner: String,
+    pub nonce: String,
+}
+
 /// Checks runner signatures and remembers recent nonces.
 #[derive(Debug, Default)]
 pub struct Verifier {
     keys: BTreeMap<String, PublicKey>,
-    /// (monotonic and wall time recorded, "runner\nnonce"), oldest first.
-    /// An entry is evicted only when both clocks say it is older than
-    /// `NONCE_TTL`, so a jump of either clock cannot evict it early.
-    seen: VecDeque<(Instant, SystemTime, String)>,
+    /// (monotonic and wall time recorded, "runner\nnonce", whether it is
+    /// saved), oldest first. An entry is evicted only when both clocks say
+    /// it is older than `NONCE_TTL`, so a jump of either clock cannot evict
+    /// it early.
+    seen: VecDeque<(Instant, SystemTime, String, Keep)>,
 }
 
 impl Verifier {
@@ -92,6 +119,32 @@ impl Verifier {
             keys,
             seen: VecDeque::new(),
         }
+    }
+
+    /// The nonces a restart must still refuse, at most [`MAX_NONCES`].
+    pub fn saved(&self) -> Vec<SavedNonce> {
+        self.seen
+            .iter()
+            .filter(|(_, _, _, keep)| *keep == Keep::Saved)
+            .filter_map(|(_, _, tag, _)| {
+                let (runner, nonce) = tag.split_once('\n')?;
+                Some(SavedNonce {
+                    runner: runner.to_owned(),
+                    nonce: nonce.to_owned(),
+                })
+            })
+            .collect()
+    }
+
+    /// Take up saved nonces. When each was recorded is not saved, so each is
+    /// kept a further [`NONCE_TTL`] from now, which is no shorter than it
+    /// had left. Call it once, on a fresh instance.
+    pub fn restore(&mut self, now: SystemTime, now_mono: Instant, nonces: Vec<SavedNonce>) {
+        self.seen
+            .extend(nonces.into_iter().take(MAX_NONCES).map(|n| {
+                let tag = format!("{}\n{}", n.runner, n.nonce);
+                (now_mono, now, tag, Keep::Saved)
+            }));
     }
 
     /// Verifies one request. `WrongRunner` for an unknown runner, a
@@ -104,15 +157,10 @@ impl Verifier {
         runner: &str,
         signature: &str,
         parts: MessageParts<'_>,
+        keep: Keep,
     ) -> Result<(), Refusal> {
         let (method, path, body, job, timestamp, nonce) = parts;
         let now_secs = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        while self.seen.front().is_some_and(|(mono, wall, _)| {
-            now_mono.saturating_duration_since(*mono) > NONCE_TTL
-                && now.duration_since(*wall).is_ok_and(|age| age > NONCE_TTL)
-        }) {
-            self.seen.pop_front();
-        }
 
         let key = self.keys.get(runner).ok_or(Refusal::WrongRunner)?;
         if now_secs.abs_diff(timestamp) > MAX_SKEW_SECS {
@@ -136,11 +184,18 @@ impl Verifier {
         key.verify(NAMESPACE, &message, &sig)
             .map_err(|_| Refusal::WrongRunner)?;
 
+        // Only now, so that a call no runner signed changes nothing here.
+        while self.seen.front().is_some_and(|(mono, wall, _, _)| {
+            now_mono.saturating_duration_since(*mono) > NONCE_TTL
+                && now.duration_since(*wall).is_ok_and(|age| age > NONCE_TTL)
+        }) {
+            self.seen.pop_front();
+        }
         let tag = format!("{runner}\n{nonce}");
-        if self.seen.iter().any(|(_, _, t)| *t == tag) || self.seen.len() >= MAX_NONCES {
+        if self.seen.iter().any(|(_, _, t, _)| *t == tag) || self.seen.len() >= MAX_NONCES {
             return Err(Refusal::StaleSignature);
         }
-        self.seen.push_back((now_mono, now, tag));
+        self.seen.push_back((now_mono, now, tag, keep));
         Ok(())
     }
 }
@@ -204,7 +259,14 @@ mod tests {
         let sig = signed(&k, b"{}", NOW, "n1");
         assert!(!sig.contains(['\n', ' ']));
         assert_eq!(
-            v.verify(at(NOW), mono(NOW), "r1", &sig, parts(b"{}", NOW, "n1")),
+            v.verify(
+                at(NOW),
+                mono(NOW),
+                "r1",
+                &sig,
+                parts(b"{}", NOW, "n1"),
+                Keep::Memory
+            ),
             Ok(())
         );
     }
@@ -220,7 +282,8 @@ mod tests {
                 mono(NOW),
                 "r1",
                 &sig,
-                parts(b"{\"x\":1}", NOW, "n1")
+                parts(b"{\"x\":1}", NOW, "n1"),
+                Keep::Memory
             ),
             Err(Refusal::WrongRunner)
         );
@@ -232,7 +295,14 @@ mod tests {
         let mut v = verifier(&[("r1", &k)]);
         let sig = signed(&k, b"{}", NOW, "n1");
         assert_eq!(
-            v.verify(at(NOW), mono(NOW), "r1", &sig, parts(b"{}", NOW, "n1")),
+            v.verify(
+                at(NOW),
+                mono(NOW),
+                "r1",
+                &sig,
+                parts(b"{}", NOW, "n1"),
+                Keep::Memory
+            ),
             Ok(())
         );
         assert_eq!(
@@ -241,7 +311,8 @@ mod tests {
                 mono(NOW + 5),
                 "r1",
                 &sig,
-                parts(b"{}", NOW, "n1")
+                parts(b"{}", NOW, "n1"),
+                Keep::Memory
             ),
             Err(Refusal::StaleSignature)
         );
@@ -253,7 +324,14 @@ mod tests {
         let mut v = verifier(&[("r1", &k)]);
         let old = signed(&k, b"{}", NOW - 61, "n1");
         assert_eq!(
-            v.verify(at(NOW), mono(NOW), "r1", &old, parts(b"{}", NOW - 61, "n1")),
+            v.verify(
+                at(NOW),
+                mono(NOW),
+                "r1",
+                &old,
+                parts(b"{}", NOW - 61, "n1"),
+                Keep::Memory
+            ),
             Err(Refusal::StaleSignature)
         );
         let future = signed(&k, b"{}", NOW + 61, "n2");
@@ -263,7 +341,8 @@ mod tests {
                 mono(NOW),
                 "r1",
                 &future,
-                parts(b"{}", NOW + 61, "n2")
+                parts(b"{}", NOW + 61, "n2"),
+                Keep::Memory
             ),
             Err(Refusal::StaleSignature)
         );
@@ -274,7 +353,8 @@ mod tests {
                 mono(NOW),
                 "r1",
                 &edge,
-                parts(b"{}", NOW - 60, "n3")
+                parts(b"{}", NOW - 60, "n3"),
+                Keep::Memory
             ),
             Ok(())
         );
@@ -286,11 +366,25 @@ mod tests {
         let mut v = verifier(&[("r1", &k1), ("r2", &k2)]);
         let sig = signed(&k2, b"{}", NOW, "n1");
         assert_eq!(
-            v.verify(at(NOW), mono(NOW), "r1", &sig, parts(b"{}", NOW, "n1")),
+            v.verify(
+                at(NOW),
+                mono(NOW),
+                "r1",
+                &sig,
+                parts(b"{}", NOW, "n1"),
+                Keep::Memory
+            ),
             Err(Refusal::WrongRunner)
         );
         assert_eq!(
-            v.verify(at(NOW), mono(NOW), "nobody", &sig, parts(b"{}", NOW, "n1")),
+            v.verify(
+                at(NOW),
+                mono(NOW),
+                "nobody",
+                &sig,
+                parts(b"{}", NOW, "n1"),
+                Keep::Memory
+            ),
             Err(Refusal::WrongRunner)
         );
     }
@@ -307,7 +401,14 @@ mod tests {
             .unwrap();
         let sig = URL_SAFE_NO_PAD.encode(pem.as_bytes());
         assert_eq!(
-            v.verify(at(NOW), mono(NOW), "r1", &sig, parts(b"{}", NOW, "n1")),
+            v.verify(
+                at(NOW),
+                mono(NOW),
+                "r1",
+                &sig,
+                parts(b"{}", NOW, "n1"),
+                Keep::Memory
+            ),
             Err(Refusal::WrongRunner)
         );
     }
@@ -317,13 +418,27 @@ mod tests {
         let k = key();
         let mut v = verifier(&[("r1", &k)]);
         assert_eq!(
-            v.verify(at(NOW), mono(NOW), "r1", "bogus", parts(b"{}", NOW, "n1")),
+            v.verify(
+                at(NOW),
+                mono(NOW),
+                "r1",
+                "bogus",
+                parts(b"{}", NOW, "n1"),
+                Keep::Memory
+            ),
             Err(Refusal::WrongRunner)
         );
         assert!(v.seen.is_empty());
         let sig = signed(&k, b"{}", NOW, "n1");
         assert_eq!(
-            v.verify(at(NOW), mono(NOW), "r1", &sig, parts(b"{}", NOW, "n1")),
+            v.verify(
+                at(NOW),
+                mono(NOW),
+                "r1",
+                &sig,
+                parts(b"{}", NOW, "n1"),
+                Keep::Memory
+            ),
             Ok(())
         );
     }
@@ -334,7 +449,14 @@ mod tests {
         let mut v = verifier(&[("r1", &k)]);
         let sig = signed(&k, b"{}", NOW, "n1");
         assert_eq!(
-            v.verify(at(NOW), mono(NOW), "r1", &sig, parts(b"{}", NOW, "n1")),
+            v.verify(
+                at(NOW),
+                mono(NOW),
+                "r1",
+                &sig,
+                parts(b"{}", NOW, "n1"),
+                Keep::Memory
+            ),
             Ok(())
         );
         let later = signed(&k, b"{}", NOW + 200, "n2");
@@ -344,15 +466,20 @@ mod tests {
                 mono(NOW + 200),
                 "r1",
                 &later,
-                parts(b"{}", NOW + 200, "n2")
+                parts(b"{}", NOW + 200, "n2"),
+                Keep::Memory
             ),
             Ok(())
         );
         assert_eq!(v.seen.len(), 1, "the old nonce is dropped on verify");
 
         for i in v.seen.len()..MAX_NONCES {
-            v.seen
-                .push_back((mono(NOW + 200), at(NOW + 200), format!("r1\nfill{i}")));
+            v.seen.push_back((
+                mono(NOW + 200),
+                at(NOW + 200),
+                format!("r1\nfill{i}"),
+                Keep::Memory,
+            ));
         }
         let full = signed(&k, b"{}", NOW + 200, "n3");
         assert_eq!(
@@ -361,7 +488,8 @@ mod tests {
                 mono(NOW + 200),
                 "r1",
                 &full,
-                parts(b"{}", NOW + 200, "n3")
+                parts(b"{}", NOW + 200, "n3"),
+                Keep::Memory
             ),
             Err(Refusal::StaleSignature)
         );
@@ -386,7 +514,14 @@ mod tests {
             .expect("a differing tail with non-zero trailing bits");
         let tampered = format!("{}{other}", &sig[..sig.len() - 1]);
         assert_eq!(
-            v.verify(at(NOW), mono(NOW), "r1", &tampered, parts(b"{}", NOW, "n1")),
+            v.verify(
+                at(NOW),
+                mono(NOW),
+                "r1",
+                &tampered,
+                parts(b"{}", NOW, "n1"),
+                Keep::Memory
+            ),
             Err(Refusal::WrongRunner)
         );
         assert!(URL_SAFE_NO_PAD.decode("QR").is_err());
@@ -404,7 +539,8 @@ mod tests {
                 mono(NOW),
                 "r1",
                 &sig,
-                ("POST\nX", "/p", b"{}", Some(7), NOW, "n1")
+                ("POST\nX", "/p", b"{}", Some(7), NOW, "n1"),
+                Keep::Memory
             ),
             Err(Refusal::WrongRunner)
         );
@@ -414,20 +550,35 @@ mod tests {
                 mono(NOW),
                 "r1",
                 &sig,
-                ("POST", "/p\nX", b"{}", Some(7), NOW, "n1")
+                ("POST", "/p\nX", b"{}", Some(7), NOW, "n1"),
+                Keep::Memory
             ),
             Err(Refusal::WrongRunner)
         );
         let long = "n".repeat(MAX_NONCE_LEN + 1);
         let sig = signed(&k, b"{}", NOW, &long);
         assert_eq!(
-            v.verify(at(NOW), mono(NOW), "r1", &sig, parts(b"{}", NOW, &long)),
+            v.verify(
+                at(NOW),
+                mono(NOW),
+                "r1",
+                &sig,
+                parts(b"{}", NOW, &long),
+                Keep::Memory
+            ),
             Err(Refusal::WrongRunner)
         );
         let ok = "n".repeat(MAX_NONCE_LEN);
         let sig = signed(&k, b"{}", NOW, &ok);
         assert_eq!(
-            v.verify(at(NOW), mono(NOW), "r1", &sig, parts(b"{}", NOW, &ok)),
+            v.verify(
+                at(NOW),
+                mono(NOW),
+                "r1",
+                &sig,
+                parts(b"{}", NOW, &ok),
+                Keep::Memory
+            ),
             Ok(())
         );
     }
@@ -438,7 +589,14 @@ mod tests {
         let mut v = verifier(&[("r1", &k)]);
         let sig = signed(&k, b"{}", NOW, "n1");
         assert_eq!(
-            v.verify(at(NOW), mono(NOW), "r1", &sig, parts(b"{}", NOW, "n1")),
+            v.verify(
+                at(NOW),
+                mono(NOW),
+                "r1",
+                &sig,
+                parts(b"{}", NOW, "n1"),
+                Keep::Memory
+            ),
             Ok(())
         );
         let sig2 = signed(&k, b"{}", NOW + 500, "n2");
@@ -448,13 +606,21 @@ mod tests {
                 mono(NOW + 1),
                 "r1",
                 &sig2,
-                parts(b"{}", NOW + 500, "n2")
+                parts(b"{}", NOW + 500, "n2"),
+                Keep::Memory
             ),
             Ok(())
         );
         assert_eq!(v.seen.len(), 2, "wall clock jumped, monotonic did not");
         assert_eq!(
-            v.verify(at(NOW), mono(NOW + 2), "r1", &sig, parts(b"{}", NOW, "n1")),
+            v.verify(
+                at(NOW),
+                mono(NOW + 2),
+                "r1",
+                &sig,
+                parts(b"{}", NOW, "n1"),
+                Keep::Memory
+            ),
             Err(Refusal::StaleSignature)
         );
     }
@@ -468,7 +634,14 @@ mod tests {
         let sig = signed(&k, b"{}", NOW, "n1");
         let first_wall = UNIX_EPOCH + Duration::from_secs(NOW - 60);
         assert_eq!(
-            v.verify(first_wall, base, "r1", &sig, parts(b"{}", NOW, "n1")),
+            v.verify(
+                first_wall,
+                base,
+                "r1",
+                &sig,
+                parts(b"{}", NOW, "n1"),
+                Keep::Memory
+            ),
             Ok(())
         );
         let late_wall = UNIX_EPOCH + Duration::from_secs(NOW + 60) + ms(500);
@@ -478,7 +651,8 @@ mod tests {
                 base + ms(120_500),
                 "r1",
                 &sig,
-                parts(b"{}", NOW, "n1")
+                parts(b"{}", NOW, "n1"),
+                Keep::Memory
             ),
             Err(Refusal::StaleSignature)
         );
@@ -490,7 +664,14 @@ mod tests {
         let mut v = verifier(&[("r1", &k)]);
         let sig = signed(&k, b"{}", NOW, "n1");
         assert_eq!(
-            v.verify(at(NOW), mono(NOW), "r1", &sig, parts(b"{}", NOW, "n1")),
+            v.verify(
+                at(NOW),
+                mono(NOW),
+                "r1",
+                &sig,
+                parts(b"{}", NOW, "n1"),
+                Keep::Memory
+            ),
             Ok(())
         );
         assert_eq!(
@@ -499,10 +680,72 @@ mod tests {
                 mono(NOW + 140),
                 "r1",
                 &sig,
-                parts(b"{}", NOW, "n1")
+                parts(b"{}", NOW, "n1"),
+                Keep::Memory
             ),
             Err(Refusal::StaleSignature)
         );
         assert_eq!(v.seen.len(), 1);
+    }
+
+    #[test]
+    fn saved_nonces_are_refused_by_the_next_instance() {
+        let k = key();
+        let mut v = verifier(&[("r1", &k)]);
+        for (nonce, keep) in [("n1", Keep::Saved), ("n2", Keep::Memory)] {
+            let sig = signed(&k, b"{}", NOW, nonce);
+            v.verify(
+                at(NOW),
+                mono(NOW),
+                "r1",
+                &sig,
+                parts(b"{}", NOW, nonce),
+                keep,
+            )
+            .unwrap();
+        }
+        let saved = v.saved();
+        assert_eq!(saved.len(), 1);
+        let mut next = verifier(&[("r1", &k)]);
+        next.restore(at(NOW + 1), mono(NOW + 1), saved);
+        let again = |v: &mut Verifier, nonce| {
+            let sig = signed(&k, b"{}", NOW, nonce);
+            v.verify(
+                at(NOW + 2),
+                mono(NOW + 2),
+                "r1",
+                &sig,
+                parts(b"{}", NOW, nonce),
+                Keep::Saved,
+            )
+        };
+        assert_eq!(again(&mut next, "n1"), Err(Refusal::StaleSignature));
+        assert_eq!(again(&mut next, "n2"), Ok(()));
+    }
+
+    #[test]
+    fn a_call_without_a_key_changes_nothing() {
+        let k = key();
+        let mut v = verifier(&[("r1", &k)]);
+        let sig = signed(&k, b"{}", NOW, "n1");
+        v.verify(
+            at(NOW),
+            mono(NOW),
+            "r1",
+            &sig,
+            parts(b"{}", NOW, "n1"),
+            Keep::Saved,
+        )
+        .unwrap();
+        let later = v.verify(
+            at(NOW + 500),
+            mono(NOW + 500),
+            "r1",
+            "bogus",
+            parts(b"{}", NOW + 500, "n2"),
+            Keep::Saved,
+        );
+        assert_eq!(later, Err(Refusal::WrongRunner));
+        assert_eq!(v.saved().len(), 1, "not even an old nonce is dropped");
     }
 }

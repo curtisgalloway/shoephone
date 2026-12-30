@@ -6,6 +6,7 @@
 mod common;
 
 use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
 
 use base64::Engine;
@@ -14,11 +15,14 @@ use serde_json::{Value, json};
 use shoephone::api::{ApplyBody, RequestBody, TrustBody};
 use shoephone::ca::UserCaFiles as _;
 use shoephone::client::{Client, Error};
-use shoephone::config::RecipeConfig;
+use shoephone::config::{AttestServiceConfig, Config, RecipeConfig};
 use shoephone::runner_auth::{RUNNER_HEADER, SIGNATURE_HEADER, canonical, sign};
+use shoephone::scope::args_digest;
+use shoephone::store::EnrollCode;
 use shoephone::store::sha256_hex;
 use ssh_key::PrivateKey;
 
+use common::softkey::SoftKey;
 use common::*;
 
 const ARCHIVE: &[u8] = b"not really a tar";
@@ -494,4 +498,739 @@ async fn an_approved_job_saved_without_its_device_is_dropped() {
     rig.write_state_file(&state);
     rig.restart().await;
     assert_eq!(rig.job_state(id).await, "gone");
+}
+
+// ---------------------------------------------------------------------
+// A restart between every two requests.
+// ---------------------------------------------------------------------
+
+/// A daemon that is started afresh for every request, with one of each
+/// thing it can be asked for configured, and a software security key.
+struct Forgetful {
+    dir: std::path::PathBuf,
+    base: String,
+    runner: PrivateKey,
+    session: PrivateKey,
+    key: SoftKey,
+    user: String,
+}
+
+/// The configuration of [`Forgetful`].
+fn everything(dir: &Path, runner: &PrivateKey) -> Config {
+    let mut config = test_config(
+        dir,
+        &dir.join("user_ca"),
+        None,
+        &[("net", "r1")],
+        &[("r1", runner)],
+    );
+    config.recipes.insert(
+        "sweep".into(),
+        RecipeConfig {
+            runner: "r1".into(),
+            parallel: false,
+        },
+    );
+    config.attest.insert(
+        "board".into(),
+        AttestServiceConfig {
+            description: "Board admin action".into(),
+        },
+    );
+    config
+}
+
+const ENROLL_CODE: &str = "ABCDEFGHJKLMNPQR";
+
+fn hex(c: char) -> String {
+    c.to_string().repeat(64)
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+/// One request: its status and its JSON body.
+async fn http(method: &str, url: String, body: Option<Value>) -> (u16, Value) {
+    let method = method.to_owned();
+    blocking(move || {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let mut reply = match (method.as_str(), body) {
+            ("GET", _) => agent.get(&url).call().unwrap(),
+            (_, body) => agent.post(&url).send_json(body.unwrap()).unwrap(),
+        };
+        let status = reply.status().as_u16();
+        let text = reply.body_mut().read_to_string().unwrap();
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        )
+    })
+    .await
+}
+
+fn write_enroll_code(dir: &Path, name: &str) {
+    shoephone::store::Store::new(dir)
+        .save_enroll_code(&EnrollCode {
+            sha256: sha256_hex(ENROLL_CODE),
+            device_name: name.to_owned(),
+            expires_at: unix_now() + 600,
+            failures: 0,
+        })
+        .unwrap();
+}
+
+impl Forgetful {
+    async fn new(name: &str) -> Forgetful {
+        let dir = scratch(name);
+        shoephone::ca::UserCa::generate("test CA")
+            .unwrap()
+            .write_openssh_file(&dir.join("user_ca"))
+            .unwrap();
+        let runner = runner_key();
+        let (client, _d) = start_forgetful(everything(&dir, &runner)).await;
+        Forgetful {
+            base: client.base().to_owned(),
+            dir,
+            runner,
+            session: runner_key(),
+            key: SoftKey::new("localhost", "http://localhost"),
+            user: String::new(),
+        }
+    }
+
+    async fn get(&self, path: &str) -> Value {
+        let (status, body) = http("GET", format!("{}{path}", self.base), None).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        body
+    }
+
+    async fn post(&self, path: &str, body: Value) -> Value {
+        let (status, reply) = http("POST", format!("{}{path}", self.base), Some(body)).await;
+        assert_eq!(status, 200, "{path}: {reply}");
+        reply
+    }
+
+    async fn runner(&self, path: &str, body: Value, job: Option<u64>) -> Value {
+        let (base, key) = (self.base.clone(), self.runner.clone());
+        let path = path.to_owned();
+        let reply = blocking(move || runner_post(&base, &key, "r1", &path, &body, job)).await;
+        assert_eq!(reply.http, 200, "{}", String::from_utf8_lossy(&reply.body));
+        reply.json()
+    }
+
+    async fn enroll(&mut self) {
+        write_enroll_code(&self.dir, "phone");
+        let options = self
+            .post("/api/enroll/start", json!({ "code": ENROLL_CODE }))
+            .await;
+        let challenge = options["publicKey"]["challenge"].as_str().unwrap();
+        self.user = options["publicKey"]["user"]["id"].as_str().unwrap().into();
+        let credential = self.key.register(challenge, 0x45);
+        self.post(
+            "/api/enroll/finish",
+            json!({ "code": ENROLL_CODE, "credential": credential }),
+        )
+        .await;
+    }
+
+    async fn approve(&mut self, id: u64) {
+        let options = self.post("/api/approve/start", json!({ "id": id })).await;
+        let challenge = options["publicKey"]["challenge"].as_str().unwrap();
+        let assertion = self.key.assert(challenge, 0x05, &self.user);
+        self.post(
+            "/api/approve/finish",
+            json!({ "id": id, "credential": assertion }),
+        )
+        .await;
+    }
+
+    async fn ssh_request(&self) -> u64 {
+        let public_key = self.session.public_key().to_openssh().unwrap();
+        let body = json!({
+            "host": "web01", "public_key": public_key,
+            "requester": "test", "reason": "restart test: admin",
+        });
+        self.post("/api/request", body).await["id"]
+            .as_u64()
+            .unwrap()
+    }
+
+    async fn issue(&self) -> String {
+        let public_key = self.session.public_key().to_openssh().unwrap();
+        let body = json!({ "host": "web01", "public_key": public_key });
+        let reply = self.post("/api/issue", body).await;
+        reply["certificate"].as_str().unwrap().to_owned()
+    }
+
+    /// Plan job `id`, have it approved and claimed, and finish it.
+    async fn run_job(&mut self, id: u64, scope: Value, display: Value, result: Value) {
+        let polled = self.runner("/api/runner/poll", json!({}), None).await;
+        assert_eq!(polled["id"], id);
+        let body = json!({ "id": id, "scope": scope, "display": display });
+        self.runner("/api/runner/submit", body, Some(id)).await;
+        self.approve(id).await;
+        self.runner("/api/runner/claim", json!({ "id": id }), Some(id))
+            .await;
+        self.runner("/api/runner/finish", result, Some(id)).await;
+        assert_eq!(self.get(&format!("/api/job/{id}")).await["state"], "done");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_between_every_step() {
+    let mut f = Forgetful::new("restart-every-step").await;
+    f.enroll().await;
+
+    // SSH: request, approve, issue, renew.
+    let id = f.ssh_request().await;
+    f.approve(id).await;
+    assert_eq!(
+        f.get(&format!("/api/request/{id}")).await["state"],
+        "approved"
+    );
+    assert_eq!(f.issue().await, f.issue().await);
+
+    // Terraform trust, with the archive fetched in between.
+    let filed = f
+        .post(
+            "/api/trust",
+            json!({ "project": "net", "archive": STANDARD.encode(ARCHIVE),
+                    "reason": "restart test: trust" }),
+        )
+        .await;
+    let id = filed["id"].as_u64().unwrap();
+    let diff = "+ x\n";
+    let scope = json!({
+        "kind": "trust", "project": "net", "baseline": null,
+        "candidate": hex('c'), "diff": sha256_hex(diff), "schema": hex('5'),
+        "policy_version": 1, "files_changed": 1, "lines_added": 1,
+        "lines_removed": 0, "schema_changed": false,
+    });
+    let finish = json!({ "id": id, "result": "trusted" });
+    f.run_job(id, scope, json!({ "diff": diff }), finish).await;
+
+    // Apply.
+    let manifest = r#"{"size":"small"}"#;
+    let filed = f
+        .post(
+            "/api/apply",
+            json!({ "project": "net", "manifest": manifest, "reason": "restart test: apply" }),
+        )
+        .await;
+    let id = filed["id"].as_u64().unwrap();
+    let addresses = "create aws_s3_bucket.logs\n";
+    let scope = json!({
+        "kind": "apply", "project": "net", "revision": hex('c'), "schema": hex('5'),
+        "manifest": sha256_hex(manifest), "baseline_manifest": null,
+        "baseline_status": "none", "plan": hex('3'), "destructive": false,
+        "counts": { "create": 1, "update": 0, "replace": 0, "delete": 0 },
+        "addresses": sha256_hex(addresses),
+    });
+    let display = json!({
+        "manifest": manifest, "baseline_manifest": null, "address_text": addresses,
+    });
+    let finish = json!({ "id": id, "result": "applied" });
+    f.run_job(id, scope, display, finish).await;
+
+    // Recipe.
+    let entry = json!({
+        "name": "sweep", "description": "Sweep the floor",
+        "definition": hex('d'), "timeout_minutes": 2, "params": [],
+    });
+    f.runner("/api/runner/recipes", json!({ "recipes": [entry] }), None)
+        .await;
+    let filed = f
+        .post(
+            "/api/run",
+            json!({ "recipe": "sweep", "reason": "restart test: run" }),
+        )
+        .await;
+    let id = filed["id"].as_u64().unwrap();
+    let args: Vec<String> = Vec::new();
+    let scope = json!({
+        "kind": "recipe", "recipe": "sweep", "definition": hex('d'),
+        "args": args_digest(&args), "tree": null, "runner_nonce": hex('e'),
+    });
+    let display = json!({
+        "recipe": { "description": "Sweep the floor", "args": args, "secrets": [] },
+    });
+    let finish = json!({
+        "id": id, "result": "ran",
+        "run": { "exit_status": 0, "duration_ms": 1, "fields": {} },
+    });
+    f.run_job(id, scope, display, finish).await;
+
+    // Attest.
+    let filed = f
+        .post(
+            "/api/attest",
+            json!({ "service": "board", "fields": [{ "key": "action", "value": "delete" }],
+                    "service_nonce": "0123456789abcdef", "reason": "restart test: attest" }),
+        )
+        .await;
+    let id = filed["id"].as_u64().unwrap();
+    f.approve(id).await;
+    assert_eq!(
+        f.get(&format!("/api/attest/{id}")).await["state"],
+        "approved"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renew_after_a_restart_returns_the_same_certificate() {
+    let mut rig = Forgetful::new("restart-renew").await;
+    rig.enroll().await;
+    let id = rig.ssh_request().await;
+    rig.approve(id).await;
+    let first = rig.issue().await;
+    assert_eq!(rig.issue().await, first);
+    let saved = read_json(&rig.dir.join("state.json"));
+    assert_eq!(
+        saved["certificates"][id.to_string()]["certificate"],
+        first.as_str()
+    );
+}
+
+/// A certificate that does not belong to the window it is saved under is not
+/// handed out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_certificate_that_does_not_match_its_window_is_dropped() {
+    let mut rig = Forgetful::new("restart-swapped-cert").await;
+    rig.enroll().await;
+    let id = rig.ssh_request().await;
+    rig.approve(id).await;
+    let first = rig.issue().await;
+    let path = rig.dir.join("state.json");
+    let mut state = read_json(&path);
+    let other = shoephone::ca::UserCa::generate("another CA").unwrap();
+    let public_key = rig.session.public_key().to_openssh().unwrap();
+    let grant = shoephone::grant::Certificate {
+        serial: state["certificates"][id.to_string()]["serial"]
+            .as_u64()
+            .unwrap(),
+        principal: "agent-admin:web01".into(),
+        public_key,
+        valid_after: std::time::SystemTime::now(),
+        valid_before: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
+        window_ends_at: std::time::SystemTime::now() + std::time::Duration::from_secs(600),
+    };
+    let forged = other.sign(&grant, "web01").unwrap().to_openssh().unwrap();
+    state["certificates"][id.to_string()]["certificate"] = forged.clone().into();
+    std::fs::write(&path, state.to_string()).unwrap();
+    let next = rig.issue().await;
+    assert_ne!(next, forged);
+    assert_ne!(next, first, "a fresh one is signed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replayed_submit_is_refused_after_a_restart() {
+    let mut rig = Rig::new("restart-replay").await;
+    let id = rig.file_trust().await;
+    rig.runner("/api/runner/poll", json!({}), None).await;
+    let diff = "+ x\n";
+    let scope = json!({
+        "kind": "trust", "project": "net", "baseline": null,
+        "candidate": hex('c'), "diff": sha256_hex(diff), "schema": hex('5'),
+        "policy_version": 1, "files_changed": 1, "lines_added": 1,
+        "lines_removed": 0, "schema_changed": false,
+    });
+    let body = json!({ "id": id, "scope": scope, "display": { "diff": diff } }).to_string();
+    let ts = unix_now();
+    let nonce = "replay-me";
+    let message = canonical(
+        "POST",
+        "/api/runner/submit",
+        body.as_bytes(),
+        Some(id),
+        ts,
+        nonce,
+    );
+    let signature = sign(&rig.key, &message).unwrap();
+    let send = |base: String| {
+        let (body, signature) = (body.clone(), signature.clone());
+        blocking(move || {
+            let agent: ureq::Agent = ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .build()
+                .into();
+            let mut reply = agent
+                .post(format!("{base}/api/runner/submit"))
+                .header(RUNNER_HEADER, "r1")
+                .header(SIGNATURE_HEADER, signature)
+                .header("shoephone-runner-timestamp", ts.to_string())
+                .header("shoephone-runner-nonce", nonce)
+                .send(body)
+                .unwrap();
+            let status = reply.status().as_u16();
+            let reply: Value = reply.body_mut().read_json().unwrap();
+            (
+                status,
+                reply["code"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+    };
+    assert_eq!(send(rig.client.base().to_owned()).await.0, 200);
+    rig.restart().await;
+    let (status, code) = send(rig.client.base().to_owned()).await;
+    assert_eq!((status, code.as_str()), (401, "stale_signature"));
+}
+
+/// A call no runner key signed changes nothing on disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unsigned_call_writes_nothing() {
+    let rig = Rig::new("restart-unsigned").await;
+    rig.runner("/api/runner/refuse", json!({ "id": 999 }), Some(999))
+        .await;
+    let before = std::fs::metadata(rig.dir.join("state.json")).unwrap();
+    let base = rig.client.base().to_owned();
+    let stranger = runner_key();
+    blocking(move || {
+        for path in [
+            "/api/runner/submit",
+            "/api/runner/claim",
+            "/api/runner/finish",
+        ] {
+            let reply = runner_post(&base, &stranger, "r1", path, &json!({ "id": 1 }), Some(1));
+            assert_eq!(reply.http, 401);
+        }
+    })
+    .await;
+    let after = std::fs::metadata(rig.dir.join("state.json")).unwrap();
+    // Each write is a new file renamed into place.
+    use std::os::unix::fs::MetadataExt as _;
+    assert_eq!(before.ino(), after.ino());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_ceremony_is_not_restored() {
+    let mut rig = Forgetful::new("restart-ceremony").await;
+    let path = rig.dir.join("state.json");
+    let age = |what: &str| {
+        let mut state = read_json(&path);
+        let started = &mut state[what]["started"]["secs_since_epoch"];
+        *started = (started.as_u64().unwrap() - 121).into();
+        std::fs::write(&path, state.to_string()).unwrap();
+    };
+
+    write_enroll_code(&rig.dir, "phone");
+    let options = rig
+        .post("/api/enroll/start", json!({ "code": ENROLL_CODE }))
+        .await;
+    age("enroll");
+    let challenge = options["publicKey"]["challenge"].as_str().unwrap();
+    let credential = rig.key.register(challenge, 0x45);
+    let body = json!({ "code": ENROLL_CODE, "credential": credential });
+    let (_, reply) = http(
+        "POST",
+        format!("{}/api/enroll/finish", rig.base),
+        Some(body),
+    )
+    .await;
+    assert_eq!(reply["code"], "no_ceremony", "{reply}");
+
+    rig.enroll().await;
+    let id = rig.ssh_request().await;
+    let options = rig.post("/api/approve/start", json!({ "id": id })).await;
+    age("approve");
+    let challenge = options["publicKey"]["challenge"].as_str().unwrap();
+    let assertion = rig.key.assert(challenge, 0x05, &rig.user);
+    let body = json!({ "id": id, "credential": assertion });
+    let (_, reply) = http(
+        "POST",
+        format!("{}/api/approve/finish", rig.base),
+        Some(body),
+    )
+    .await;
+    assert_eq!(reply["code"], "no_ceremony", "{reply}");
+}
+
+/// An enrollment comes back only while the console code it began with is
+/// still the one that is open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_enrollment_for_a_replaced_code_is_not_restored() {
+    let rig = Forgetful::new("restart-new-code").await;
+    write_enroll_code(&rig.dir, "phone");
+    let options = rig
+        .post("/api/enroll/start", json!({ "code": ENROLL_CODE }))
+        .await;
+    write_enroll_code(&rig.dir, "tablet");
+    let challenge = options["publicKey"]["challenge"].as_str().unwrap();
+    let credential = rig.key.register(challenge, 0x45);
+    let body = json!({ "code": ENROLL_CODE, "credential": credential });
+    let (_, reply) = http(
+        "POST",
+        format!("{}/api/enroll/finish", rig.base),
+        Some(body),
+    )
+    .await;
+    assert_eq!(reply["code"], "no_ceremony", "{reply}");
+}
+
+/// A saved approval ceremony says what it is over, and nothing about which
+/// key may answer it: an edited one does not move the challenge off the scope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edited_ceremony_cannot_be_answered() {
+    let mut rig = Forgetful::new("restart-edited-ceremony").await;
+    rig.enroll().await;
+    let id = rig.ssh_request().await;
+    let options = rig.post("/api/approve/start", json!({ "id": id })).await;
+    let path = rig.dir.join("state.json");
+    let mut state = read_json(&path);
+    let saved: Vec<String> = state["approve"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(saved, ["id", "nonce", "scope", "started"]);
+    state["approve"]["nonce"] = hex('0').into();
+    std::fs::write(&path, state.to_string()).unwrap();
+    let challenge = options["publicKey"]["challenge"].as_str().unwrap();
+    let assertion = rig.key.assert(challenge, 0x05, &rig.user);
+    let body = json!({ "id": id, "credential": assertion });
+    let (status, _) = http(
+        "POST",
+        format!("{}/api/approve/finish", rig.base),
+        Some(body),
+    )
+    .await;
+    assert_ne!(status, 200);
+}
+
+// ---------------------------------------------------------------------
+// Upgrade and rollback against the last release.
+// ---------------------------------------------------------------------
+
+/// The last release before saved work.
+const PREVIOUS_RELEASE: &str = "f5b2a08";
+
+/// A checkout of the last release in a git worktree of its own, removed
+/// again when the test ends however it ends.
+struct OldCheckout {
+    path: std::path::PathBuf,
+}
+
+impl OldCheckout {
+    fn new(path: std::path::PathBuf) -> OldCheckout {
+        let added = git(&["worktree", "add", "--detach"])
+            .arg(&path)
+            .arg(PREVIOUS_RELEASE)
+            .status()
+            .unwrap();
+        assert!(
+            added.success(),
+            "cannot check out {PREVIOUS_RELEASE}; this needs a clone with its full history"
+        );
+        OldCheckout { path }
+    }
+
+    /// Build its daemon, into a target directory of its own.
+    fn build(&self, target: &Path) -> std::path::PathBuf {
+        let built = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+            .args(["build", "--features", "test-hooks", "--bin", "shoephoned"])
+            .arg("--manifest-path")
+            .arg(self.path.join("Cargo.toml"))
+            .env("CARGO_TARGET_DIR", target)
+            .status()
+            .unwrap();
+        assert!(built.success(), "{PREVIOUS_RELEASE} does not build");
+        target.join("debug/shoephoned")
+    }
+}
+
+impl Drop for OldCheckout {
+    fn drop(&mut self) {
+        let _ = git(&["worktree", "remove", "--force"])
+            .arg(&self.path)
+            .status();
+    }
+}
+
+fn git(args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(env!("CARGO_MANIFEST_DIR")).args(args);
+    command
+}
+
+/// A daemon program running on a state directory, stopped when dropped.
+struct Program {
+    child: std::process::Child,
+    base: String,
+}
+
+impl Program {
+    fn start(binary: &Path, dir: &Path, base: &str) -> Program {
+        let log = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(dir.join("daemon.log"))
+            .unwrap();
+        let child = Command::new(binary)
+            .arg("--config")
+            .arg(dir.join("config.toml"))
+            .arg("serve")
+            .env("SHOEPHONED_ALLOW_TEST_HOOKS", "1")
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        let program = Program {
+            child,
+            base: base.to_owned(),
+        };
+        for _ in 0..200 {
+            if ureq::get(format!("{base}/api/status")).call().is_ok() {
+                return program;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let log = std::fs::read_to_string(dir.join("daemon.log")).unwrap_or_default();
+        panic!("{} did not start: {log}", binary.display());
+    }
+
+    /// The status of one request, and its body as JSON.
+    fn call(&self, path: &str, body: Option<Value>) -> (u16, Value) {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let url = format!("{}{path}", self.base);
+        let mut reply = match body {
+            None => agent.get(&url).call().unwrap(),
+            Some(body) => agent.post(&url).send_json(body).unwrap(),
+        };
+        let status = reply.status().as_u16();
+        (status, reply.body_mut().read_json().unwrap_or(Value::Null))
+    }
+
+    /// File and approve an SSH window for `host`.
+    fn open_window(&self, host: &str) -> u64 {
+        let id = self.request(host).1["id"].as_u64().unwrap();
+        let (status, reply) = self.call("/api/test/approve", Some(json!({ "id": id })));
+        assert_eq!(status, 200, "{reply}");
+        id
+    }
+
+    fn request(&self, host: &str) -> (u16, Value) {
+        let key = runner_key().public_key().to_openssh().unwrap();
+        let body = json!({
+            "host": host, "public_key": key, "requester": "test", "reason": "upgrade test",
+        });
+        self.call("/api/request", Some(body))
+    }
+
+    fn file_trust(&self) -> u64 {
+        let body = json!({
+            "project": "net", "archive": STANDARD.encode(ARCHIVE), "reason": "upgrade test",
+        });
+        let (status, reply) = self.call("/api/trust", Some(body));
+        assert_eq!(status, 200, "{reply}");
+        reply["id"].as_u64().unwrap()
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A state directory and config both releases read, and the address they
+/// serve on.
+fn upgrade_dir(name: &str) -> (std::path::PathBuf, String) {
+    let dir = scratch(name);
+    shoephone::ca::UserCa::generate("test CA")
+        .unwrap()
+        .write_openssh_file(&dir.join("user_ca"))
+        .unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let runner = runner_key().public_key().to_openssh().unwrap();
+    let config = format!(
+        "listen = \"127.0.0.1:{port}\"\n\
+         state_dir = \"{dir}/state\"\n\
+         ca_key = \"{dir}/user_ca\"\n\
+         rp_id = \"localhost\"\n\
+         rp_origin = \"https://localhost\"\n\
+         [principals]\n\
+         web01 = \"agent-admin:web01\"\n\
+         web02 = \"agent-admin:web02\"\n\
+         [runners.r1]\n\
+         public_key = \"{runner}\"\n\
+         [projects.net]\n\
+         runner = \"r1\"\n",
+        dir = dir.display(),
+    );
+    std::fs::write(dir.join("config.toml"), config).unwrap();
+    std::fs::create_dir(dir.join("state")).unwrap();
+    (dir, format!("http://127.0.0.1:{port}"))
+}
+
+fn open_windows(dir: &Path) -> usize {
+    let state = read_json(&dir.join("state/state.json"));
+    state["grants"]["windows"].as_array().unwrap().len()
+}
+
+/// The last release's state loads in this build, and this build's in the last
+/// release, so that an upgrade can be taken back. It checks out and builds
+/// that release, so it runs only where `SHOEPHONE_UPGRADE_TEST=1` says to:
+/// CI's `upgrade` job.
+#[test]
+fn the_previous_release_starts_on_this_state() {
+    if std::env::var_os("SHOEPHONE_UPGRADE_TEST").is_none_or(|v| v != "1") {
+        return;
+    }
+    let work = scratch("upgrade-work");
+    let checkout = OldCheckout::new(work.join("previous"));
+    let old = checkout.build(&work.join("target"));
+    let new = Path::new(env!("CARGO_BIN_EXE_shoephoned"));
+
+    // Upgrade: the window comes through. The old release never saved the
+    // job, so the slot it held is free.
+    let (dir, base) = upgrade_dir("upgrade-forward");
+    let job = {
+        let daemon = Program::start(&old, &dir, &base);
+        daemon.open_window("web01");
+        daemon.file_trust()
+    };
+    {
+        let daemon = Program::start(new, &dir, &base);
+        assert_eq!(daemon.call(&format!("/api/job/{job}"), None).0, 404);
+        let (status, reply) = daemon.request("web02");
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(open_windows(&dir), 1);
+    }
+
+    // Rollback: the old release starts, keeps the window, and ignores what
+    // it does not know. The blobs stay until a newer daemon removes them.
+    let (dir, base) = upgrade_dir("upgrade-back");
+    let job = {
+        let daemon = Program::start(new, &dir, &base);
+        daemon.open_window("web01");
+        daemon.file_trust()
+    };
+    let blob = dir.join(format!("state/blobs/archive-{job}"));
+    assert!(blob.exists());
+    {
+        let daemon = Program::start(&old, &dir, &base);
+        assert_eq!(daemon.call(&format!("/api/job/{job}"), None).0, 404);
+        let (status, reply) = daemon.request("web02");
+        assert_eq!(status, 200, "{reply}");
+        assert_eq!(open_windows(&dir), 1);
+        assert!(blob.exists());
+    }
+    let _daemon = Program::start(new, &dir, &base);
+    assert_eq!(open_windows(&dir), 1);
+    assert!(!blob.exists());
 }

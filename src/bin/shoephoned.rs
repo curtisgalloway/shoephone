@@ -571,7 +571,7 @@ fn serve(config: Config) -> Status {
             {
                 let _ = ctrl_c.await;
             }
-            eprintln!("shoephoned: shutting down; open windows are saved and stay open");
+            eprintln!("shoephoned: shutting down; open windows and waiting requests are saved, and stay as they are");
         };
         match axum::serve(listener, app)
             .with_graceful_shutdown(shutdown)

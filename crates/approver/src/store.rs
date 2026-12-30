@@ -5,11 +5,11 @@
 //! are kept is [`crate::storage::Storage`]'s business.
 //!
 //! These are not all that survives a restart. The daemon also saves open
-//! windows, pending requests, jobs, attest requests, recipe catalogs and the
-//! gate's counters in its state (see [`crate::server`]), and restores them
-//! as far as the ledger backs them, so a restart is not a kill switch.
-//! WebAuthn ceremonies, the signed-certificate cache and runners' request
-//! nonces stay in memory.
+//! windows, pending requests, jobs, attest requests, recipe catalogs, the
+//! gate's counters, the ceremonies in progress, the certificates it may hand
+//! out again and recent runner nonces in its state (see [`crate::server`]),
+//! and restores them as far as the ledger and the configuration back them,
+//! so a restart is not a kill switch.
 
 use crate::host::{SystemTime, UNIX_EPOCH};
 

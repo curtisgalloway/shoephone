@@ -312,10 +312,11 @@ fn trust_for_apply(dir: &std::path::Path, project: &str) {
         project: project.into(),
         digest: hex('1'),
         schema: hex('2'),
-        job: 1,
+        job: SEEDED_JOB,
         at: 1,
     };
     Store::new(dir).save_trusted(&[record]).unwrap();
+    common::ledger_trust(dir, project, SEEDED_JOB);
 }
 
 fn trust_pair(project: &str) -> (Value, Value) {
@@ -788,7 +789,7 @@ fn chmod(path: &std::path::Path, mode: u32) {
 async fn finish_trusted_save_failure_leaves_job_claimed_and_retry_succeeds() {
     let dir = scratch("jobs-save-fail");
     let key = runner_key();
-    let (client, _d) = start_runners(&dir, &[("net", "r1")], &[("r1", &key)]).await;
+    let (client, _d) = start_broken_disk(&dir, &[("net", "r1")], &[("r1", &key)]).await;
     let rig = Rig::new(&client, "r1", &key);
     let client = Arc::new(client);
     let id = claimed_trust(&rig, &client).await;
@@ -820,7 +821,7 @@ async fn finish_trusted_save_failure_leaves_job_claimed_and_retry_succeeds() {
 async fn finish_trusted_with_broken_ledger_is_refused() {
     let dir = scratch("jobs-ledger-broken");
     let key = runner_key();
-    let (client, _d) = start_runners(&dir, &[("net", "r1")], &[("r1", &key)]).await;
+    let (client, _d) = start_broken_disk(&dir, &[("net", "r1")], &[("r1", &key)]).await;
     let rig = Rig::new(&client, "r1", &key);
     let client = Arc::new(client);
     let id = claimed_trust(&rig, &client).await;
@@ -1262,10 +1263,11 @@ async fn concurrent_untrust_and_trust_finish_do_not_lose_either() {
         project: "db".into(),
         digest: hex('9'),
         schema: hex('8'),
-        job: 1,
+        job: SEEDED_JOB,
         at: 1,
     };
     Store::new(&dir).save_trusted(&[seeded]).unwrap();
+    ledger_trust(&dir, "db", SEEDED_JOB);
     let id = claimed_trust(&rig, &client).await;
 
     let store_dir = dir.clone();
@@ -1322,7 +1324,7 @@ async fn trust_and_apply_refusals_come_before_the_payload_is_read() {
 async fn finish_trusted_with_failing_ledger_rolls_the_trust_back() {
     let dir = scratch("jobs-rollback");
     let key = runner_key();
-    let (client, _d) = start_runners(&dir, &[("net", "r1")], &[("r1", &key)]).await;
+    let (client, _d) = start_broken_disk(&dir, &[("net", "r1")], &[("r1", &key)]).await;
     let rig = Rig::new(&client, "r1", &key);
     let client = Arc::new(client);
     let first = claimed_trust(&rig, &client).await;
@@ -1356,7 +1358,7 @@ async fn finish_trusted_with_failing_ledger_rolls_the_trust_back() {
 async fn rollback_without_a_previous_record_removes_the_file_entry() {
     let dir = scratch("jobs-rollback-none");
     let key = runner_key();
-    let (client, _d) = start_runners(&dir, &[("net", "r1")], &[("r1", &key)]).await;
+    let (client, _d) = start_broken_disk(&dir, &[("net", "r1")], &[("r1", &key)]).await;
     let rig = Rig::new(&client, "r1", &key);
     let client = Arc::new(client);
     let id = claimed_trust(&rig, &client).await;
@@ -1512,14 +1514,15 @@ async fn an_undone_trust_sends_no_push() {
         click: None,
     };
     let key = runner_key();
-    let (client, _d) = start_everything(
+    // Holds the failed ledger in memory: see `start_broken_disk`.
+    let config = test_config(
         &dir,
         &ca_key,
         Some(notify),
         &[("net", "r1")],
         &[("r1", &key)],
-    )
-    .await;
+    );
+    let (client, _d) = start_remembering(config).await;
     let rig = Rig::new(&client, "r1", &key);
     let client = Arc::new(client);
     let id = claimed_trust(&rig, &client).await;

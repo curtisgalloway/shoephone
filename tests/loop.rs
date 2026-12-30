@@ -300,7 +300,7 @@ async fn push_register_refuses_an_unknown_credential() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_broken_ledger_refuses_audited_calls_but_kill_still_works() {
     let dir = scratch("ledger-fail");
-    let (client, _daemon) = start(&dir).await;
+    let (client, _daemon) = start_broken_disk(&dir, &[], &[]).await;
     let client = Arc::new(client);
     let session = Session::new(dir.join("session"));
     let key = session.public_key().unwrap();
@@ -481,6 +481,24 @@ async fn a_window_survives_a_restart_and_a_kill_does_too() {
     let renewed = blocking(move || c.issue("web01", &k)).await.unwrap();
     assert_eq!(renewed.ends_at, reply.ends_at, "the window did not move");
     assert!(renewed.valid_before <= renewed.ends_at);
+    assert_eq!(
+        renewed.certificate, first.certificate,
+        "the certificate is saved and handed out again"
+    );
+    drop(client);
+    drop(daemon);
+
+    // Without the saved certificate a new one is signed, under a new serial.
+    let path = dir.join("state.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    state.as_object_mut().unwrap().remove("certificates");
+    std::fs::write(&path, state.to_string()).unwrap();
+    let (client, daemon) = start_reusing(&dir).await;
+    let client = Arc::new(client);
+    let c = client.clone();
+    let k = key.clone();
+    let renewed = blocking(move || c.issue("web01", &k)).await.unwrap();
     assert!(
         renewed.serial > first.serial,
         "a restart must not reuse a serial: {} then {}",

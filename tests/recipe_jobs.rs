@@ -1672,13 +1672,17 @@ async fn a_recipe_job_is_saved_in_the_private_state_and_nowhere_else() {
         [
             "activities",
             "approvals",
+            "approve",
             "approvers",
             "attests",
             "catalogs",
+            "certificates",
             "claimed",
+            "enroll",
             "grants",
             "jobs",
             "meta",
+            "nonces",
             "runs",
             "summaries",
             "version"
