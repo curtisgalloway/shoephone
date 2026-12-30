@@ -2908,9 +2908,8 @@ async fn approve_finish(
 async fn decline(State(d): App, Json(body): Json<ById>) -> Reply<serde_json::Value> {
     let (now, policy) = (d.host.now(), d.config.policy());
     d.with(|inner| {
-        inner.approve = None;
         settle_lapsed(inner, now, &policy);
-        if inner.jobs.waiting(now).is_some_and(|j| j.id == body.id) {
+        let declined = if inner.jobs.waiting(now).is_some_and(|j| j.id == body.id) {
             inner
                 .jobs
                 .decline(now, inner.grants.gate_mut(), &policy, body.id)
@@ -2920,7 +2919,13 @@ async fn decline(State(d): App, Json(body): Json<ById>) -> Reply<serde_json::Val
                 .decline(now, inner.grants.gate_mut(), &policy, body.id)
         } else {
             inner.grants.decline(now, body.id)
+        };
+        // Only a decline that counted ends the ceremony. This call takes no
+        // credential, so one for another id must change nothing.
+        if declined.is_ok() {
+            inner.approve = None;
         }
+        declined
     })??;
     Ok(Json(serde_json::json!({ "declined": body.id })))
 }

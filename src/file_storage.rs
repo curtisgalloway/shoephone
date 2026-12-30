@@ -37,15 +37,20 @@ impl FileStorage {
     /// Take the state directory for one daemon, until the returned file is
     /// dropped. A second daemon on it would rewrite the state and remove
     /// blobs by its own configuration.
+    ///
+    /// It does not create the directory: a missing one is a mistake in the
+    /// configuration, which the daemon's own start reports.
     pub fn lock(&self) -> Result<File, LockError> {
+        use std::os::unix::fs::OpenOptionsExt;
         let path = self.dir.join("lock");
         let unavailable =
             |e: std::io::Error| LockError::Unavailable(format!("locking {}: {e}", path.display()));
-        fs::create_dir_all(&self.dir).map_err(unavailable)?;
         let file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&path)
             .map_err(unavailable)?;
         match file.try_lock() {
@@ -505,7 +510,7 @@ impl Storage for FileStorage {
     /// Written whole, atomically, mode 0600 and synced: the file says which
     /// windows are open, so only the daemon's user may read or change it.
     fn save_state(&self, json: &str) -> Result<(), String> {
-        write_atomic_private(&self.state_path(), json.as_bytes())
+        write_atomic_durable(&self.state_path(), json.as_bytes())
     }
 
     /// Remove the saved state, so the next start has nothing open. Absent
@@ -656,8 +661,8 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 /// [`write_atomic`] with the temp file created 0600, so the final file never
-/// exists with wider permissions, removed again if the write fails, and with
-/// the rename synced, so that a power cut cannot bring the old file back.
+/// exists with wider permissions, and removed again if the write fails. After
+/// an error the old file is still the one in place.
 fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::os::unix::fs::OpenOptionsExt;
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
@@ -685,7 +690,15 @@ fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
             // There may be nothing to remove, and the error to report is
             // the write's.
             let _ = fs::remove_file(&tmp);
-        })?;
+        })
+}
+
+/// [`write_atomic_private`], and then sync the directory, so that a power cut
+/// cannot bring the old file back. An error can mean that the new file is in
+/// place but may not stay, so this is only for the state, whose caller
+/// removes the file after any error.
+fn write_atomic_durable(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_atomic_private(path, bytes)?;
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -1051,6 +1064,8 @@ mod tests {
         // Root can open it whatever the mode says.
         let root = File::open(&dir).is_ok();
         let saved = store.save_state("{}");
+        // Its caller takes an error to mean the old file is still there.
+        store.save_trusted(&[]).unwrap();
         mode(0o700);
         if !root {
             let e = saved.unwrap_err();
@@ -1082,7 +1097,14 @@ mod tests {
         assert!(matches!(store.lock(), Err(LockError::Held)));
         drop(held);
         store.lock().unwrap();
+        let mode = fs::metadata(dir.join("lock")).unwrap().permissions();
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+            0o600
+        );
         fs::remove_dir_all(&dir).unwrap();
+        assert!(matches!(store.lock(), Err(LockError::Unavailable(_))));
+        assert!(!dir.exists(), "a missing state directory is not made");
     }
 
     fn record(project: &str, digest: &str) -> TrustRecord {
