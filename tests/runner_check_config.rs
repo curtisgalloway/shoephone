@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The `check-config` verb, run as the operator would run it.
 
+use std::io::BufRead;
 use std::path::Path;
 use std::process::Command;
 
 use base64::Engine;
+use ssh_key::{Algorithm, LineEnding, PrivateKey, rand_core::OsRng};
 
 /// The example config as shipped, recipes included.
 const FULL_EXAMPLE: &str = include_str!("../contrib/runner/shoephone-runner.toml.example");
@@ -114,6 +116,119 @@ fn check_config_reports_recipe_errors_without_starting() {
     let missing = dir.path().join("none.toml");
     let out = runner(&["--config", missing.to_str().unwrap(), "check-config"]);
     assert_eq!(out.status.code(), Some(3), "{out:?}");
+}
+
+/// The comment in an export is the daemon's host talking. What the runner
+/// prints is computed from the key it will check signatures with.
+#[test]
+fn the_runner_prints_each_listed_keys_own_fingerprint() {
+    let vectors: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/approver-key-vectors.json")).unwrap();
+    let key = |i: usize, member: &str| vectors["vectors"][i][member].as_str().unwrap().to_owned();
+    let point: Vec<u8> = (0..130)
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&key(0, "point_hex")[i..i + 2], 16).unwrap())
+        .collect();
+    let (own, other) = (key(0, "fingerprint"), key(1, "fingerprint"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let signing = dir.path().join("runner.key");
+    PrivateKey::random(&mut OsRng, Algorithm::Ed25519)
+        .unwrap()
+        .write_openssh_file(&signing, LineEnding::LF)
+        .unwrap();
+    let file = dir.path().join("r.toml");
+    let text = EXAMPLE
+        .lines()
+        .map(|l| {
+            let at = |name: &str| format!("{name} = \"{}\"", dir.path().join(name).display());
+            match l.split_whitespace().next() {
+                Some("key") => format!("key = \"{}\"", signing.display()),
+                Some("state_dir") => at("state_dir"),
+                Some("log_dir") => at("log_dir"),
+                Some("daemon") => "daemon = \"http://127.0.0.1:1\"".to_string(),
+                _ => l.to_string(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(
+        &file,
+        format!(
+            "{text}\n[approval]\nrp_id = \"approve.example.internal\"\n\
+             origins = [\"https://approve.example.internal\"]\n\n\
+             # fingerprint: {other}\n[approvers.testdevice]\ncredential_id = \"AQID\"\n\
+             public_key = \"{}\"\n",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(point)
+        ),
+    )
+    .unwrap();
+    let path = file.to_str().unwrap();
+    let line = format!("approver testdevice fingerprint {own}");
+
+    let out = runner(&["--config", path, "check-config"]);
+    let printed = String::from_utf8_lossy(&out.stdout);
+    assert!(printed.lines().any(|l| l == line), "{out:?}");
+    assert!(!printed.contains(&other), "{printed}");
+    let out = runner(&["--config", path, "--json", "check-config"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        v["approver_fingerprints"],
+        serde_json::json!({ "testdevice": own })
+    );
+
+    // `run` says it before it first reaches the daemon.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_shoephone-runner"))
+        .env("SHOEPHONE_RUNNER_ALLOW_TEST_HOOKS", "1")
+        .args(["--config", path, "run"])
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = std::io::BufReader::new(child.stderr.take().unwrap()).lines();
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for l in lines.map_while(Result::ok) {
+            if send.send(l).is_err() {
+                return;
+            }
+        }
+    });
+    let mut seen = Vec::new();
+    while let Ok(l) = receive.recv_timeout(std::time::Duration::from_secs(20)) {
+        let found = l.ends_with(&line);
+        seen.push(l);
+        if found {
+            break;
+        }
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(seen.iter().any(|l| l.ends_with(&line)), "{seen:?}");
+}
+
+/// `run` and `check-config` load the file the same way, so what one refuses
+/// the other does.
+#[test]
+fn a_required_terraform_check_with_no_approver_is_refused_by_both_verbs() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("r.toml");
+    std::fs::write(
+        &file,
+        format!(
+            "{EXAMPLE}\n[approval]\nrp_id = \"approve.example.internal\"\n\
+             origins = [\"https://approve.example.internal\"]\nterraform = \"required\"\n"
+        ),
+    )
+    .unwrap();
+    for verb in ["check-config", "run"] {
+        let out = runner(&["--config", file.to_str().unwrap(), verb]);
+        assert!(!out.status.success(), "{verb}: {out:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("needs at least one [approvers]"),
+            "{verb}: {err}"
+        );
+    }
 }
 
 #[test]

@@ -86,6 +86,7 @@ fn bytes_of(v: &Vector) -> Vec<u8> {
                 lines_added: n(sc, "lines_added"),
                 lines_removed: n(sc, "lines_removed"),
                 schema_changed: b(sc, "schema_changed"),
+                runner_nonce: opt(sc, "runner_nonce"),
             };
             assert!(scope.is_well_formed(), "{} is not well formed", v.name);
             scope
@@ -150,6 +151,56 @@ fn every_job_vector_matches_this_daemons_derivation() {
             "base64url challenge for {}",
             v.name
         );
+    }
+}
+
+/// `trust-v2-vectors.json` is the app's file, byte for byte.
+#[test]
+fn every_trust_v2_vector_matches_this_daemons_derivation() {
+    let d: Doc = serde_json::from_str(include_str!("fixtures/trust-v2-vectors.json")).unwrap();
+    assert!(d.vectors.len() >= 3);
+    for v in d.vectors {
+        assert!(v.scope["runner_nonce"].is_string(), "{}", v.name);
+        let bytes = bytes_of(&v);
+        assert_eq!(
+            String::from_utf8(bytes.clone()).unwrap(),
+            v.bytes_to_sign,
+            "{}",
+            v.name
+        );
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(challenge_of(&bytes)),
+            v.challenge_base64url,
+            "{}",
+            v.name
+        );
+    }
+}
+
+#[test]
+fn a_trust_runner_nonce_that_is_not_64_lowercase_hex_has_no_bytes_to_sign() {
+    let mut scope = TrustScope {
+        project: "web".into(),
+        baseline: None,
+        candidate: "c".repeat(64),
+        diff: "d".repeat(64),
+        schema: "5".repeat(64),
+        policy_version: 1,
+        files_changed: 1,
+        lines_added: 1,
+        lines_removed: 0,
+        schema_changed: false,
+        runner_nonce: Some("e".repeat(64)),
+    };
+    assert!(scope.bytes_to_sign("n").is_some());
+    for bad in [
+        String::new(),
+        "e".repeat(63),
+        "E".repeat(64),
+        format!("{}\nnonce=x", "e".repeat(56)),
+    ] {
+        scope.runner_nonce = Some(bad.clone());
+        assert_eq!(scope.bytes_to_sign("n"), None, "{bad:?}");
     }
 }
 

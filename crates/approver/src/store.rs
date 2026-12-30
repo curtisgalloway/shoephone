@@ -149,7 +149,9 @@ fn without_attestation(record: &str) -> Option<Device> {
 /// The enrolled devices' public keys as `[approvers.<handle>]` tables, the
 /// form a runner's configuration takes, for `shoephoned devices
 /// --export-keys`. Each table holds the credential id and the public key
-/// and nothing else: no name, no push token, no counter. Also returns the
+/// and nothing else: no name, no push token, no counter. A comment above it
+/// gives the key's fingerprint for convenience only: the one to compare with
+/// the app is the one the runner's `check-config` prints. Also returns the
 /// handles of the devices left out because their key is not ES256.
 ///
 /// A table is named by the device's handle, which `shoephoned devices`
@@ -163,27 +165,26 @@ pub fn export_approver_keys(devices: &[Device]) -> (String, Vec<String>) {
     let mut seen: std::collections::BTreeMap<String, u32> = Default::default();
     for device in devices {
         let handle = device.handle();
-        let key = device.es256_key().and_then(|(id, x, y)| {
-            crate::approver_key::public_key_text(&x, &y).map(|text| (id, text))
-        });
-        let Some((id, public_key)) = key else {
+        let Some((id, x, y)) = device.es256_key() else {
             skipped.push(handle);
             continue;
         };
-        let count = seen.entry(handle.clone()).or_insert(0);
-        *count += 1;
-        let table = if *count == 1 {
-            handle
+        let count = seen.get(&handle).copied().unwrap_or(0) + 1;
+        let table = if count == 1 {
+            handle.clone()
         } else {
             format!("{handle}-{count}")
         };
+        let Some(text) = crate::approver_key::approver_table(&table, &b64.encode(id), &x, &y)
+        else {
+            skipped.push(handle);
+            continue;
+        };
+        seen.insert(handle, count);
         if !out.is_empty() {
             out.push('\n');
         }
-        out.push_str(&format!(
-            "[approvers.{table}]\ncredential_id = \"{}\"\npublic_key = \"{public_key}\"\n",
-            b64.encode(id)
-        ));
+        out.push_str(&text);
     }
     (out, skipped)
 }

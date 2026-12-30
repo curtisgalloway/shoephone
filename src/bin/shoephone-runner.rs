@@ -12,6 +12,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use shoephone::exit::{Status, VERSION};
+use shoephone::runner::approval::Approvers;
 use shoephone::runner::config::RunnerConfig;
 use shoephone::runner::recipe::Recipe;
 use shoephone::runner::review::{WorkerError, diff_digest, review_worker};
@@ -64,7 +65,8 @@ fn diff_digest_verb(
 
 /// `check-config`: reads the config as `run` would and stops. For each
 /// recipe it also reads the program file and prints the definition digest an
-/// approver would sign today. It contacts nothing and resolves no secret.
+/// approver would sign today, and for each listed approver the fingerprint of
+/// its key. It contacts nothing and resolves no secret.
 /// With recipes and no approver listed it says, on stderr, that every recipe
 /// will be refused; that is a working configuration for Terraform, so the
 /// exit status stays 0.
@@ -99,6 +101,15 @@ fn check_config_verb(config: &str, json: bool) -> Status {
     if failed {
         return Status::Precondition;
     }
+    // From the keys as configured, never from a comment beside them.
+    let approvers = match Approvers::from_config(cfg.approval.as_ref(), &cfg.approvers) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("shoephone-runner: {e}");
+            return Status::Precondition;
+        }
+    };
+    let fingerprints = approvers.fingerprints();
     let no_approver = !recipes.is_empty() && cfg.approvers.is_empty();
     if no_approver {
         eprintln!(
@@ -121,6 +132,10 @@ fn check_config_verb(config: &str, json: bool) -> Status {
                     .map(|(name, d)| serde_json::json!({"name": name, "definition": d}))
                     .collect::<Vec<_>>(),
                 "approvers": cfg.approvers.keys().collect::<Vec<_>>(),
+                "approver_fingerprints": fingerprints
+                    .iter()
+                    .map(|(handle, f)| (handle.to_string(), f.clone()))
+                    .collect::<std::collections::BTreeMap<_, _>>(),
                 "warnings": if no_approver {
                     vec!["no_approver_keys"]
                 } else {
@@ -136,6 +151,9 @@ fn check_config_verb(config: &str, json: bool) -> Status {
         );
         for (name, d) in &recipes {
             println!("recipe {name} definition {d}");
+        }
+        for (handle, fingerprint) in &fingerprints {
+            println!("approver {handle} fingerprint {fingerprint}");
         }
     }
     Status::Ok

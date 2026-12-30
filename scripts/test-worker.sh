@@ -143,6 +143,11 @@ if [ "$status" -ne 0 ]; then
     exit "$status"
 fi
 
+# The runner's own check of a Terraform approval, honest end to end. The rest
+# of that file puts lies between the two, which is about the runner alone.
+SHOEPHONE_TEST_WORKER="$url" cargo test --test hostile_daemon \
+    an_approved_trust_and_apply_go_through -- --exact
+
 # One at a time: one of these crashes the runtime on purpose.
 SHOEPHONE_TEST_WORKER="$url" cargo test --test worker_object -- --ignored --test-threads=1
 # The rows written, for the record.

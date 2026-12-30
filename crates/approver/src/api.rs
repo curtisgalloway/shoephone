@@ -11,6 +11,8 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 
+use crate::scope::{ApplyScope, BaselineStatus, Counts, TrustScope};
+
 /// `POST /api/request`
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestBody {
@@ -685,6 +687,28 @@ pub struct TrustScopeWire {
     pub lines_added: u32,
     pub lines_removed: u32,
     pub schema_changed: bool,
+    /// Sent only by a runner that checks the approval itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_nonce: Option<String>,
+}
+
+impl TrustScopeWire {
+    /// The scope these fields name.
+    pub fn to_scope(&self) -> TrustScope {
+        TrustScope {
+            project: self.project.clone(),
+            baseline: self.baseline.clone(),
+            candidate: self.candidate.clone(),
+            diff: self.diff.clone(),
+            schema: self.schema.clone(),
+            policy_version: self.policy_version,
+            files_changed: self.files_changed,
+            lines_added: self.lines_added,
+            lines_removed: self.lines_removed,
+            schema_changed: self.schema_changed,
+            runner_nonce: self.runner_nonce.clone(),
+        }
+    }
 }
 
 /// The four change counts of a plan.
@@ -711,6 +735,35 @@ pub struct ApplyScopeWire {
     pub destructive: bool,
     pub counts: CountsWire,
     pub addresses: String,
+}
+
+impl ApplyScopeWire {
+    /// The scope these fields name; `None` for a `baseline_status` that is
+    /// not one of the three.
+    pub fn to_scope(&self) -> Option<ApplyScope> {
+        Some(ApplyScope {
+            project: self.project.clone(),
+            revision: self.revision.clone(),
+            schema: self.schema.clone(),
+            manifest: self.manifest.clone(),
+            baseline_manifest: self.baseline_manifest.clone(),
+            baseline_status: match self.baseline_status.as_str() {
+                "none" => BaselineStatus::None,
+                "applied" => BaselineStatus::Applied,
+                "uncertain" => BaselineStatus::Uncertain,
+                _ => return None,
+            },
+            plan: self.plan.clone(),
+            destructive: self.destructive,
+            counts: Counts {
+                create: self.counts.create,
+                update: self.counts.update,
+                replace: self.counts.replace,
+                delete: self.counts.delete,
+            },
+            addresses: self.addresses.clone(),
+        })
+    }
 }
 
 /// The wire form of [`crate::scope::RecipeScope`].
@@ -756,8 +809,9 @@ pub struct ApprovalWire {
 }
 
 /// What `POST /api/runner/claim` answers: the scope that was approved and,
-/// for a recipe job a device approved, the approval itself. `approval` is
-/// absent, and not written, for a trust or an apply, so their answer is the
+/// for a job a device approved whose runner checks the approval (every
+/// recipe, and a trust or an apply that said so), the approval itself.
+/// Otherwise `approval` is absent, and not written, so the answer is the
 /// bytes it always was; a runner from before the field reads the scope and
 /// ignores the rest.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -918,6 +972,16 @@ pub struct SubmitBody {
     pub id: u64,
     pub scope: JobScopeWire,
     pub display: DisplayWire,
+    /// Set on an apply by a runner that checks the approval itself, so
+    /// that the daemon keeps it for the claim. A trust says so with its
+    /// scope's `runner_nonce`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checks_approval: bool,
+    /// On a trust with no baseline from such a runner: the digest the
+    /// daemon records, which the runner will not build on because it never
+    /// checked an approval of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
 }
 
 /// `POST /api/runner/refuse`
