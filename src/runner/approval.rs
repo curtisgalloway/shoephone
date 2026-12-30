@@ -265,7 +265,7 @@ fn is_nonce(text: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-pub use shoephone_approver::approver_key::public_key_text;
+pub use shoephone_approver::approver_key::{fingerprint, public_key_text};
 
 impl Approvers {
     /// Checks the two tables. With no `[approvers]` table the result lists
