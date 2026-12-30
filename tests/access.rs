@@ -280,6 +280,8 @@ async fn with_no_callers_table_nothing_needs_sign_in() {
                     "{}: as before",
                     route.path
                 );
+            } else if route.path.starts_with("/api/signin/") {
+                assert_eq!((got.http, got.body.len()), (404, 0), "{}", route.path);
             } else {
                 assert_ne!(got.http, 401, "{}", route.path);
             }
@@ -364,7 +366,7 @@ async fn every_route_refuses_nobody_the_wrong_kind_a_replay_and_a_stale_time() {
 
             // Nobody.
             let code = if route.who == Who::Device {
-                "signin_unavailable"
+                "signin_required"
             } else {
                 "unsigned"
             };
@@ -372,8 +374,8 @@ async fn every_route_refuses_nobody_the_wrong_kind_a_replay_and_a_stale_time() {
 
             // The wrong kind.
             if route.who == Who::Device {
-                refused(by_agent(now, "d1"), "signin_unavailable", "a caller");
-                refused(by_runner(now, "d2"), "signin_unavailable", "a runner");
+                refused(by_agent(now, "d1"), "wrong_caller", "a caller");
+                refused(by_runner(now, "d2"), "signin_required", "a runner");
                 continue;
             }
             if !caller {

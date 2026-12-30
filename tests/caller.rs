@@ -158,7 +158,7 @@ fn keygen_never_overwrites() {
         assert!(!both.contains(line), "the private key was printed");
     }
     assert!(err(&first).contains("caller = \"agent\""));
-    assert!(err(&first).contains("Do not add"));
+    assert!(err(&first).contains("Add it last"));
 
     let again = m.run(&["keygen", "--name", "agent"]);
     assert_eq!(again.status.code(), Some(3), "{}", err(&again));

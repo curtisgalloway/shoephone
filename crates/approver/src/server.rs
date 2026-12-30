@@ -39,11 +39,12 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{MethodRouter, get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::Value;
 use webauthn_rs::prelude::*;
 
 use crate::VERSION;
-use crate::access::{Identity, ROUTES, Route, Signs, sign_in};
+use crate::access::{Identity, ROUTES, Route, SIGNIN_PATHS, Signs, sign_in};
 use crate::api::*;
 use crate::attest::{AttestEvent, AttestScope, AttestState, Attests, AttestsSnapshot};
 use crate::ca::{self, UserCa};
@@ -58,6 +59,7 @@ use crate::job::{
 use crate::notify::{Apns, Notifier, Push};
 use crate::request_auth::{Keep, Verifier};
 use crate::scope::{self, Action, ApplyScope, BaselineStatus, Counts, RecipeScope, TrustScope};
+use crate::signin::{self, SealKey, Session, UsedSignin, ct_eq};
 use crate::storage::Storage;
 use crate::store::{self, Device, EnrollCode, LedgerEntry, TrustRecord};
 use crate::text::{
@@ -88,6 +90,8 @@ pub struct Daemon {
     /// The callers' keys, the same way; `None` with no `[callers]` table,
     /// which is sign-in off.
     caller_keys: Option<Verifier>,
+    /// What seals a sign-in in progress; there when the page can sign in.
+    seal: Option<SealKey>,
     inner: Mutex<Inner>,
 }
 
@@ -177,6 +181,10 @@ struct Inner {
     /// only when it has changed. `None` until the first write, and after a
     /// failed one.
     saved: Option<SavedState>,
+    /// The web page's sessions.
+    sessions: Vec<Session>,
+    /// The sign-ins that opened one, until their seals expire.
+    signins: Vec<UsedSignin>,
 }
 
 #[cfg(test)]
@@ -205,6 +213,8 @@ impl Inner {
             trusted: BTreeMap::new(),
             verifier: Verifier::new(BTreeMap::new()),
             caller_nonces: Verifier::callers(BTreeMap::new()),
+            sessions: Vec::new(),
+            signins: Vec::new(),
             job_meta: HashMap::new(),
             catalogs: BTreeMap::new(),
             catalog_asked: BTreeMap::new(),
@@ -283,6 +293,12 @@ struct SavedState {
     /// Left out when there is none, as before callers signed anything.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     caller_nonces: Vec<Value>,
+    /// The web page's sessions, and the sign-ins that opened one, each left
+    /// out when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    sessions: Vec<Session>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    signins: Vec<UsedSignin>,
 }
 
 /// The ledger lines of what a caller can do: file, decline and kill.
@@ -354,6 +370,8 @@ impl SavedState {
             certificates: kept(&inner.issued),
             nonces: saved_nonces(&inner.verifier),
             caller_nonces: saved_nonces(&inner.caller_nonces),
+            sessions: inner.sessions.clone(),
+            signins: inner.signins.clone(),
         }
     }
 
@@ -368,6 +386,8 @@ impl SavedState {
             && self.approvals == other.approvals
             && self.approvers == other.approvers
             && self.runs == other.runs
+            && self.sessions == other.sessions
+            && self.signins == other.signins
             && self.catalogs == other.catalogs
             && self.approve == other.approve
             && self.enroll == other.enroll
@@ -582,8 +602,13 @@ impl Daemon {
                 ));
             }
             if device.push_secret_sha256.is_none() {
+                let cannot = if config.callers.is_some() {
+                    "sign in with the phone app or register for notifications"
+                } else {
+                    "register for notifications"
+                };
                 host.log(&format!(
-                    "shoephoned: device {:?} has no push secret; it cannot register for notifications until it enrolls again",
+                    "shoephoned: device {:?} has no push secret; it cannot {cannot} until it enrolls again",
                     device.name
                 ));
             }
@@ -652,9 +677,14 @@ impl Daemon {
         }
         let runner_keys = Verifier::new(config.runner_keys()?);
         let caller_keys = config.caller_keys()?.map(Verifier::callers);
-        if caller_keys.is_some() {
+        let seal = match caller_keys {
+            // Made here, so that no stranger's request is what writes it.
+            Some(_) => Some(SealKey(storage.load_or_create_seal_key()?)),
+            None => None,
+        };
+        if seal.is_some() {
             host.log(
-                "shoephoned: [callers] is set: callers and runners must sign their requests, and every request from a phone or the web page is refused, so nothing can be approved",
+                "shoephoned: [callers] is set: callers and runners must sign their requests, and the phone app and the web page must sign in",
             );
         }
         let notifier = config.notify.clone().map(Notifier::new);
@@ -684,6 +714,7 @@ impl Daemon {
             apns,
             runner_keys,
             caller_keys,
+            seal,
             inner: Mutex::new(Inner {
                 grants,
                 devices,
@@ -706,6 +737,8 @@ impl Daemon {
                 trusted,
                 verifier: Verifier::new(BTreeMap::new()),
                 caller_nonces: Verifier::callers(BTreeMap::new()),
+                sessions: Vec::new(),
+                signins: Vec::new(),
                 job_meta: HashMap::new(),
                 catalogs: BTreeMap::new(),
                 catalog_asked: BTreeMap::new(),
@@ -832,6 +865,11 @@ impl Daemon {
                 ));
             }
         }
+        // A session stands only while its device is enrolled.
+        inner.sessions = state.sessions;
+        let devices = &inner.devices;
+        inner.sessions.retain(|s| is_enrolled(devices, &s.device));
+        inner.signins = state.signins;
         // Drops what is kept beside a job that is no longer there.
         prune_jobs(inner, now);
 
@@ -1553,6 +1591,11 @@ impl Daemon {
     pub fn router(self: Arc<Self>) -> Router {
         let mut router = Router::new();
         for route in ROUTES {
+            // Without sign-in there is nothing to sign in to, and the path
+            // answers as any other that does not exist.
+            if route.path.starts_with(SIGNIN_PATHS) && self.seal.is_none() {
+                continue;
+            }
             let checked = middleware::from_fn_with_state((self.clone(), route), sign_in);
             let mut routed = handler(route).route_layer(checked);
             // Outside the sign-in, so that it reads under the same limit.
@@ -1598,6 +1641,8 @@ fn handler(route: &Route) -> MethodRouter<Arc<Daemon>> {
         "/api/push/register" => post(push_register),
         "/api/push/activity" => post(push_activity),
         "/api/ledger" => get(ledger),
+        "/api/signin/start" => post(signin_start),
+        "/api/signin/finish" => post(signin_finish),
         #[cfg(feature = "test-hooks")]
         "/api/test/approve" => post(test_approve),
         #[cfg(feature = "test-hooks")]
@@ -1719,6 +1764,236 @@ fn push_for_attest(event: &AttestEvent) -> Push {
 }
 
 /// Each device's push token with the kinds it asked for; `None` means all.
+impl Daemon {
+    /// Whether the phone's two headers name an enrolled device and hold its
+    /// secret. Reads only; nothing is written or logged either way.
+    pub(crate) fn device_by_headers(
+        &self,
+        id: Option<&str>,
+        secret: Option<&str>,
+    ) -> Result<String, Fail> {
+        let refuse =
+            |code: &str, why: &str| Fail::new(StatusCode::UNAUTHORIZED, code, why.to_owned());
+        let reenroll = || refuse("reenroll_required", "this device has to be enrolled again");
+        let (id, secret) = match (id, secret) {
+            (Some(id), Some(secret)) => (id, secret),
+            (Some(_), None) => return Err(reenroll()),
+            (None, _) => return Err(refuse("bad_secret", "wrong device secret")),
+        };
+        let bytes = URL_SAFE_NO_PAD.decode(id).map_err(|_| reenroll())?;
+        let inner = self.inner.lock().expect("daemon lock");
+        let device = inner
+            .devices
+            .iter()
+            .find(|d| AsRef::<[u8]>::as_ref(d.key.cred_id()) == bytes)
+            .ok_or_else(reenroll)?;
+        check_push_secret(device.push_secret_sha256.as_deref(), secret).map_err(
+            |_| match device.push_secret_sha256 {
+                Some(_) => refuse("bad_secret", "wrong device secret"),
+                None => reenroll(),
+            },
+        )?;
+        Ok(id.to_owned())
+    }
+
+    /// The device whose session `cookie` opens, while it is enrolled.
+    pub(crate) fn device_by_cookie(&self, cookie: &str) -> Result<String, Fail> {
+        let now = self.host.now();
+        let inner = self.inner.lock().expect("daemon lock");
+        signin::session(&inner.sessions, cookie, now)
+            .filter(|s| is_enrolled(&inner.devices, &s.device))
+            .map(|s| URL_SAFE_NO_PAD.encode(AsRef::<[u8]>::as_ref(&s.device)))
+            .ok_or_else(|| {
+                Fail::new(
+                    StatusCode::UNAUTHORIZED,
+                    "session_ended",
+                    "the session has ended; sign in again",
+                )
+            })
+    }
+
+    /// Whether the page's cookie is a `__Host-` one, sent over https only.
+    pub(crate) fn secure_cookie(&self) -> bool {
+        self.config.rp_origin.starts_with("https://")
+    }
+
+    /// Refuse what another site's page could have made the browser send: a
+    /// `POST` that is not JSON, or an `Origin` that is not the page's.
+    pub(crate) fn same_site(&self, method: &Method, headers: &HeaderMap) -> Result<(), Fail> {
+        let ours = Url::parse(&self.config.rp_origin)
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_default();
+        if headers
+            .get_all(header::ORIGIN)
+            .iter()
+            .any(|origin| origin.as_bytes() != ours.as_bytes())
+        {
+            return Err(Fail::new(
+                StatusCode::FORBIDDEN,
+                "bad_origin",
+                "the request is from another site",
+            ));
+        }
+        let json = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"));
+        if *method == Method::POST && !json {
+            return Err(Fail::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "bad_content_type",
+                "the request must be application/json",
+            ));
+        }
+        Ok(())
+    }
+
+    fn seal(&self) -> Result<&SealKey, Fail> {
+        self.seal
+            .as_ref()
+            .ok_or_else(|| Fail::internal("there is no sign-in without [callers]"))
+    }
+}
+
+/// Offer the page a challenge. It keeps nothing: what the finish needs comes
+/// back in `sealed`.
+async fn signin_start(State(d): App) -> Reply<serde_json::Value> {
+    let now = d.host.now();
+    let mut bytes = [0u8; 32];
+    ca::OsEntropy.fill(&mut bytes);
+    let nonce: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let devices = d.inner.lock().expect("daemon lock").devices.clone();
+    if devices.is_empty() {
+        return Err(Fail::new(
+            StatusCode::PRECONDITION_FAILED,
+            "no_devices",
+            "no device is enrolled",
+        ));
+    }
+    let (options, _) = d
+        .start_authentication(&devices, &signin::challenge(&nonce))
+        .map_err(Fail::internal)?;
+    let sealed = d.seal()?.seal(&nonce, store::unix(now + CEREMONY_TTL));
+    Ok(Json(
+        serde_json::json!({ "options": options, "sealed": sealed }),
+    ))
+}
+
+#[derive(serde::Deserialize)]
+struct SigninFinish {
+    sealed: String,
+    credential: PublicKeyCredential,
+}
+
+/// Verify the key's signature over the sealed nonce and open a session.
+/// Nothing is written until the signature has been verified.
+async fn signin_finish(State(d): App, Json(body): Json<SigninFinish>) -> Result<Response, Fail> {
+    let now = d.host.now();
+    let sealed = d.seal()?.open(&body.sealed).ok_or_else(|| {
+        Fail::new(
+            StatusCode::FORBIDDEN,
+            "bad_signin",
+            "this sign-in was not started here; start again",
+        )
+    })?;
+    if sealed.expires <= store::unix(now) {
+        return Err(Fail::new(
+            StatusCode::GONE,
+            "signin_expired",
+            "the sign-in took too long; start again",
+        ));
+    }
+    let used = || {
+        Fail::new(
+            StatusCode::CONFLICT,
+            "signin_used",
+            "this sign-in was already used; start again",
+        )
+    };
+    let devices = {
+        let inner = d.inner.lock().expect("daemon lock");
+        if inner.signins.iter().any(|s| s.nonce == sealed.nonce) {
+            return Err(used());
+        }
+        inner.devices.clone()
+    };
+    let rejected = |why: String| Fail::new(StatusCode::FORBIDDEN, "assertion_rejected", why);
+    let (_, auth) = d
+        .start_authentication(&devices, &signin::challenge(&sealed.nonce))
+        .map_err(rejected)?;
+    let result = d
+        .webauthn
+        .finish_securitykey_authentication(&body.credential, &auth)
+        .map_err(|e| rejected(e.to_string()))?;
+    refuse_synced(
+        result.backup_eligible(),
+        result.backup_state(),
+        d.config.allow_synced_credentials,
+    )?;
+    let mut bytes = [0u8; 32];
+    ca::OsEntropy.fill(&mut bytes);
+    let cookie = URL_SAFE_NO_PAD.encode(bytes);
+    let ends = now + signin::SESSION_TTL;
+    d.with(|inner| {
+        // Again, under the lock that records it.
+        inner.signins.retain(|s| store::unix(now) < s.expires);
+        if inner.signins.iter().any(|s| s.nonce == sealed.nonce) {
+            return Err(used());
+        }
+        if inner.signins.len() >= signin::MAX_SIGNINS {
+            return Err(Fail::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_signins",
+                "too many sign-ins at once; try again in a few minutes",
+            ));
+        }
+        let device = inner
+            .devices
+            .iter_mut()
+            .find(|x| x.key.cred_id() == result.cred_id())
+            .ok_or_else(|| {
+                Fail::new(
+                    StatusCode::FORBIDDEN,
+                    "unknown_device",
+                    "credential is not enrolled",
+                )
+            })?;
+        if device.key.update_credential(&result) == Some(true) {
+            d.storage
+                .save_devices(&inner.devices)
+                .map_err(Fail::internal)?;
+        }
+        let before = inner.sessions.clone();
+        inner.signins.push(UsedSignin {
+            nonce: sealed.nonce.clone(),
+            expires: sealed.expires,
+        });
+        signin::add_session(
+            &mut inner.sessions,
+            Session {
+                cookie_sha256: store::sha256_hex(&cookie),
+                device: result.cred_id().clone(),
+                ends,
+            },
+        );
+        // Nobody is signed in by a session that a restart would forget was
+        // ever signed for.
+        if !d.persist_state(inner) {
+            inner.sessions = before;
+            inner.signins.pop();
+            return Err(Daemon::state_unavailable());
+        }
+        Ok(())
+    })??;
+    let cookie = signin::set_cookie(d.secure_cookie(), &cookie);
+    Ok((
+        [(header::SET_COOKIE, cookie)],
+        Json(serde_json::json!({ "ends_at": store::unix(ends) })),
+    )
+        .into_response())
+}
+
 fn push_targets(inner: &Inner) -> Vec<(String, Option<Vec<String>>)> {
     inner
         .devices
@@ -2192,6 +2467,8 @@ fn prune_jobs(inner: &mut Inner, now: SystemTime) {
         .approve
         .take_if(|c| c.over.started + CEREMONY_TTL <= now);
     inner.enroll.take_if(|c| c.started + CEREMONY_TTL <= now);
+    inner.sessions.retain(|s| now < s.ends);
+    inner.signins.retain(|s| store::unix(now) < s.expires);
     let ids: HashSet<u64> = inner
         .archives
         .iter()
@@ -3019,7 +3296,10 @@ fn check_code(d: &Daemon, submitted: &str, now: SystemTime) -> Result<EnrollCode
             )
         })?;
     if code.expires_at <= store::unix(now) {
-        d.storage.clear_enroll_code().map_err(Fail::internal)?;
+        // With sign-in on, a stranger's request writes nothing.
+        if !d.signs_callers() {
+            d.storage.clear_enroll_code().map_err(Fail::internal)?;
+        }
         return Err(Fail::new(
             StatusCode::GONE,
             "enroll_expired",
@@ -3032,6 +3312,11 @@ fn check_code(d: &Daemon, submitted: &str, now: SystemTime) -> Result<EnrollCode
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .collect();
+    if store::sha256_hex(&normalized) != code.sha256 && d.signs_callers() {
+        // Too long to guess, so wrong guesses are not counted, and a
+        // stranger's cannot close the enrollment.
+        return Err(bad_enroll_code());
+    }
     if store::sha256_hex(&normalized) != code.sha256 {
         code.failures += 1;
         if code.failures >= EnrollCode::MAX_FAILURES {
@@ -3039,13 +3324,13 @@ fn check_code(d: &Daemon, submitted: &str, now: SystemTime) -> Result<EnrollCode
         } else {
             d.storage.save_enroll_code(&code).map_err(Fail::internal)?;
         }
-        return Err(Fail::new(
-            StatusCode::FORBIDDEN,
-            "bad_enroll_code",
-            "wrong code",
-        ));
+        return Err(bad_enroll_code());
     }
     Ok(code)
+}
+
+fn bad_enroll_code() -> Fail {
+    Fail::new(StatusCode::FORBIDDEN, "bad_enroll_code", "wrong code")
 }
 
 async fn enroll_start(
@@ -3053,6 +3338,11 @@ async fn enroll_start(
     Json(body): Json<EnrollStart>,
 ) -> Reply<CreationChallengeResponse> {
     let now = d.host.now();
+    // With sign-in on, a wrong code is turned away before the call that
+    // saves and ledgers what has come due.
+    if d.signs_callers() {
+        check_code(&d, &body.code, now)?;
+    }
     d.with(|inner| {
         // Under the lock: the failure counter is read-modify-write on disk,
         // and concurrent guesses must each cost a strike.
@@ -3094,6 +3384,9 @@ async fn enroll_finish(
     Json(body): Json<EnrollFinish<RegisterPublicKeyCredential>>,
 ) -> Reply<serde_json::Value> {
     let now = d.host.now();
+    if d.signs_callers() {
+        check_code(&d, &body.code, now)?;
+    }
     d.with(|inner| {
         check_code(&d, &body.code, now)?;
         let ceremony = inner
@@ -3331,20 +3624,6 @@ fn check_push_secret(stored: Option<&str>, submitted: &str) -> Result<(), Fail> 
             "wrong device secret",
         ))
     }
-}
-
-/// Constant-time byte comparison: XOR every corresponding byte and branch
-/// only once, on the accumulated result, so a wrong secret cannot be brute
-/// forced a byte at a time by timing how much of it matched.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 async fn ledger(State(d): App, Query(q): Query<LedgerQuery>) -> Reply<Vec<LedgerEntry>> {
@@ -4747,15 +5026,6 @@ mod tests {
     #[test]
     fn the_stopgap_admits_synced_credentials() {
         assert!(refuse_synced(true, true, true).is_ok());
-    }
-
-    #[test]
-    fn ct_eq_is_exact() {
-        assert!(ct_eq(b"abc", b"abc"));
-        assert!(!ct_eq(b"abc", b"abd"));
-        assert!(!ct_eq(b"abc", b"ab"));
-        assert!(!ct_eq(b"", b"a"));
-        assert!(ct_eq(b"", b""));
     }
 
     #[test]

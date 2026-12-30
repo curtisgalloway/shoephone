@@ -21,6 +21,7 @@ pub mod request_auth;
 pub mod runner_auth;
 pub mod scope;
 pub mod server;
+pub mod signin;
 pub mod storage;
 pub mod store;
 pub mod text;

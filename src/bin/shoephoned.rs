@@ -442,13 +442,7 @@ fn enroll(config: &Config, name: &str) -> Status {
             return Status::Precondition;
         }
     }
-    let mut buf = [0u8; 8];
-    OsEntropy.fill(&mut buf);
-    const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let raw: String = buf
-        .iter()
-        .map(|b| ALPHABET[(b & 31) as usize] as char)
-        .collect();
+    let raw = enroll_code(config.callers.is_some());
     let code = EnrollCode {
         sha256: store::sha256_hex(&raw),
         device_name: name.to_owned(),
@@ -459,7 +453,7 @@ fn enroll(config: &Config, name: &str) -> Status {
         eprintln!("shoephoned: {e}");
         return Status::Precondition;
     }
-    let pretty = format!("{}-{}", &raw[..4], &raw[4..]);
+    let pretty = grouped(&raw);
     eprintln!(
         "shoephoned: enrollment for {name:?} is open for {} minutes; scan this with the Shoephone app, or enter the code",
         EnrollCode::TTL_SECS / 60
@@ -486,6 +480,29 @@ fn enroll(config: &Config, name: &str) -> Status {
     }
     println!("{pretty}");
     Status::Ok
+}
+
+/// A new enrollment code. With sign-in on it is 130 random bits, too long to
+/// guess, so that wrong guesses need not be counted and a stranger's cannot
+/// cancel it; without, it is the 40 bits that five guesses are allowed at.
+/// No letter or digit that reads as another is used, and the daemon takes
+/// either case.
+fn enroll_code(sign_in: bool) -> String {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let mut buf = vec![0u8; if sign_in { 26 } else { 8 }];
+    OsEntropy.fill(&mut buf);
+    buf.iter()
+        .map(|b| ALPHABET[(b & 31) as usize] as char)
+        .collect()
+}
+
+/// `code` in groups of four, as it is read out and typed in.
+fn grouped(code: &str) -> String {
+    code.as_bytes()
+        .chunks(4)
+        .map(String::from_utf8_lossy)
+        .collect::<Vec<_>>()
+        .join("-")
 }
 
 /// A QR code as terminal text, two modules per character row using half
@@ -611,6 +628,19 @@ fn serve(config: Config) -> Status {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_code_is_long_only_with_sign_in_on() {
+        assert_eq!(super::enroll_code(false).len(), 8);
+        let long = super::enroll_code(true);
+        assert_eq!(long.len(), 26);
+        assert!(
+            long.bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        );
+        assert_eq!(super::grouped("ABCDEFGH"), "ABCD-EFGH");
+        assert_eq!(super::grouped(&long).len(), 32);
+    }
+
     #[test]
     fn qr_text_has_a_quiet_zone_and_the_finder_pattern() {
         let text =

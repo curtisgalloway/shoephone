@@ -5,15 +5,16 @@
 //! be sent.
 //!
 //! [`sign_in`] runs before any handler. It reads at most the route's limit,
-//! checks the signature, and only then lets the request be parsed. A request
+//! checks who is asking, and only then lets the request be parsed. A request
 //! it refuses changes nothing that is saved, writes no ledger line and no log
-//! line, and takes no lock: whoever sends it has shown no credential.
+//! line, and reads no body under the daemon's lock: whoever sends it has
+//! shown no credential.
 
 use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{FromRequest, FromRequestParts, Path, Request, State};
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
@@ -22,6 +23,10 @@ use crate::grant::Refusal;
 use crate::host::UNIX_EPOCH;
 use crate::request_auth::{Keep, Scheme};
 use crate::server::{Daemon, Fail, runner_refusal, unsigned_runner};
+use crate::signin::{self, DEVICE_HEADER, DEVICE_SECRET_HEADER};
+
+/// Where the page signs in. Served only with sign-in on.
+pub const SIGNIN_PATHS: &str = "/api/signin/";
 
 /// Who may use a route once sign-in is on, that is with a `[callers]` table.
 /// Without one only the runner's routes take a signature, as they always
@@ -32,8 +37,8 @@ pub enum Who {
     /// proof.
     Open,
     Caller,
-    /// The approver's phone or web page. Neither can sign in yet, so with
-    /// sign-in on these refuse everybody.
+    /// The approver's phone or web page, signed in by the phone's two headers
+    /// or the page's cookie.
     Device,
     CallerOrDevice,
     CallerOrRunner,
@@ -152,6 +157,9 @@ pub const ROUTES: &[Route] = &[
     post("/api/decline", Who::CallerOrDevice, BODY_LIMIT),
     post("/api/enroll/start", Who::Open, BODY_LIMIT),
     post("/api/enroll/finish", Who::Open, BODY_LIMIT),
+    // Registered only with sign-in on, and held to the page's own origin.
+    post("/api/signin/start", Who::Open, BODY_LIMIT),
+    post("/api/signin/finish", Who::Open, BODY_LIMIT),
     post("/api/push/register", Who::Device, BODY_LIMIT),
     post("/api/push/activity", Who::Device, BODY_LIMIT),
     get("/api/ledger", Who::Device),
@@ -245,6 +253,48 @@ fn replayed(signs: Signs) -> Fail {
     }
 }
 
+fn carries_caller_headers(headers: &HeaderMap) -> bool {
+    let caller = &crate::request_auth::CALLER;
+    [
+        caller.name_header,
+        caller.signature_header,
+        caller.nonce_header,
+        caller.timestamp_header,
+    ]
+    .iter()
+    .any(|name| headers.contains_key(*name))
+}
+
+/// The device a request is from: by the phone's headers if it carries
+/// either, else by the page's cookie. A wrong one is refused, not passed
+/// over.
+fn device(daemon: &Daemon, route: &Route, headers: &HeaderMap) -> Result<Identity, Fail> {
+    let get = |name: &str| headers.get(name).map(|v| v.to_str().unwrap_or_default());
+    let (id, secret) = (get(DEVICE_HEADER), get(DEVICE_SECRET_HEADER));
+    if id.is_some() || secret.is_some() {
+        return daemon.device_by_headers(id, secret).map(Identity::Device);
+    }
+    let secure = daemon.secure_cookie();
+    let cookie = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|v| signin::cookie_in(v, secure));
+    match cookie {
+        Some(cookie) => {
+            daemon.same_site(&route.method, headers)?;
+            daemon.device_by_cookie(cookie).map(Identity::Device)
+        }
+        // What a caller's route says to a request with nothing on it.
+        None if route.who == Who::CallerOrDevice => Err(unsigned(Signs::Caller)),
+        None => Err(Fail::new(
+            StatusCode::UNAUTHORIZED,
+            "signin_required",
+            "sign in to use this",
+        )),
+    }
+}
+
 /// `request` with its [`Identity`], or the reply that refuses it.
 #[allow(clippy::result_large_err)] // the error is the reply itself
 async fn identify(
@@ -253,19 +303,30 @@ async fn identify(
     mut request: Request,
 ) -> Result<Request, Response> {
     let on = daemon.signs_callers();
+    if on && route.path.starts_with(SIGNIN_PATHS) {
+        daemon
+            .same_site(&route.method, request.headers())
+            .map_err(IntoResponse::into_response)?;
+    }
+    if on && matches!(route.who, Who::Device | Who::CallerOrDevice) {
+        let by_caller = carries_caller_headers(request.headers());
+        match (route.who, by_caller) {
+            (Who::CallerOrDevice, true) => {}
+            (Who::Device, true) => return Err(unknown(Signs::Caller).into_response()),
+            _ => {
+                let identity = device(daemon, route, request.headers())
+                    .map_err(IntoResponse::into_response)?;
+                request.extensions_mut().insert(identity);
+                return Ok(request);
+            }
+        }
+    }
     let signs = match route.who {
         Who::Runner => Some(Signs::Runner),
         _ if !on => None,
         Who::Open => None,
-        Who::Device => {
-            return Err(Fail::new(
-                StatusCode::UNAUTHORIZED,
-                "signin_unavailable",
-                "this route is for the approver's phone or web page, which cannot sign in to this daemon",
-            )
-            .into_response());
-        }
-        Who::Caller | Who::CallerOrDevice => Some(Signs::Caller),
+        // With sign-in on, a Device request has been dealt with above.
+        Who::Device | Who::Caller | Who::CallerOrDevice => Some(Signs::Caller),
         Who::CallerOrRunner
             if request
                 .headers()

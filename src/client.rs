@@ -96,8 +96,9 @@ impl Error {
                 "no_window" | "no_such_request" => Status::AuthNeedsHuman,
                 // Sign-in: the key, the daemon's `[callers]` table or this
                 // machine's clock needs a person.
-                "unsigned" | "wrong_caller" | "stale_signature" | "clock_skew"
-                | "signin_unavailable" => Status::AuthNeedsHuman,
+                "unsigned" | "wrong_caller" | "stale_signature" | "clock_skew" => {
+                    Status::AuthNeedsHuman
+                }
                 "key_mismatch" | "nonce_mismatch" | "scope_mismatch" => Status::AuthDenied,
                 _ if *http >= 500 => Status::RetryUnknown,
                 _ => Status::Permanent,
@@ -376,13 +377,7 @@ mod tests {
 
     #[test]
     fn sign_in_refusals_need_a_person() {
-        for code in [
-            "unsigned",
-            "wrong_caller",
-            "stale_signature",
-            "clock_skew",
-            "signin_unavailable",
-        ] {
+        for code in ["unsigned", "wrong_caller", "stale_signature", "clock_skew"] {
             assert_eq!(daemon(code, 401).status(), Status::AuthNeedsHuman, "{code}");
         }
     }

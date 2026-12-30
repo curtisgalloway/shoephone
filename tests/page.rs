@@ -852,6 +852,97 @@ fn page_marks_file_boundaries_and_asks_for_both_digests() {
     assert!(html.contains("candidate digest and the diff digest"));
 }
 
+const SIGNIN_HARNESS: &str = r#"
+const assert = require('node:assert/strict');
+(async () => {
+  const at = id => document.getElementById(id);
+  const hidden = {};
+  for (const id of ['signin', 'pending', 'idle', 'windows', 'job']) {
+    at(id).classList = {toggle(name, on) { hidden[id] = on; }, add() {}, remove() {}};
+  }
+  document.createElement = () => ({style: {}, classList: {toggle() {}, add() {}, remove() {}},
+    append() {}, replaceChildren() {}, setAttribute() {}});
+  let signedInNow = false;
+  const sent = [];
+  const state = {pending: {id: 1, host: 'web01', principal: 'p', public_key: 'k', ends_at: 0,
+    match_code: 'M', nonce: 'n', requester: 'box', reason: 'r', fingerprint: 'f', created: 0, expires: 0},
+    windows: [], enrolled: true};
+  const reply = (status, body) => Promise.resolve({ok: status === 200, status, json: () => Promise.resolve(body)});
+  globalThis.fetch = (path, options) => {
+    sent.push([path, options]);
+    if (path === '/api/signin/start') return reply(200, {sealed: 'S', options: {publicKey: {challenge: 'AAAA', allowCredentials: [{id: 'AAAA'}]}}});
+    if (path === '/api/signin/finish') { signedInNow = true; return reply(200, {ends_at: 1}); }
+    if (!signedInNow) return reply(401, {code: 'signin_required', error: 'sign in to use this'});
+    return reply(200, path === '/api/ledger' ? [] : state);
+  };
+  let asked = 0;
+  navigator.credentials = {get: async () => { asked += 1; return {id: 'AAAA', rawId: new Uint8Array(3), type: 'public-key',
+    response: {clientDataJSON: new Uint8Array(1), authenticatorData: new Uint8Array(1), signature: new Uint8Array(1)}}; }};
+
+  await refresh();
+  assert.equal(hidden.signin, false);
+  assert.equal(hidden.pending, true);
+  assert.equal(current, null);
+  assert.equal(at('signintext').textContent, 'Sign in to see what is waiting.');
+  assert.equal(asked, 0, 'no key is asked for until the button is pressed');
+
+  await at('signinbtn').onclick();
+  await refresh();
+  assert.equal(asked, 1);
+  const finish = sent.find(([path]) => path === '/api/signin/finish')[1];
+  assert.equal(finish.headers['content-type'], 'application/json');
+  assert.equal(JSON.parse(finish.body).sealed, 'S');
+  assert.equal(hidden.signin, true);
+  assert.equal(current.id, 1);
+
+  signedInNow = false;
+  await refresh();
+  assert.equal(at('signintext').textContent, 'Your session has ended. Sign in again.');
+  assert.equal(hidden.signin, false);
+  assert.equal(hidden.pending, true);
+  assert.equal(hidden.windows, true);
+  assert.equal(current, null);
+  const before = sent.length;
+  await at('approve').onclick();
+  assert.equal(sent.length, before, 'nothing that left the screen can be approved');
+  console.log('signin harness ok');
+})().catch(e => { console.error(e); process.exit(1); });
+"#;
+
+/// A daemon with sign-in on answers 401: the page takes what it showed off
+/// the screen and offers to sign in, and asks for no key until told to.
+#[test]
+fn the_page_signs_in_on_a_tap_and_says_when_the_session_has_ended() {
+    let script = inline_script(PAGE);
+    for id in ["signin", "signintext", "signinbtn", "signinstatus"] {
+        assert!(PAGE.contains(&format!("id=\"{id}\"")), "{id}");
+    }
+    let program = format!("{NODE_PRELUDE}\n{script}\n{SIGNIN_HARNESS}\n");
+    let mut child = match Command::new("node")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!("skipping: node is not runnable ({e}); the page's sign-in was not checked");
+            return;
+        }
+    };
+    let mut stdin = child.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || stdin.write_all(program.as_bytes()).unwrap());
+    let out = child.wait_with_output().unwrap();
+    writer.join().unwrap();
+    assert!(
+        out.status.success(),
+        "the page's sign-in failed under node:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("signin harness ok"));
+}
+
 /// The verified caller's name is data: it is shown as text, beside what the
 /// requester says of itself, and can make no markup.
 const CALLER_HARNESS: &str = r#"

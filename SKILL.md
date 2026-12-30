@@ -63,16 +63,16 @@ replaces a key that is there. The CLI signs every request once that file
 exists and `caller = "<name>"` is in `~/.config/shoephone/config.toml`. A
 daemon with no table ignores the signature.
 
-The operator adds the table; you do not. For now such a daemon refuses every
-request from a phone or the web page, so nothing can be approved on it: do
-not ask for the table to be added.
+The operator adds the table; you do not. With it the phone app and the web
+page sign in too. The table goes in last: after the daemon, the phone app
+(0.7.0 or later), the runner, and a key on every machine that runs the CLI.
 
 A request the daemon will not take exits 11 with its code on stderr:
 `unsigned` (no key or no `caller` here), `wrong_caller` (the daemon does not
 know this key under this name), `clock_skew` (this machine's clock and the
-daemon's differ by more than 60 s; stderr says by how much),
-`stale_signature` (the request was replayed or too old) and
-`signin_unavailable`. A person has to fix these; do not retry.
+daemon's differ by more than 60 s; stderr says by how much) and
+`stale_signature` (the request was replayed or too old). A person has to fix
+these; do not retry.
 `shoephone doctor` shows whether requests are signed and whether the daemon
 takes the key.
 

@@ -9,9 +9,13 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use ssh_key::rand_core::{OsRng, RngCore};
+
 use crate::grant::LedgerFacts;
 use crate::storage::{Storage, blob_name};
-use crate::store::{Device, EnrollCode, LedgerEntry, TrustRecord, parse_devices, unix};
+use crate::store::{
+    Announcement, Device, EnrollCode, LedgerEntry, TrustRecord, parse_devices, unix,
+};
 
 /// Why [`FileStorage::lock`] did not return a lock.
 #[derive(Debug)]
@@ -105,6 +109,14 @@ impl FileStorage {
 
     fn state_path(&self) -> PathBuf {
         self.dir.join("state.json")
+    }
+
+    fn seal_key_path(&self) -> PathBuf {
+        self.dir.join("seal.key")
+    }
+
+    fn announcements_path(&self) -> PathBuf {
+        self.dir.join("announcements.json")
     }
 
     fn blobs_dir(&self) -> PathBuf {
@@ -373,6 +385,62 @@ impl FileStorage {
         })
     }
 
+    /// 32 random bytes in `seal.key`, mode 0600. It is written beside and
+    /// linked into place, so that it is never half there and never replaced.
+    pub fn load_or_create_seal_key(&self) -> Result<[u8; 32], String> {
+        let path = self.seal_key_path();
+        let read = || match fs::read(&path) {
+            Ok(bytes) => <[u8; 32]>::try_from(bytes)
+                .map(Some)
+                .map_err(|_| format!("{}: not 32 bytes", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("reading {}: {e}", path.display())),
+        };
+        if let Some(key) = read()? {
+            return Ok(key);
+        }
+        let mut key = [0u8; 32];
+        OsRng.fill_bytes(&mut key);
+        let beside = self.dir.join(format!("seal.key.{}", std::process::id()));
+        write_atomic_private(&beside, &key)?;
+        let linked = fs::hard_link(&beside, &path);
+        let _ = fs::remove_file(&beside);
+        match linked {
+            Ok(()) => Ok(key),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                read()?.ok_or_else(|| format!("{}: gone", path.display()))
+            }
+            Err(e) => Err(format!("creating {}: {e}", path.display())),
+        }
+    }
+
+    pub fn load_announcements(&self) -> Result<Vec<Announcement>, String> {
+        let path = self.announcements_path();
+        match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| format!("parsing {}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(format!("reading {}: {e}", path.display())),
+        }
+    }
+
+    fn save_announcements(&self, waiting: &[Announcement]) -> Result<(), String> {
+        let json = serde_json::to_vec(waiting).map_err(|e| e.to_string())?;
+        write_atomic_private(&self.announcements_path(), &json)
+    }
+
+    pub fn queue_announcement(&self, announcement: Announcement) -> Result<(), String> {
+        // A file that cannot be read is replaced: this one must get out.
+        let mut waiting = self.load_announcements().unwrap_or_default();
+        waiting.push(announcement);
+        self.save_announcements(&waiting)
+    }
+
+    pub fn drop_announcements(&self, count: usize) -> Result<(), String> {
+        let waiting = self.load_announcements()?;
+        self.save_announcements(waiting.get(count..).unwrap_or_default())
+    }
+
     pub fn load_enroll_code(&self) -> Result<Option<EnrollCode>, String> {
         let path = self.enroll_path();
         match fs::read(&path) {
@@ -630,6 +698,22 @@ impl Storage for FileStorage {
             }
         }
         Ok(names)
+    }
+
+    fn load_or_create_seal_key(&self) -> Result<[u8; 32], String> {
+        self.load_or_create_seal_key()
+    }
+
+    fn queue_announcement(&self, announcement: Announcement) -> Result<(), String> {
+        self.queue_announcement(announcement)
+    }
+
+    fn load_announcements(&self) -> Result<Vec<Announcement>, String> {
+        self.load_announcements()
+    }
+
+    fn drop_announcements(&self, count: usize) -> Result<(), String> {
+        self.drop_announcements(count)
     }
 
     fn load_enroll_code(&self) -> Result<Option<EnrollCode>, String> {

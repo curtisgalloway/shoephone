@@ -188,6 +188,44 @@ pub fn export_approver_keys(devices: &[Device]) -> (String, Vec<String>) {
     (out, skipped)
 }
 
+/// A change to the enrolled devices that the others are to be told of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Announcement {
+    DeviceAdded,
+    DeviceRemoved,
+}
+
+impl Announcement {
+    /// The ledger's `kind` for the change.
+    pub fn kind(self) -> &'static str {
+        match self {
+            Announcement::DeviceAdded => "device_added",
+            Announcement::DeviceRemoved => "device_removed",
+        }
+    }
+}
+
+impl LedgerEntry {
+    /// The line for a change to the enrolled devices: `host` holds the
+    /// device's name.
+    pub fn device_change(change: Announcement, name: &str, at: SystemTime) -> Self {
+        LedgerEntry {
+            seq: None,
+            at: unix(at),
+            kind: change.kind().to_owned(),
+            host: name.to_owned(),
+            id: None,
+            serial: None,
+            until: None,
+            reason: None,
+            context: None,
+            category: None,
+            caller: None,
+        }
+    }
+}
+
 /// A one-time enrollment code minted at the console by `shoephoned enroll`.
 /// Only the SHA-256 of the code is stored, so reading the file does not
 /// reveal it. It expires and is deleted on first use or after a few wrong

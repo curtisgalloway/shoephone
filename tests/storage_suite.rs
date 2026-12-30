@@ -18,7 +18,7 @@ use shoephone::native::NativeHost;
 use shoephone::notify::PushRequest;
 use shoephone::server::Daemon;
 use shoephone::storage::{Storage, blob_name};
-use shoephone::store::{Device, EnrollCode, LedgerEntry, TrustRecord};
+use shoephone::store::{Announcement, Device, EnrollCode, LedgerEntry, TrustRecord};
 
 mod storage_suite {
     use super::*;
@@ -30,6 +30,30 @@ mod storage_suite {
         a_kill_with_a_failing_disk_still_closes_the_window(make());
         a_blob_of_16_mib_round_trips(make());
         a_blob_name_with_a_slash_is_refused(make());
+        the_seal_key_is_made_once(make());
+        announcements_wait_until_they_are_dropped(make());
+    }
+
+    fn the_seal_key_is_made_once(storage: Box<dyn Storage>) {
+        let key = storage.load_or_create_seal_key().unwrap();
+        assert_eq!(storage.load_or_create_seal_key().unwrap(), key);
+        assert_ne!(key, [0; 32]);
+    }
+
+    fn announcements_wait_until_they_are_dropped(storage: Box<dyn Storage>) {
+        use Announcement::{DeviceAdded, DeviceRemoved};
+        assert_eq!(storage.load_announcements().unwrap(), []);
+        storage.queue_announcement(DeviceRemoved).unwrap();
+        storage.queue_announcement(DeviceAdded).unwrap();
+        assert_eq!(storage.load_announcements().unwrap().len(), 2);
+        assert_eq!(
+            storage.load_announcements().unwrap(),
+            [DeviceRemoved, DeviceAdded]
+        );
+        storage.drop_announcements(1).unwrap();
+        assert_eq!(storage.load_announcements().unwrap(), [DeviceAdded]);
+        storage.drop_announcements(5).unwrap();
+        assert_eq!(storage.load_announcements().unwrap(), []);
     }
 
     fn a_blob_of_16_mib_round_trips(storage: Box<dyn Storage>) {
@@ -432,6 +456,20 @@ impl Storage for Faulty {
         self.failing.take("clear_enroll_code")?;
         self.inner.clear_enroll_code()
     }
+    fn load_or_create_seal_key(&self) -> Result<[u8; 32], String> {
+        self.inner.load_or_create_seal_key()
+    }
+    fn queue_announcement(&self, announcement: Announcement) -> Result<(), String> {
+        self.failing.take("queue_announcement")?;
+        self.inner.queue_announcement(announcement)
+    }
+    fn load_announcements(&self) -> Result<Vec<Announcement>, String> {
+        self.inner.load_announcements()
+    }
+    fn drop_announcements(&self, count: usize) -> Result<(), String> {
+        self.failing.take("drop_announcements")?;
+        self.inner.drop_announcements(count)
+    }
     fn atomic(&self, f: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
         self.inner.atomic(f)
     }
@@ -450,6 +488,8 @@ struct Kept {
     trusted: Vec<TrustRecord>,
     code: Option<EnrollCode>,
     blobs: BTreeMap<String, Vec<u8>>,
+    seal_key: Option<[u8; 32]>,
+    announcements: Vec<Announcement>,
 }
 
 impl Memory {
@@ -557,6 +597,22 @@ impl Storage for Memory {
     }
     fn clear_enroll_code(&self) -> Result<(), String> {
         self.kept().code = None;
+        Ok(())
+    }
+    fn load_or_create_seal_key(&self) -> Result<[u8; 32], String> {
+        Ok(*self.kept().seal_key.get_or_insert([9; 32]))
+    }
+    fn queue_announcement(&self, announcement: Announcement) -> Result<(), String> {
+        self.kept().announcements.push(announcement);
+        Ok(())
+    }
+    fn load_announcements(&self) -> Result<Vec<Announcement>, String> {
+        Ok(self.kept().announcements.clone())
+    }
+    fn drop_announcements(&self, count: usize) -> Result<(), String> {
+        let mut kept = self.kept();
+        let count = count.min(kept.announcements.len());
+        kept.announcements.drain(..count);
         Ok(())
     }
     fn atomic(&self, f: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {

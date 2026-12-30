@@ -334,7 +334,7 @@ fn keygen(opts: &Opts) -> Status {
         "shoephone: to sign with it, add caller = \"{name}\" to ~/.config/shoephone/config.toml"
     );
     eprintln!(
-        "shoephone: the table below is for the daemon's configuration. Do not add it yet: a daemon with a [callers] table refuses every request from a phone or the web page, so nothing can be approved"
+        "shoephone: the table below is for the daemon's configuration. Add it last, after the daemon is updated and then, in order: the phone app (0.7.0 or later), the runner, and a key on every machine that runs this CLI. From then on every request must be signed"
     );
     if opts.json {
         println!(
