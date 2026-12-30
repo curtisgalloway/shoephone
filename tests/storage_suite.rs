@@ -6,7 +6,7 @@
 
 mod common;
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -17,7 +17,7 @@ use shoephone::host::{Duration, Host, Instant, Secrets, SystemTime, UNIX_EPOCH};
 use shoephone::native::NativeHost;
 use shoephone::notify::PushRequest;
 use shoephone::server::Daemon;
-use shoephone::storage::Storage;
+use shoephone::storage::{Storage, blob_name};
 use shoephone::store::{Device, EnrollCode, LedgerEntry, TrustRecord};
 
 mod storage_suite {
@@ -28,6 +28,37 @@ mod storage_suite {
         facts_cover_only_the_asked_ids(make());
         a_failed_update_leaves_trusted_unchanged(make());
         a_kill_with_a_failing_disk_still_closes_the_window(make());
+        a_blob_of_16_mib_round_trips(make());
+        a_blob_name_with_a_slash_is_refused(make());
+    }
+
+    fn a_blob_of_16_mib_round_trips(storage: Box<dyn Storage>) {
+        let bytes: Vec<u8> = (0..16 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+        assert_eq!(storage.load_blob("archive-7").unwrap(), None);
+        storage.save_blob("archive-7", &bytes).unwrap();
+        storage.save_blob("display-7", b"short").unwrap();
+        assert!(storage.load_blob("archive-7").unwrap() == Some(bytes));
+        storage.save_blob("display-7", b"replaced").unwrap();
+        assert_eq!(
+            storage.load_blob("display-7").unwrap().as_deref(),
+            Some(&b"replaced"[..])
+        );
+        let mut names = storage.blob_names().unwrap();
+        names.sort();
+        assert_eq!(names, ["archive-7", "display-7"]);
+        storage.remove_blob("archive-7").unwrap();
+        storage.remove_blob("archive-7").unwrap();
+        assert_eq!(storage.load_blob("archive-7").unwrap(), None);
+        assert_eq!(storage.blob_names().unwrap(), ["display-7"]);
+    }
+
+    fn a_blob_name_with_a_slash_is_refused(storage: Box<dyn Storage>) {
+        for name in ["a/b", "../state", "/etc", "..", "", "a.b"] {
+            assert!(storage.save_blob(name, b"x").is_err(), "{name:?}");
+            assert!(storage.load_blob(name).is_err(), "{name:?}");
+            assert!(storage.remove_blob(name).is_err(), "{name:?}");
+        }
+        assert!(storage.blob_names().unwrap().is_empty());
     }
 
     fn line(kind: &str, id: u64) -> LedgerEntry {
@@ -281,6 +312,20 @@ impl Storage for Faulty {
         self.failing.take("update_trusted")?;
         self.inner.update_trusted(f)
     }
+    fn save_blob(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        self.failing.take("save_blob")?;
+        self.inner.save_blob(name, bytes)
+    }
+    fn load_blob(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+        self.inner.load_blob(name)
+    }
+    fn remove_blob(&self, name: &str) -> Result<(), String> {
+        self.failing.take("remove_blob")?;
+        self.inner.remove_blob(name)
+    }
+    fn blob_names(&self) -> Result<Vec<String>, String> {
+        self.inner.blob_names()
+    }
     fn load_enroll_code(&self) -> Result<Option<EnrollCode>, String> {
         self.inner.load_enroll_code()
     }
@@ -309,6 +354,7 @@ struct Kept {
     devices: Vec<Device>,
     trusted: Vec<TrustRecord>,
     code: Option<EnrollCode>,
+    blobs: BTreeMap<String, Vec<u8>>,
 }
 
 impl Memory {
@@ -398,6 +444,21 @@ impl Storage for Memory {
         f(&mut next)?;
         kept.trusted = next;
         Ok(())
+    }
+    fn save_blob(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        let name = blob_name(name)?.to_owned();
+        self.kept().blobs.insert(name, bytes.to_vec());
+        Ok(())
+    }
+    fn load_blob(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(self.kept().blobs.get(blob_name(name)?).cloned())
+    }
+    fn remove_blob(&self, name: &str) -> Result<(), String> {
+        self.kept().blobs.remove(blob_name(name)?);
+        Ok(())
+    }
+    fn blob_names(&self) -> Result<Vec<String>, String> {
+        Ok(self.kept().blobs.keys().cloned().collect())
     }
     fn load_enroll_code(&self) -> Result<Option<EnrollCode>, String> {
         Ok(self.kept().code.clone())

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::grant::LedgerFacts;
-use crate::storage::Storage;
+use crate::storage::{Storage, blob_name};
 use crate::store::{Device, EnrollCode, LedgerEntry, TrustRecord, parse_devices, unix};
 
 #[derive(Debug, Clone)]
@@ -47,6 +47,14 @@ impl FileStorage {
 
     fn state_path(&self) -> PathBuf {
         self.dir.join("state.json")
+    }
+
+    fn blobs_dir(&self) -> PathBuf {
+        self.dir.join("blobs")
+    }
+
+    fn blob_path(&self, name: &str) -> Result<PathBuf, String> {
+        Ok(self.blobs_dir().join(blob_name(name)?))
     }
 
     /// The persisted id/serial counter, so a restart does not reuse an id
@@ -515,6 +523,64 @@ impl Storage for FileStorage {
         })?
     }
 
+    /// `blobs/<name>`, mode 0600 in a directory of mode 0700, written whole
+    /// and synced like the state: a blob can hold what a job was given.
+    fn save_blob(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let path = self.blob_path(name)?;
+        let dir = self.blobs_dir();
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .and_then(|()| fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)))
+            .map_err(|e| format!("creating {}: {e}", dir.display()))?;
+        write_atomic_private(&path, bytes)
+    }
+
+    fn load_blob(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+        let path = self.blob_path(name)?;
+        match fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("reading {}: {e}", path.display())),
+        }
+    }
+
+    fn remove_blob(&self, name: &str) -> Result<(), String> {
+        let path = self.blob_path(name)?;
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("removing {}: {e}", path.display())),
+        }
+    }
+
+    /// Also removes the temp file of a write that never finished, which no
+    /// name would ever lead to again.
+    fn blob_names(&self) -> Result<Vec<String>, String> {
+        let dir = self.blobs_dir();
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("reading {}: {e}", dir.display())),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("reading {}: {e}", dir.display()))?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if blob_name(&name).is_ok() {
+                names.push(name);
+            } else if name.contains(".tmp.") {
+                fs::remove_file(entry.path())
+                    .map_err(|e| format!("removing {}: {e}", entry.path().display()))?;
+            }
+        }
+        Ok(names)
+    }
+
     fn load_enroll_code(&self) -> Result<Option<EnrollCode>, String> {
         Self::load_enroll_code(self)
     }
@@ -874,6 +940,18 @@ mod tests {
         assert_eq!(ledger[0].kind, "untrusted");
         assert_eq!(ledger[0].host, "web");
         assert_eq!(ledger[0].id, Some(gone.job));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn blob_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp("blob-mode");
+        let store = Store::new(&dir);
+        store.save_blob("display-1", b"x").unwrap();
+        let mode = |p: PathBuf| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(dir.join("blobs")), 0o700);
+        assert_eq!(mode(dir.join("blobs/display-1")), 0o600);
         fs::remove_dir_all(&dir).unwrap();
     }
 

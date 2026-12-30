@@ -26,7 +26,7 @@
 //! [`Grants::approve`] when the assertion verifies. A request that changed
 //! underneath the ceremony is rejected there too.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use axum::body::Bytes;
@@ -101,14 +101,19 @@ struct Inner {
     activities: HashMap<u64, ActivityToken>,
     /// Terraform trust and apply jobs, and recipe jobs.
     jobs: Jobs,
-    /// The decoded archive of each trust job, by job id, for the runner to
-    /// fetch. Dropped once the job leaves `Queued` and `Working`.
-    archives: HashMap<u64, Vec<u8>>,
-    /// What the approver reads to recompute a submitted scope's digests, by
-    /// job id, as the runner sent it. Dropped once the job leaves `Waiting`.
+    /// The trust jobs whose decoded archive is kept for the runner to
+    /// fetch, as the blob [`archive_blob`] names. Dropped once the job
+    /// leaves `Queued` and `Working`.
+    archives: BTreeSet<u64>,
+    /// The jobs whose display text, what the approver reads to recompute a
+    /// submitted scope's digests, is kept as the blob [`display_blob`]
+    /// names, as the runner sent it. Dropped once the job leaves `Waiting`.
     /// The pending view is built from a `Waiting` job and reads this beside
-    /// it, never from an entry here alone.
-    displays: HashMap<u64, DisplayWire>,
+    /// it, never from a blob alone.
+    displays: BTreeSet<u64>,
+    /// Blobs nothing needs any more, to remove once a state that says so has
+    /// been saved.
+    dead_blobs: BTreeSet<String>,
     /// What each submitted apply would do, by job id, for `GET /api/job`.
     /// Names and counts only. Kept after the job is done; dropped when the
     /// job itself is gone from `jobs`.
@@ -160,8 +165,9 @@ impl Inner {
             issued: HashMap::new(),
             activities: HashMap::new(),
             jobs: Jobs::new(BTreeMap::new()),
-            archives: HashMap::new(),
-            displays: HashMap::new(),
+            archives: BTreeSet::new(),
+            displays: BTreeSet::new(),
+            dead_blobs: BTreeSet::new(),
             summaries: HashMap::new(),
             claimed: HashMap::new(),
             approvals: HashMap::new(),
@@ -174,6 +180,16 @@ impl Inner {
             saved: None,
         }
     }
+}
+
+/// The blob that holds trust job `id`'s archive.
+fn archive_blob(id: u64) -> String {
+    format!("archive-{id}")
+}
+
+/// The blob that holds job `id`'s display text.
+fn display_blob(id: u64) -> String {
+    format!("display-{id}")
 }
 
 /// The format of `state.json`. A file with any other number is ignored.
@@ -364,6 +380,7 @@ impl Daemon {
         let next_id = storage.load_next_id()?;
         let mut grants = Grants::new(config.policy(), config.principals.clone(), next_id);
         let mut activities = HashMap::new();
+        let mut restored = false;
         let saved = match storage.load_state()? {
             Some(json) => match serde_json::from_str::<SavedState>(&json) {
                 Ok(state) => Some(state),
@@ -391,6 +408,7 @@ impl Daemon {
                     host.log(&format!("shoephoned: not restoring {dropped}"));
                 }
                 activities = state.activities;
+                restored = true;
                 let open = grants.windows(host.now()).len();
                 if open > 0 {
                     host.log(&format!(
@@ -449,7 +467,7 @@ impl Daemon {
             }
             None => None,
         };
-        Ok(Self {
+        let daemon = Self {
             config,
             ca,
             webauthn,
@@ -467,8 +485,9 @@ impl Daemon {
                 issued: HashMap::new(),
                 activities,
                 jobs,
-                archives: HashMap::new(),
-                displays: HashMap::new(),
+                archives: BTreeSet::new(),
+                displays: BTreeSet::new(),
+                dead_blobs: BTreeSet::new(),
                 summaries: HashMap::new(),
                 claimed: HashMap::new(),
                 approvals: HashMap::new(),
@@ -480,7 +499,78 @@ impl Daemon {
                 attests: Attests::new(),
                 saved: None,
             }),
-        })
+        };
+        daemon.settle_start(restored);
+        Ok(daemon)
+    }
+
+    /// Save what was restored, then remove the blobs no restored job needs.
+    ///
+    /// These are writes made outside [`Storage::atomic`], and a stop between
+    /// any two is safe: the state is written whole, so a next start either
+    /// reads the old one and decides the same again or reads the new one,
+    /// and a blob it did not get to is still unneeded then.
+    fn settle_start(&self, restored: bool) {
+        let mut inner = self.inner.lock().expect("daemon lock");
+        let needed: HashSet<String> = inner
+            .archives
+            .iter()
+            .map(|&id| archive_blob(id))
+            .chain(inner.displays.iter().map(|&id| display_blob(id)))
+            .collect();
+        match self.storage.blob_names() {
+            Ok(names) => inner
+                .dead_blobs
+                .extend(names.into_iter().filter(|n| !needed.contains(n))),
+            Err(e) => self.host.log(&format!("shoephoned: blobs: {e}")),
+        }
+        if restored || !inner.dead_blobs.is_empty() {
+            self.persist_state(&mut inner);
+        }
+    }
+
+    /// Remove the blobs in `dead_blobs`. Only [`Daemon::persist_state`] calls
+    /// this, once the saved state no longer names them.
+    fn remove_dead_blobs(&self, inner: &mut Inner) {
+        inner
+            .dead_blobs
+            .retain(|name| match self.storage.remove_blob(name) {
+                Ok(()) => false,
+                Err(e) => {
+                    self.host.log(&format!("shoephoned: blobs: {e}"));
+                    true
+                }
+            });
+    }
+
+    /// Remove a blob written for a call that then changed nothing.
+    fn discard_blob(&self, name: &str) {
+        if let Err(e) = self.storage.remove_blob(name) {
+            self.host.log(&format!("shoephoned: blobs: {e}"));
+        }
+    }
+
+    fn save_blob(&self, name: &str, bytes: &[u8]) -> Result<(), Fail> {
+        self.storage
+            .save_blob(name, bytes)
+            .map_err(|e| self.commit_failed(&e))
+    }
+
+    /// Job `id`'s display text, or `None`, with a log line, when it cannot
+    /// be read.
+    fn load_display(&self, id: u64) -> Option<DisplayWire> {
+        let display = match self.storage.load_blob(&display_blob(id)) {
+            // The parse error could quote the text, so it is not logged.
+            Ok(Some(bytes)) => serde_json::from_slice(&bytes).map_err(|_| "it does not parse"),
+            Ok(None) => Err("it is not there"),
+            Err(_) => Err("it cannot be read"),
+        };
+        display
+            .map_err(|why| {
+                self.host
+                    .log(&format!("shoephoned: job {id}: display text: {why}"));
+            })
+            .ok()
     }
 
     /// Whether `state`, just read from the state directory, can be written
@@ -538,6 +628,7 @@ impl Daemon {
                 let targets = push_targets(&inner);
                 let badge = badge_count(&mut inner, self.host.now());
                 let reaped = reap_activities(&mut inner, self.host.now());
+                prune_jobs(&mut inner, self.host.now());
                 self.persist_state(&mut inner);
                 done = Some((out, pushes, targets, badge, reaped));
                 Ok(())
@@ -594,10 +685,14 @@ impl Daemon {
             .as_ref()
             .is_some_and(|saved| saved.same_state(&current))
         {
+            self.remove_dead_blobs(inner);
             return;
         }
         match Self::write_state(self.storage.as_ref(), &current) {
-            Ok(()) => inner.saved = Some(current),
+            Ok(()) => {
+                inner.saved = Some(current);
+                self.remove_dead_blobs(inner);
+            }
             Err(e) => {
                 self.host.log(&format!(
                     "shoephoned: saving state: {e}; a restart will close every open window"
@@ -620,6 +715,7 @@ impl Daemon {
         let mut reaped = Vec::new();
         let committed = self.storage.atomic(&mut || {
             reaped = reap_activities(&mut inner, self.host.now());
+            prune_jobs(&mut inner, self.host.now());
             // Also the retry for a write that failed earlier; it is a no-op
             // when nothing changed since the last successful one.
             self.persist_state(&mut inner);
@@ -690,6 +786,7 @@ impl Daemon {
                 let targets = push_targets(&inner);
                 let badge = badge_count(&mut inner, self.host.now());
                 let reaped = reap_activities(&mut inner, self.host.now());
+                prune_jobs(&mut inner, self.host.now());
                 self.persist_state(&mut inner);
                 done = Some((out, append_failed, pushes, targets, badge, reaped));
                 Ok(())
@@ -1393,21 +1490,32 @@ fn file_job(
         settle_lapsed(inner, now, &policy);
         prune_jobs(inner, now);
         let id = inner.grants.next_id();
+        // The archive is on disk before the job that needs it exists.
+        if let Some(bytes) = &archive {
+            d.save_blob(&archive_blob(id), bytes)?;
+        }
         let mut entropy = ca::OsEntropy;
-        let job = inner.jobs.request(
-            now,
-            inner.grants.gate_mut(),
-            &policy,
-            &mut entropy,
-            id,
-            project,
-            kind,
-            reason,
-        )?;
+        let job = inner
+            .jobs
+            .request(
+                now,
+                inner.grants.gate_mut(),
+                &policy,
+                &mut entropy,
+                id,
+                project,
+                kind,
+                reason,
+            )
+            .inspect_err(|_| {
+                if archive.is_some() {
+                    d.discard_blob(&archive_blob(id));
+                }
+            })?;
         let taken = inner.grants.allocate_id();
         debug_assert_eq!(taken, id, "the id peeked is the id taken");
-        if let Some(bytes) = archive {
-            inner.archives.insert(id, bytes);
+        if archive.is_some() {
+            inner.archives.insert(id);
         }
         inner.job_meta.insert(id, meta);
         let expires = store::unix(job.created + policy.plan_timeout);
@@ -1423,9 +1531,9 @@ fn file_job(
 fn prune_jobs(inner: &mut Inner, now: SystemTime) {
     let ids: HashSet<u64> = inner
         .archives
-        .keys()
+        .iter()
         .chain(inner.job_meta.keys())
-        .chain(inner.displays.keys())
+        .chain(inner.displays.iter())
         .chain(inner.summaries.keys())
         .chain(inner.runs.keys())
         .chain(inner.claimed.keys())
@@ -1442,11 +1550,11 @@ fn prune_jobs(inner: &mut Inner, now: SystemTime) {
             Some(JobState::Approved { .. }) => (false, false, false, false),
             Some(JobState::Done(_)) => (false, false, false, true),
         };
-        if !early {
-            inner.archives.remove(&id);
+        if !early && inner.archives.remove(&id) {
+            inner.dead_blobs.insert(archive_blob(id));
         }
-        if !waiting {
-            inner.displays.remove(&id);
+        if !waiting && inner.displays.remove(&id) {
+            inner.dead_blobs.insert(display_blob(id));
         }
         if !claimed {
             inner.claimed.remove(&id);
@@ -1940,7 +2048,7 @@ async fn pending(State(d): App) -> Reply<ApproverState> {
         prune_jobs(inner, now);
         ApproverState {
             pending: inner.grants.pending(now).map(|p| pending_view(p, ttl)),
-            job: job_pending_view(inner, now, &policy),
+            job: job_pending_view(&d, inner, now, &policy),
             attest: attest_pending_view(&d, inner, now, &policy),
             enrolled: inner.devices.len(),
             windows: window_views(inner, now),
@@ -1951,8 +2059,15 @@ async fn pending(State(d): App) -> Reply<ApproverState> {
 
 /// The approver's view of the job waiting on them. Built from the job
 /// itself, only while it is `Waiting`; the display text is read beside it
-/// and an entry in `displays` without a waiting job shows nothing.
-fn job_pending_view(inner: &mut Inner, now: SystemTime, policy: &Policy) -> Option<JobPendingView> {
+/// and a display blob without a waiting job shows nothing. A job whose
+/// display text cannot be read is not shown: there would be nothing to
+/// check the scope against.
+fn job_pending_view(
+    d: &Daemon,
+    inner: &mut Inner,
+    now: SystemTime,
+    policy: &Policy,
+) -> Option<JobPendingView> {
     let job = inner.jobs.waiting(now)?.clone();
     let JobState::Waiting {
         scope,
@@ -1980,7 +2095,7 @@ fn job_pending_view(inner: &mut Inner, now: SystemTime, policy: &Policy) -> Opti
         created: store::unix(job.created),
         expires: store::unix(*since + policy.approval_ttl),
         scope: scope_to_wire(scope),
-        display: inner.displays.get(&job.id).cloned().unwrap_or_default(),
+        display: d.load_display(job.id)?,
     })
 }
 
@@ -3379,11 +3494,12 @@ async fn runner_archive(
             .job(now, id)
             .is_some_and(|j| matches!(&j.state, JobState::Working { runner: r } if *r == runner));
         if working {
-            inner.archives.get(&id).cloned()
+            d.storage.load_blob(&archive_blob(id))
         } else {
-            None
+            Ok(None)
         }
     })?;
+    let bytes = bytes.map_err(|e| d.commit_failed(&e))?;
     match bytes {
         Some(bytes) => Ok(([(header::CONTENT_TYPE, "application/gzip")], bytes).into_response()),
         None => Err(Fail::new(
@@ -3415,16 +3531,36 @@ async fn runner_submit(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<
         // An apply is judged against the trust now on disk, so an
         // `untrust` since the plan started counts.
         refresh_trusted(&d, inner)?;
+        // The display text is on disk before the job waits on it. Only a
+        // submit that can be taken writes it, so a repeated one cannot
+        // replace what the approver is reading.
+        let working = matches!(
+            inner.jobs.job(now, req.id).map(|j| &j.state),
+            Some(JobState::Working { runner: r }) if *r == runner
+        );
+        let name = display_blob(req.id);
+        if working {
+            let text =
+                serde_json::to_vec(&req.display).map_err(|e| Fail::internal(e.to_string()))?;
+            d.save_blob(&name, &text)?;
+        }
         let mut entropy = ca::OsEntropy;
-        inner.jobs.submit(
-            now,
-            inner.grants.gate_mut(),
-            &runner,
-            req.id,
-            scope,
-            &mut entropy,
-        )?;
-        inner.displays.insert(req.id, req.display);
+        inner
+            .jobs
+            .submit(
+                now,
+                inner.grants.gate_mut(),
+                &runner,
+                req.id,
+                scope,
+                &mut entropy,
+            )
+            .inspect_err(|_| {
+                if working {
+                    d.discard_blob(&name);
+                }
+            })?;
+        inner.displays.insert(req.id);
         if let Some(summary) = summary {
             inner.summaries.insert(req.id, summary);
         }
