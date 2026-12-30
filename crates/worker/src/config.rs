@@ -94,6 +94,26 @@ pub fn outside_repository(path: &Path, repository: &Path) -> Result<PathBuf, Str
     Ok(path)
 }
 
+/// Whether the secrets in `now` pass, by `check`, which is not asked again
+/// while they are the ones that passed last. They are compared, not only
+/// remembered for the life of the isolate: a change of bindings alone may
+/// leave an isolate running
+/// (<https://developers.cloudflare.com/workers/runtime-apis/bindings/#making-changes-to-bindings>).
+/// A refusal is not remembered.
+#[cfg_attr(feature = "test-hooks", allow(dead_code))]
+pub fn passed(
+    last: &mut Option<Vec<Option<String>>>,
+    now: Vec<Option<String>>,
+    check: impl FnOnce() -> bool,
+) -> bool {
+    if last.as_ref() == Some(&now) {
+        return true;
+    }
+    let ok = check();
+    *last = ok.then_some(now);
+    ok
+}
+
 /// The secrets `config` needs, from `get`. The NTFY token goes where the
 /// configuration keeps it. The error is the name of the secret that is
 /// missing or unusable, and nothing of its value.

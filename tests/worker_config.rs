@@ -11,7 +11,7 @@ mod config;
 
 use std::path::Path;
 
-use config::{outside_repository, secrets, worker_config};
+use config::{outside_repository, passed, secrets, worker_config};
 use shoephone::ca::UserCa;
 
 fn caller_key() -> String {
@@ -199,4 +199,24 @@ fn the_ntfy_token_comes_from_the_secret_and_must_be_usable() {
     assert_eq!(with(Some("tk_abc\n")), Ok(Some("tk_abc".to_owned())));
     assert_eq!(with(Some("two words")), Err("NTFY_TOKEN"));
     assert_eq!(with(Some("")), Err("NTFY_TOKEN"));
+}
+
+/// The secrets are parsed once, and again only when they are not the ones
+/// that passed.
+#[test]
+fn what_passed_is_not_checked_again_until_it_changes() {
+    let (mut last, mut checks) = (None, 0);
+    let mut ask = |secret: Option<&str>, ok: bool| {
+        passed(&mut last, vec![secret.map(str::to_owned)], || {
+            checks += 1;
+            ok
+        })
+    };
+    assert!(!ask(None, false));
+    assert!(!ask(None, false), "a refusal is not remembered");
+    assert!(ask(Some("one"), true));
+    assert!(ask(Some("one"), false), "kept");
+    assert!(!ask(Some("two"), false), "a new secret is checked");
+    assert!(ask(Some("one"), true));
+    assert_eq!(checks, 5);
 }

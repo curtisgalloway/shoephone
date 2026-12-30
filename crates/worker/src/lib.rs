@@ -95,7 +95,7 @@ async fn forward(env: &Env, name: &str, request: Request) -> Result<Response> {
 #[cfg(not(feature = "test-hooks"))]
 #[event(fetch, respond_with_errors)]
 pub async fn main(request: Request, env: Env, _context: Context) -> Result<Response> {
-    if settings(&env).is_err() {
+    if !configured(&env) {
         return not_configured();
     }
     let method = http::Method::from_bytes(request.method().to_string().as_bytes())
@@ -121,6 +121,19 @@ pub async fn main(request: Request, env: Env, _context: Context) -> Result<Respo
     let path = request.path();
     let name = hooks::instance(&path).unwrap_or(OBJECT);
     forward(&env, name, request).await
+}
+
+/// Whether [`settings`] would succeed, without parsing the configuration and
+/// the keys for every request: the free plan allows each 10 ms of CPU.
+#[cfg(not(feature = "test-hooks"))]
+fn configured(env: &Env) -> bool {
+    thread_local! {
+        static LAST: RefCell<Option<Vec<Option<String>>>> = const { RefCell::new(None) };
+    }
+    let now = ["CA_KEY", "APNS_KEY", "NTFY_TOKEN"]
+        .map(|name| env.secret(name).ok().map(|s| s.to_string()))
+        .to_vec();
+    LAST.with_borrow_mut(|last| config::passed(last, now, || settings(env).is_ok()))
 }
 
 /// The embedded configuration and the Worker's secrets, or a log line naming
