@@ -130,6 +130,10 @@ struct Inner {
     /// when the job is no longer approved. Saved with the job; never
     /// ledgered or pushed. It is not secret.
     approvals: HashMap<u64, ApprovalWire>,
+    /// The id of the credential that approved each job not yet claimed and
+    /// each approved attest request, as the verified assertion named it. A
+    /// restart drops the approval if that device is no longer enrolled.
+    approvers: HashMap<u64, CredentialID>,
     /// What each project currently trusts; mirrors `trusted.json`.
     trusted: BTreeMap<String, TrustRecord>,
     /// Checks the runners' signatures and remembers their nonces.
@@ -177,6 +181,7 @@ impl Inner {
             summaries: HashMap::new(),
             claimed: HashMap::new(),
             approvals: HashMap::new(),
+            approvers: HashMap::new(),
             trusted: BTreeMap::new(),
             verifier: Verifier::new(BTreeMap::new()),
             job_meta: HashMap::new(),
@@ -237,6 +242,9 @@ struct SavedState {
     claimed: Kept,
     #[serde(default)]
     approvals: Kept,
+    /// The credential id that approved each approved job or attest request.
+    #[serde(default)]
+    approvers: Kept,
     #[serde(default)]
     runs: Kept,
     #[serde(default)]
@@ -265,6 +273,7 @@ impl SavedState {
             summaries: kept(&inner.summaries),
             claimed: kept(&inner.claimed),
             approvals: kept(&inner.approvals),
+            approvers: kept(&inner.approvers),
             runs: kept(&inner.runs),
             catalogs: inner
                 .catalogs
@@ -283,6 +292,7 @@ impl SavedState {
             && self.summaries == other.summaries
             && self.claimed == other.claimed
             && self.approvals == other.approvals
+            && self.approvers == other.approvers
             && self.runs == other.runs
             && self.catalogs == other.catalogs
     }
@@ -555,6 +565,7 @@ impl Daemon {
                 summaries: HashMap::new(),
                 claimed: HashMap::new(),
                 approvals: HashMap::new(),
+                approvers: HashMap::new(),
                 trusted,
                 verifier,
                 job_meta: HashMap::new(),
@@ -613,8 +624,21 @@ impl Daemon {
         inner.summaries = self.read_kept("summary", state.summaries);
         inner.claimed = self.read_kept("claimed scope", state.claimed);
         inner.approvals = self.read_kept("approval", state.approvals);
+        inner.approvers = self.read_kept("approving device", state.approvers);
         inner.runs = self.read_kept("run report", state.runs);
         dropped.extend(self.restore_blobs(inner));
+        // An approval stands only while the device that gave it is enrolled:
+        // `forget` needs the daemon stopped, so this is where it takes
+        // effect on what that device approved.
+        let stands = |id: u64| {
+            inner
+                .approvers
+                .get(&id)
+                .is_some_and(|by| is_enrolled(&inner.devices, by))
+        };
+        let mut unapproved = inner.jobs.drop_approvals(stands);
+        unapproved.extend(inner.attests.drop_approvals(stands));
+        dropped.extend(unapproved);
 
         // The slot goes to what waits for a verdict, if it is what held it.
         let other = state.grants.gate.busy().filter(|&holder| match holder {
@@ -1793,6 +1817,16 @@ fn file_job(
     })
 }
 
+/// Whether `credential` belongs to an enrolled device. A build with
+/// `test-hooks` approves with no device at all, and marks that with an empty
+/// id, which no security key has.
+fn is_enrolled(devices: &[Device], credential: &CredentialID) -> bool {
+    if cfg!(feature = "test-hooks") && AsRef::<[u8]>::as_ref(credential).is_empty() {
+        return true;
+    }
+    devices.iter().any(|d| d.key.cred_id() == credential)
+}
+
 /// Drop what the daemon keeps beside a job once the job has moved past the
 /// stage that needs it: the archive once the job is neither `Queued` nor
 /// `Working`, the display once it is not `Waiting`, the claimed trust scope
@@ -1808,6 +1842,7 @@ fn prune_jobs(inner: &mut Inner, now: SystemTime) {
         .chain(inner.runs.keys())
         .chain(inner.claimed.keys())
         .chain(inner.approvals.keys())
+        .chain(inner.approvers.keys())
         .copied()
         .collect();
     for id in ids {
@@ -1834,6 +1869,9 @@ fn prune_jobs(inner: &mut Inner, now: SystemTime) {
             Some(JobState::Approved { .. })
         ) {
             inner.approvals.remove(&id);
+            if !inner.attests.is_approved(id) {
+                inner.approvers.remove(&id);
+            }
         }
         if over {
             inner.job_meta.remove(&id);
@@ -2467,6 +2505,9 @@ async fn approve_finish(
                 )
             })?;
         let device_name = device.name.clone();
+        // The id the assertion was verified against, not one the request
+        // body names.
+        let approver = result.cred_id().clone();
         let has_es256_key = device.es256_key().is_some();
         if device.key.update_credential(&result) == Some(true) {
             d.storage
@@ -2502,6 +2543,7 @@ async fn approve_finish(
                     &ceremony.nonce,
                     &scope,
                 )?;
+                inner.approvers.insert(ceremony.id, approver);
                 // A recipe's runner checks the approval itself, so the
                 // assertion is kept exactly as the device sent it, with the
                 // nonce that ends the signed bytes. A trust or an apply
@@ -2532,6 +2574,7 @@ async fn approve_finish(
                     assertion,
                     &device_name,
                 )?;
+                inner.approvers.insert(ceremony.id, approver);
                 Ok(Json(serde_json::json!({
                     "approved": ceremony.id,
                     "device": device_name,
@@ -3905,18 +3948,22 @@ async fn runner_claim(State(d): App, headers: HeaderMap, body: Bytes) -> Reply<C
             // Handed out once, with the one claim; only a recipe job has
             // one.
             let approval = inner.approvals.remove(&req.id);
+            let approver = inner.approvers.remove(&req.id);
             prune_jobs(inner, now);
             let reply = ClaimReply {
                 scope: scope_to_wire(&scope),
                 approval: approval.clone(),
             };
-            Ok((Json(reply), approval))
+            Ok((Json(reply), (approval, approver)))
         },
-        |inner, approval| {
+        |inner, (approval, approver)| {
             inner.jobs.unclaim(req.id);
             inner.claimed.remove(&req.id);
             if let Some(approval) = approval {
                 inner.approvals.insert(req.id, approval);
+            }
+            if let Some(approver) = approver {
+                inner.approvers.insert(req.id, approver);
             }
         },
         true,
@@ -4280,6 +4327,10 @@ fn approve_waiting_job(
     inner
         .jobs
         .approve(now, inner.grants.gate_mut(), policy, id, &nonce, &scope)?;
+    // No device: see `is_enrolled`.
+    inner
+        .approvers
+        .insert(id, CredentialID::from(Vec::<u8>::new()));
     Ok(Json(serde_json::json!({ "approved": id })))
 }
 

@@ -717,6 +717,24 @@ impl Jobs {
         self.entries.iter().map(|e| &e.job)
     }
 
+    /// Drop the approved, unclaimed jobs that `stands` does not hold for. A
+    /// claimed one is already with its runner and stays.
+    pub fn drop_approvals(&mut self, stands: impl Fn(u64) -> bool) -> Vec<Dropped> {
+        let mut dropped = Vec::new();
+        self.entries.retain(|e| {
+            let keep = !matches!(e.job.state, JobState::Approved { .. }) || stands(e.job.id);
+            if !keep {
+                dropped.push(Dropped {
+                    what: "job",
+                    id: Some(e.job.id),
+                    why: "the device that approved it is not enrolled",
+                });
+            }
+            keep
+        });
+        dropped
+    }
+
     /// Forget a restored job that lacks something it needs to go on.
     pub fn discard(&mut self, id: u64) {
         self.entries.retain(|e| e.job.id != id);

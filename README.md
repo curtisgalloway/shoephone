@@ -311,7 +311,8 @@ default every enrolled device is notified when a window opens or is killed,
 so an approval on one shows up on the others.
 
 `shoephoned devices` lists enrolled devices; `shoephoned forget --id
-<handle>` removes one.
+<handle>` removes one. Windows the device already opened stay open until they
+end or are killed.
 
 ### 6. Trust the CA on each host
 

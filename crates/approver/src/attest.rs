@@ -287,6 +287,13 @@ impl Attests {
         })
     }
 
+    /// Drop the approved requests that `stands` does not hold for.
+    pub fn drop_approvals(&mut self, stands: impl Fn(u64) -> bool) -> Vec<Dropped> {
+        self.drop_unless("the device that approved it is not enrolled", |a| {
+            !matches!(a.state, AttestState::Approved { .. }) || stands(a.id)
+        })
+    }
+
     /// [`Jobs::drop_unslotted`](crate::job::Jobs::drop_unslotted) for a
     /// waiting request.
     pub fn drop_unslotted(&mut self, holder: Option<Occupant>) -> Vec<Dropped> {
@@ -471,6 +478,13 @@ impl Attests {
         self.all
             .get(&id)
             .is_some_and(|a| a.state == AttestState::Waiting)
+    }
+
+    /// Whether `id` is approved and still held for its requester.
+    pub fn is_approved(&self, id: u64) -> bool {
+        self.all
+            .get(&id)
+            .is_some_and(|a| matches!(a.state, AttestState::Approved { .. }))
     }
 
     /// Time out a waiting request past `pending_ttl` (counted as a decline,

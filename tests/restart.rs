@@ -484,3 +484,14 @@ async fn a_claimed_job_is_never_handed_out_after_a_restart() {
     assert_eq!(reply.http, 200, "{}", String::from_utf8_lossy(&reply.body));
     assert_eq!(rig.job_state(id).await, "done");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_approved_job_saved_without_its_device_is_dropped() {
+    let mut rig = Rig::new("restart-no-approver").await;
+    let id = approved_trust(&rig).await;
+    let mut state = rig.state_file();
+    state.as_object_mut().unwrap().remove("approvers");
+    rig.write_state_file(&state);
+    rig.restart().await;
+    assert_eq!(rig.job_state(id).await, "gone");
+}

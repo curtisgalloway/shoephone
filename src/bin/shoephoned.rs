@@ -357,6 +357,9 @@ fn forget(config: &Config, target: &str) -> Status {
     eprintln!(
         "shoephoned: removed {name:?}; {remaining} device(s) remain. Its key can no longer approve anything."
     );
+    eprintln!(
+        "shoephoned: windows the device already opened stay open until they end or are killed."
+    );
     if remaining == 0 {
         // Recoverable, but only from this console, so say so plainly rather
         // than refusing: an operator removing a lost phone may have no other
