@@ -80,7 +80,7 @@ fn storage_failed() -> Result<Response> {
     refuse(
         503,
         "storage_failed",
-        "the change could not be saved, so nothing changed; try again",
+        "a change could not be saved, so this call was not completed; check before trying again",
     )
 }
 

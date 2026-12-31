@@ -93,8 +93,9 @@ pub struct Daemon {
     /// The callers' keys, the same way; `None` with no `[callers]` table,
     /// which is sign-in off.
     caller_keys: Option<Verifier>,
-    /// What seals a sign-in in progress; there when the page can sign in.
+    /// What the host can take.
     limits: Limits,
+    /// What seals a sign-in in progress; there when the page can sign in.
     seal: Option<SealKey>,
     /// Set once the announcement queue has failed to load and that is
     /// logged, so that the timer does not log it on every tick.
@@ -1353,7 +1354,7 @@ impl Daemon {
         Fail::new(
             StatusCode::SERVICE_UNAVAILABLE,
             "storage_unavailable",
-            "the change could not be saved; try again",
+            "a change could not be saved, so this call was not completed; check before trying again",
         )
     }
 

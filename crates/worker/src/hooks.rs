@@ -84,7 +84,7 @@ pub struct Test {
 /// What a test says an instance is, kept in its database.
 #[derive(Serialize, Deserialize)]
 struct Setup {
-    /// The core's configuration, held to the core's checks and no others.
+    /// The core's configuration: parsed, and held to none of the checks.
     config: String,
     ca_key: String,
     #[serde(default)]
@@ -239,7 +239,10 @@ impl Shoephone {
                 self.database()?.append_ledger(&entries).map_err(error)?;
                 done()
             }
-            ("GET", "log") => Response::from_json(&self.test.log.lines()),
+            ("GET", "log") => {
+                let lines = [self.test.log.lines(), self.meter.said()].concat();
+                Response::from_json(&lines)
+            }
             ("GET", "ledger") => {
                 let mut lines = String::new();
                 for mut entry in self

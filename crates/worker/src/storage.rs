@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The daemon's storage in the Durable Object's SQLite database.
 //!
-//! [`Storage::atomic`] is the runtime's `transactionSync`. A write the
-//! database refuses inside one fails the whole of it, whatever the core does
-//! with that one error, and then this storage is broken: what the daemon
+//! [`Storage::atomic`] is the runtime's `transactionSync`. A statement the
+//! database refuses inside one, a read as much as a write, fails the whole of
+//! it, whatever the core does with that one error: to the core an unread
+//! document can look like an absent one. Then this storage is broken: what the daemon
 //! holds in memory may be ahead of what was kept, so every later call on it
 //! fails, and the object drops the daemon and everything it answered.
 
@@ -41,8 +42,8 @@ const MOST_BOUND: usize = 100;
 struct Flags {
     /// How many transactions are open.
     depth: u32,
-    /// A write failed inside the outermost open one.
-    write_failed: bool,
+    /// The database refused a statement inside the outermost open one.
+    refused: bool,
     broken: bool,
     retired: bool,
 }
@@ -69,16 +70,21 @@ struct Counts {
     alarms: Cell<u64>,
     #[cfg(feature = "test-hooks")]
     fault: RefCell<Option<Fault>>,
+    /// What the storage has logged.
+    #[cfg(feature = "test-hooks")]
+    said: RefCell<Vec<String>>,
 }
 
-/// A write to make fail: the next one to `table`, of the row named `name`
-/// when one is given.
+/// A statement to make fail: each write to `table`, or with `read` each read
+/// of it, of the row named `name` when one is given.
 #[cfg(feature = "test-hooks")]
 #[derive(serde::Deserialize)]
 pub struct Fault {
     pub table: String,
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
+    pub read: bool,
     /// Panic rather than answer with an error.
     #[serde(default)]
     pub panic: bool,
@@ -95,6 +101,18 @@ impl Meter {
         self.0.alarms.get()
     }
 
+    #[cfg(feature = "test-hooks")]
+    pub fn said(&self) -> Vec<String> {
+        self.0.said.borrow().clone()
+    }
+
+    /// A line of the storage's own for the log.
+    fn say(&self, line: &str) {
+        #[cfg(feature = "test-hooks")]
+        self.0.said.borrow_mut().push(line.to_owned());
+        worker::console_log!("{line}");
+    }
+
     /// The row that setting the alarm writes.
     pub fn set_alarm(&self) {
         self.0.alarms.set(self.0.alarms.get() + 1);
@@ -105,7 +123,7 @@ impl Meter {
         self.0.rows.set(self.0.rows.get() + rows as u64);
     }
 
-    /// Fail, from now until it is taken back, every write `fault` names.
+    /// Fail, from now until it is taken back, every statement `fault` names.
     #[cfg(feature = "test-hooks")]
     pub fn set_fault(&self, fault: Option<Fault>) {
         *self.0.fault.borrow_mut() = fault;
@@ -123,9 +141,9 @@ impl Meter {
                 .iter()
                 .any(|v| matches!(v, Value::String(s) if s == n))
         });
-        if table && named {
-            assert!(!f.panic, "a test made this write panic");
-            return Err("a test made this write fail".to_owned());
+        if table && named && query.starts_with("SELECT") == f.read {
+            assert!(!f.panic, "a test made this statement panic");
+            return Err("a test made this statement fail".to_owned());
         }
         Ok(())
     }
@@ -193,27 +211,24 @@ impl DurableStorage {
         if self.broken() {
             return Err("this daemon reads and writes no more".to_owned());
         }
+        let fault = self.0.meter.fault(query, &bound);
         let run = || -> worker::Result<(Vec<Vec<Value>>, usize)> {
             let cursor = self.0.storage.sql().exec(query, bound)?;
             let rows = cursor.raw().collect::<worker::Result<Vec<_>>>()?;
             Ok((rows, cursor.rows_written()))
         };
-        let (rows, written) = run().map_err(|e| e.to_string())?;
+        let done = fault.and_then(|()| run().map_err(|e| e.to_string()));
+        if done.is_err() {
+            let mut flags = self.0.flags.borrow_mut();
+            flags.refused |= flags.depth > 0;
+        }
+        let (rows, written) = done?;
         self.0.meter.wrote(written);
         Ok(rows)
     }
 
     fn write(&self, query: &str, bound: Vec<Value>) -> Result<(), String> {
-        let done = self
-            .0
-            .meter
-            .fault(query, &bound)
-            .and_then(|()| self.rows(query, bound));
-        if done.is_err() {
-            let mut flags = self.0.flags.borrow_mut();
-            flags.write_failed |= flags.depth > 0;
-        }
-        done.map(drop)
+        self.rows(query, bound).map(drop)
     }
 
     /// `f` inside a transaction, or a savepoint of the one that is open.
@@ -224,14 +239,15 @@ impl DurableStorage {
         {
             let mut flags = self.0.flags.borrow_mut();
             if flags.depth == 0 {
-                flags.write_failed = false;
+                flags.refused = false;
             }
             flags.depth += 1;
         }
         let out = self.0.storage.transaction_sync(|| {
             let out = f().map_err(worker::Error::RustError)?;
-            if self.0.flags.borrow().write_failed {
-                return Err(worker::Error::RustError("a write failed".to_owned()));
+            if self.0.flags.borrow().refused {
+                let why = "the database refused a statement";
+                return Err(worker::Error::RustError(why.to_owned()));
             }
             Ok(out)
         });
@@ -496,8 +512,17 @@ impl Storage for DurableStorage {
         OsEntropy.fill(&mut bytes);
         // Below 2^53, so that it is exact wherever it is read.
         let id = u64::from_le_bytes(bytes) >> 11;
-        // What is new must get out, so a queue nobody can read is replaced.
-        let mut waiting = self.load_announcements().unwrap_or_default();
+        // As on files: a queue that cannot be read is an error, and what is
+        // new must get out, so one that does not parse is replaced.
+        let mut waiting: Vec<Queued> = match self.load_doc("announcements")? {
+            None => Vec::new(),
+            Some(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+                self.0.meter.say(&format!(
+                    "shoephoned: replacing the announcement queue: {e}"
+                ));
+                Vec::new()
+            }),
+        };
         waiting.push(Queued { id, change });
         self.save_json("announcements", &waiting)
     }

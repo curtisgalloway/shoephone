@@ -138,6 +138,15 @@ impl Shoephone {
             Err(Unready::NotConfigured) => return not_configured(),
             Err(Unready::Storage) => return storage_failed(),
         };
+        // A daemon this call started may hold what came due while nothing ran,
+        // and a change retires it: send that first.
+        if let Err(why) = open.daemon.tick() {
+            console_log!("shoephoned: {why}");
+        }
+        if open.storage.broken() {
+            self.retire();
+            return storage_failed();
+        }
         let mut done: Done = Err("the storage did not run the call".to_owned());
         let mut refused = None;
         let kept = open.storage.atomic(&mut || match run(&open, verb, &body) {
@@ -162,20 +171,21 @@ impl Shoephone {
                 return storage_failed();
             }
         };
-        if changed {
+        // The change is kept whatever becomes of this: what waits to be
+        // announced stays queued, and the next call starts a daemon.
+        let open = if changed {
             self.retire();
-            // The change is kept whatever becomes of this: what waits to be
-            // announced stays queued, and the next call starts a daemon.
-            if let Ok(open) = self.open() {
+            self.open().ok().inspect(|open| {
                 if let Err(why) = open.daemon.tick() {
                     console_log!("shoephoned: {why}");
                 }
-                if open.storage.broken() {
-                    self.retire();
-                } else {
-                    self.schedule(&open).await;
-                }
-            }
+            })
+        } else {
+            Some(open)
+        };
+        match open {
+            Some(open) if !open.storage.broken() => self.schedule(&open).await,
+            _ => self.retire(),
         }
         let mut response = Response::from_bytes(reply)?;
         response

@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use shoephone::api::RequestBody;
 use shoephone::ca::{UserCa, UserCaFiles as _};
 use shoephone::client::{Client, Error};
+use shoephone::notify::NotifyConfig;
 
 use common::*;
 
@@ -44,7 +45,7 @@ fn code<T>(outcome: Result<T, Error>) -> String {
     }
 }
 
-/// Make writes to the object's `state` fail, or stop doing that.
+/// Make statements of the object's database fail, or stop doing that.
 fn fault(dir: &Path, fault: Value) {
     let body = serde_json::to_vec(&fault).unwrap();
     assert_eq!(hook(dir, "POST", "fault", Some(&body)).0, 200);
@@ -65,7 +66,19 @@ async fn a_failed_commit_undoes_the_ledger_line_too() {
     blocking(move || {
         // The ledger is written before the state, in the same call.
         fault(&dir, json!({ "table": "docs", "name": "state" }));
-        assert_eq!(code(client.request(&ssh_request())), "storage_failed");
+        match client.request(&ssh_request()) {
+            Err(Error::Daemon { reply, .. }) => {
+                assert_eq!(reply.code, "storage_failed");
+                // An earlier step of the call may have been kept.
+                assert!(
+                    !reply.error.contains("nothing changed")
+                        && reply.error.contains("check before trying again"),
+                    "{}",
+                    reply.error
+                );
+            }
+            other => panic!("{other:?}"),
+        }
         fault(&dir, Value::Null);
         assert_eq!(kinds(&dir), [""; 0]);
         assert_eq!(code(client.request(&ssh_request())), "ok");
@@ -276,4 +289,167 @@ async fn the_storage_cases_hold_in_the_object() {
         }
     }
     assert!(failed.is_empty(), "{failed:?}");
+}
+
+// ---------------------------------------------------------------------
+// A read the database refuses.
+// ---------------------------------------------------------------------
+
+/// An object whose daemon is held between requests, with sign-in off.
+async fn held(name: &str) -> (PathBuf, Client) {
+    let dir = scratch(&format!("object-{name}"));
+    let ca_key = dir.join("user_ca");
+    UserCa::generate("test CA")
+        .unwrap()
+        .write_openssh_file(&ca_key)
+        .unwrap();
+    // Somewhere to push to, so that a push is counted.
+    let notify = NotifyConfig {
+        url: "http://127.0.0.1:1/shoephone".into(),
+        token: None,
+        click: None,
+    };
+    let config = test_config(&dir, &ca_key, Some(notify), &[], &[]);
+    let (client, _daemon) = start_remembering(config).await;
+    (dir, client)
+}
+
+fn refuse_reads(dir: &Path, name: &str) {
+    fault(dir, json!({ "table": "docs", "name": name, "read": true }));
+}
+
+fn doc(dir: &Path, name: &str) -> Option<String> {
+    let (status, body) = hook(dir, "GET", &format!("doc/{name}"), None);
+    (status == 200).then(|| String::from_utf8(body).unwrap())
+}
+
+/// One administration call, and its status.
+fn admin(base: &str, verb: &str, body: Value) -> u16 {
+    let token = std::env::var("SHOEPHONE_TEST_ADMIN_TOKEN").expect("set by the script");
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let reply = agent
+        .post(format!("{base}/api/admin/{verb}"))
+        .header("authorization", format!("Bearer {token}"))
+        .send_json(body)
+        .unwrap();
+    reply.status().as_u16()
+}
+
+/// An open window, saved.
+fn window(base: &str, client: &Client) {
+    let id = client.request(&ssh_request()).unwrap().id;
+    let approved = ureq::post(format!("{base}/api/test/approve"))
+        .send_json(json!({ "id": id }))
+        .unwrap();
+    assert_eq!(approved.status(), 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "run by scripts/test-worker.sh"]
+async fn a_refused_read_undoes_the_whole_call() {
+    let (dir, client) = held("read-call").await;
+    let base = client.base().to_owned();
+    blocking(move || {
+        window(&base, &client);
+        let saved = saved_state(&dir).expect("a window is saved");
+        // Saving reads what is there, to leave what has not changed.
+        refuse_reads(&dir, "state");
+        assert_eq!(code(client.kill("web01")), "storage_failed");
+        fault(&dir, Value::Null);
+        assert_eq!(saved_state(&dir), Some(saved));
+        assert_eq!(client.status().unwrap().windows.len(), 1);
+        assert_eq!(kinds(&dir), ["requested", "approved"]);
+        client.kill("web01").unwrap();
+        assert!(client.status().unwrap().windows.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "run by scripts/test-worker.sh"]
+async fn a_refused_read_at_the_start_fails_the_start() {
+    let (dir, client) = held("read-start").await;
+    let base = client.base().to_owned();
+    blocking(move || {
+        window(&base, &client);
+        let saved = saved_state(&dir).expect("a window is saved");
+        assert_eq!(hook(&dir, "POST", "retire", None).0, 200);
+        refuse_reads(&dir, "state");
+        assert_eq!(code(client.status()), "storage_failed");
+        fault(&dir, Value::Null);
+        assert_eq!(saved_state(&dir), Some(saved));
+        assert_eq!(client.status().unwrap().windows.len(), 1);
+    })
+    .await;
+}
+
+// ---------------------------------------------------------------------
+// The announcement queue, and what a start holds.
+// ---------------------------------------------------------------------
+
+/// A device and a change that waits to be announced.
+fn a_device_and_a_queue(dir: &Path, base: &str, queue: &str) {
+    softkey::enroll(dir, base, "phone");
+    let put = hook(dir, "PUT", "doc/announcements", Some(queue.as_bytes()));
+    assert_eq!(put.0, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "run by scripts/test-worker.sh"]
+async fn a_queue_that_cannot_be_read_is_left_alone() {
+    let (dir, client) = held("queue-read").await;
+    let base = client.base().to_owned();
+    blocking(move || {
+        let queue = r#"[{"id":5,"change":"device_added"}]"#;
+        a_device_and_a_queue(&dir, &base, queue);
+        refuse_reads(&dir, "announcements");
+        assert_eq!(admin(&base, "forget", json!({ "target": "phone" })), 503);
+        fault(&dir, Value::Null);
+        assert_eq!(doc(&dir, "announcements").as_deref(), Some(queue));
+        assert!(doc(&dir, "devices").unwrap().contains("phone"));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "run by scripts/test-worker.sh"]
+async fn a_queue_that_does_not_parse_is_replaced_and_that_is_said() {
+    let (dir, client) = held("queue-parse").await;
+    let base = client.base().to_owned();
+    blocking(move || {
+        a_device_and_a_queue(&dir, &base, "not a queue");
+        assert_eq!(admin(&base, "forget", json!({ "target": "phone" })), 200);
+        let (status, log) = hook(&dir, "GET", "log", None);
+        assert_eq!(status, 200);
+        let log = String::from_utf8(log).unwrap();
+        assert!(log.contains("replacing the announcement queue"), "{log}");
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "run by scripts/test-worker.sh"]
+async fn what_a_start_holds_is_sent_when_administration_starts_it() {
+    let (dir, client) = held("held-admin").await;
+    let base = client.base().to_owned();
+    blocking(move || {
+        let pushed = || {
+            let (status, body) = hook(&dir, "GET", "pushed", None);
+            assert_eq!(status, 200);
+            serde_json::from_slice::<u64>(&body).unwrap()
+        };
+        client.request(&ssh_request()).unwrap();
+        let before = pushed();
+        assert_eq!(hook(&dir, "POST", "retire", None).0, 200);
+        assert_eq!(hook(&dir, "POST", "advance", Some(b"301")).0, 200);
+        assert_eq!(admin(&base, "enroll", json!({ "name": "phone" })), 200);
+        assert_eq!(kinds(&dir), ["requested", "timed_out"]);
+        assert_eq!(pushed(), before + 1);
+        client.status().unwrap();
+        assert_eq!(pushed(), before + 1);
+    })
+    .await;
 }
