@@ -102,7 +102,7 @@ async fn enroll_forget_and_untrust_match_the_console() {
             all.extend(args);
             shoephoned(&all, "")
         };
-        let program = format!("shoephoned remote --daemon {worker}");
+        let program = format!("shoephoned remote --daemon {worker} --token-file <file>");
         let same = |args: &[&str]| {
             let here = console(args);
             let there = remote(&token, args);

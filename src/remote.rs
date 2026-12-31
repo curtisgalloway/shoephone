@@ -92,15 +92,17 @@ pub fn read_token(file: Option<&Path>) -> Result<String, Refused> {
         }
         return token_from(stdin.lock());
     };
-    let failed = |e: std::io::Error| (Status::Precondition, format!("{}: {e}", path.display()));
+    // The argument is never quoted back: it may be the token, given where its
+    // file was meant.
+    let failed = |e: std::io::Error| {
+        let why = format!("the file given to --token-file cannot be opened: {e}");
+        (Status::Precondition, why)
+    };
     let file = fs::File::open(path).map_err(failed)?;
     if file.metadata().map_err(failed)?.permissions().mode() & 0o077 != 0 {
         return Err((
             Status::Precondition,
-            format!(
-                "{} can be read by others: chmod 600 it first",
-                path.display()
-            ),
+            "the file given to --token-file can be read by others: chmod 600 it first".to_owned(),
         ));
     }
     token_from(file)
@@ -298,12 +300,16 @@ impl Remote {
     pub fn new(url: Url, token: String) -> Self {
         // A redirect is an answer, and a refusal: the token goes where the
         // operator said and nowhere else.
-        let config = agent_builder(TIMEOUT)
+        let mut config = agent_builder(TIMEOUT)
             .max_redirects(0)
-            .max_redirects_will_error(false)
-            .build();
+            .max_redirects_will_error(false);
+        // Plain http is only ever this machine, and a proxy from the
+        // environment would be sent the token in the clear.
+        if url.scheme() == "http" {
+            config = config.proxy(None);
+        }
         Self {
-            agent: config.into(),
+            agent: config.build().into(),
             url,
             token,
         }

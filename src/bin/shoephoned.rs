@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `shoephoned` — the grant daemon on the failsafe host.
 //!
-//! Three verbs, all reading `--config <file>` (default
-//! `/etc/shoephone/shoephoned.toml`):
+//! These verbs read `--config <file>` (default
+//! `/etc/shoephone/shoephoned.toml`), except where one says otherwise. On the
+//! normal daemon those about devices and trust run only at its own console;
+//! a daemon that runs as a Worker has no console, and `remote` asks it for
+//! them.
 //!
 //! - `serve`: hold the user CA and answer the CLI and the approve page.
 //! - `init-ca`: create the CA key file named in the config and print the
@@ -16,16 +19,19 @@
 //! - `devices`: list the enrolled approvers. With `--export-keys`, print
 //!   their public keys instead, as the `[approvers.<handle>]` tables a
 //!   runner's configuration takes: credential ids and public keys, and
-//!   nothing else. Console-only like `enroll`: it reads the root-only device
+//!   nothing else. Like `enroll` here, it reads the root-only device
 //!   file. Nothing it prints is secret.
-//! - `forget --name <device>` or `--id <handle>`: remove one. Human-only and
-//!   console-only for the same reason as `enroll`, and it refuses to run
+//! - `forget --name <device>` or `--id <handle>`: remove one. Human-only,
+//!   for the same reason as `enroll`, and it refuses to run
 //!   while the daemon holds the device list in memory. Names are not
 //!   unique, so an ambiguous one is refused rather than resolved.
 //! - `untrust <project> [--json]`: drop the project's trusted candidate, so
-//!   the next trust job starts from no baseline. Console-only. Works while
+//!   the next trust job starts from no baseline. Works while
 //!   the daemon runs; it notices on its next runner poll. Exits 0 when a
 //!   record was removed and 1 when there was nothing to remove.
+//! - `remote --daemon <https url> [--token-file <file>] <verb ...>`: `enroll`,
+//!   `devices`, `forget` or `untrust`, done by a Worker for whoever holds its
+//!   `ADMIN_TOKEN`. It reads no configuration.
 
 use std::io::{IsTerminal as _, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -156,8 +162,12 @@ fn run(args: &[String]) -> Status {
         return usage();
     }
     if parsed.stdout {
-        if parsed.verb.as_deref() != Some("init-ca") || parsed.name.is_some() || parsed.id.is_some()
-        {
+        let flags = parsed.name.is_some()
+            || parsed.id.is_some()
+            || parsed.config.is_some()
+            || parsed.json
+            || parsed.export_keys;
+        if parsed.verb.as_deref() != Some("init-ca") || flags {
             return usage();
         }
         let out = std::io::stdout();
@@ -209,16 +219,23 @@ fn parse_remote(args: &[String]) -> Result<RemoteArgs, &'static str> {
                          standard input or --token-file, never from the command line";
     let (mut daemon, mut token_file, mut rest) = (None, None, Vec::new());
     let mut it = args.iter();
+    // One pass, so that a flag's value is the argument right after it, and
+    // never one from beyond a flag taken out here.
     while let Some(a) = it.next() {
         let slot = match a.as_str() {
-            "--daemon" => &mut daemon,
-            "--token-file" => &mut token_file,
+            "--daemon" => Some(&mut daemon),
+            "--token-file" => Some(&mut token_file),
+            "--config" | "--name" | "--id" => None,
             _ => {
                 rest.push(a.clone());
                 continue;
             }
         };
         let value = it.next().filter(|v| !v.starts_with("--")).ok_or(WRONG)?;
+        let Some(slot) = slot else {
+            rest.extend([a.clone(), value.clone()]);
+            continue;
+        };
         if slot.replace(value.clone()).is_some() {
             return Err(WRONG);
         }
@@ -282,7 +299,11 @@ fn remote_verbs(args: &[String]) -> Status {
             return status;
         }
     };
-    let program = format!("shoephoned remote --daemon {}", remote.base());
+    // As a hint prints it, to be run with the file's name filled in.
+    let program = format!(
+        "shoephoned remote --daemon {} --token-file <file>",
+        remote.base()
+    );
     let done = match ask {
         Ask::Enroll(name) => {
             let request = admin::EnrollRequest { name: name.clone() };

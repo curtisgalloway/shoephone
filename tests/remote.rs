@@ -10,6 +10,7 @@ mod common;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt as _;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
 use admin_cli::{Ran, shoephoned};
@@ -203,10 +204,8 @@ fn a_code_for_another_address_is_printed_with_a_warning() {
     // The port is part of the origin, so the server's own is named.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    drop(listener);
     let own = format!("http://127.0.0.1:{port}");
     let reply = http("200 OK", "", &opened(&own));
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
     std::thread::spawn(move || {
         let (mut tcp, _) = listener.accept().unwrap();
         let mut request = [0; 4096];
@@ -464,5 +463,101 @@ fn a_handle_that_is_not_one_is_refused() {
         refused(ambiguous, &["forget", "--name", "phone"]);
         let none = json!({ "outcome": "no_match", "devices": [line(handle, "a")] });
         refused(none, &["forget", "--name", "phone"]);
+    }
+}
+
+// ---------------------------------------------------------------------
+// What the command line itself could give away or get wrong.
+// ---------------------------------------------------------------------
+
+#[test]
+fn a_proxy_is_not_told_the_token_of_a_daemon_on_this_machine() {
+    let (url, seen) = server(http("200 OK", "", r#"{"devices":[]}"#));
+    let (proxy, proxied) = server(http("200 OK", "", r#"{"devices":[]}"#));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_shoephoned"));
+    child.args(["remote", "--daemon", &url, "devices"]);
+    child.env("SHOEPHONED_ALLOW_TEST_HOOKS", "1");
+    for name in ["ALL_PROXY", "HTTP_PROXY", "all_proxy", "http_proxy"] {
+        child.env(name, &proxy);
+    }
+    child.env_remove("NO_PROXY").env_remove("no_proxy");
+    let mut child = child
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(TOKEN.as_bytes()).unwrap();
+    drop(stdin);
+    child.wait_with_output().unwrap();
+    assert!(proxied.lock().unwrap().is_empty());
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_token_given_for_its_file_is_not_quoted_back() {
+    let (url, seen) = server(http("200 OK", "", r#"{"devices":[]}"#));
+    let ran = shoephoned(
+        &["remote", "--daemon", &url, "--token-file", TOKEN, "devices"],
+        "",
+    );
+    assert_eq!(ran.status, 3, "{}", ran.stderr);
+    assert!(
+        ran.stderr
+            .contains("the file given to --token-file cannot be opened"),
+        "{}",
+        ran.stderr
+    );
+    assert!(!ran.stderr.contains(TOKEN), "{}", ran.stderr);
+    // A file of that name that others can read.
+    let dir = scratch("remote-token-name");
+    let file = dir.join(TOKEN);
+    std::fs::write(&file, TOKEN).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let file = file.to_str().unwrap();
+    let ran = shoephoned(
+        &["remote", "--daemon", &url, "--token-file", file, "devices"],
+        "",
+    );
+    assert_eq!(ran.status, 3, "{}", ran.stderr);
+    assert!(!ran.stderr.contains(TOKEN), "{}", ran.stderr);
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_flag_takes_no_value_from_beyond_another() {
+    let (url, seen) = server(http("200 OK", "", r#"{"devices":[]}"#));
+    for args in [
+        ["remote", "enroll", "--name", "--daemon", &url, "x"],
+        ["remote", "forget", "--id", "--daemon", &url, "x"],
+        ["remote", "enroll", "--name", "--token-file", "f", "x"],
+    ] {
+        let ran = shoephoned(&args, TOKEN);
+        assert_eq!(ran.status, 2, "{args:?}: {}", ran.stderr);
+    }
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_hint_can_be_run_as_printed() {
+    let (url, _seen) = server(http("200 OK", "", r#"{"devices":[]}"#));
+    let ran = devices(&url, TOKEN);
+    let command = format!("`shoephoned remote --daemon {url} --token-file <file> enroll");
+    assert!(ran.stderr.contains(&command), "{}", ran.stderr);
+}
+
+#[test]
+fn init_ca_to_standard_output_takes_no_other_flag() {
+    for more in [
+        &["--json"][..],
+        &["--export-keys"],
+        &["--config", "/nonexistent"],
+    ] {
+        let mut args = vec!["init-ca", "--stdout"];
+        args.extend(more);
+        let ran = shoephoned(&args, "");
+        assert_eq!(ran.status, 2, "{more:?}: {}", ran.stderr);
+        assert!(ran.stdout.is_empty(), "{more:?}");
     }
 }
