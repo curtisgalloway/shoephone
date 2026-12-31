@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use shoephone_approver::admin::{
-    self, DeviceLine, Devices, Enrollment, Exported, Forgotten, Untrusted, Url,
+    self, DeviceLine, Devices, DevicesRequest, Enrollment, Exported, Forgotten, Untrusted, Url,
 };
 use shoephone_approver::store::TrustRecord;
 use shoephone_approver::text::printable;
@@ -120,9 +120,12 @@ pub trait TakenIn: Sized {
 impl TakenIn for Enrollment {
     fn taken_in(self, clean: Clean) -> Result<Self, &'static str> {
         Ok(match self {
-            Enrollment::Taken { handle } => Enrollment::Taken {
-                handle: clean(&handle),
-            },
+            Enrollment::Taken { handle } => {
+                if !is_handle(&handle) {
+                    return Err(NOT_A_HANDLE);
+                }
+                Enrollment::Taken { handle }
+            }
             // Both go into the text of the QR code, where a character
             // replaced would be a different code or address: refused.
             Enrollment::Opened {
@@ -154,16 +157,40 @@ fn is_plain_origin(text: &str) -> bool {
         && Url::parse(text).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.path() == "/")
 }
 
-fn cleaned(line: DeviceLine, clean: Clean) -> DeviceLine {
-    DeviceLine {
-        handle: clean(&line.handle),
-        name: clean(&line.name),
-        ..line
+const NOT_A_HANDLE: &str = "that is not a device's handle";
+
+/// Whether `text` is a handle as `Device::handle` makes one: eight
+/// characters of lowercase hex.
+fn is_handle(text: &str) -> bool {
+    text.len() == 8 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether `text` names an exported table: a handle, or one with the `-2`,
+/// `-3` and so on that keeps two alike apart.
+fn is_table_name(text: &str) -> bool {
+    match text.split_once('-') {
+        None => is_handle(text),
+        Some((handle, n)) => {
+            is_handle(handle)
+                && n.parse::<u32>()
+                    .is_ok_and(|parsed| parsed > 1 && parsed.to_string() == n)
+        }
     }
 }
 
-fn all_cleaned(lines: Vec<DeviceLine>, clean: Clean) -> Vec<DeviceLine> {
-    lines.into_iter().map(|l| cleaned(l, clean)).collect()
+fn all_cleaned(lines: Vec<DeviceLine>, clean: Clean) -> Result<Vec<DeviceLine>, &'static str> {
+    lines
+        .into_iter()
+        .map(|line| {
+            if !is_handle(&line.handle) {
+                return Err(NOT_A_HANDLE);
+            }
+            Ok(DeviceLine {
+                name: clean(&line.name),
+                ..line
+            })
+        })
+        .collect()
 }
 
 impl TakenIn for Devices {
@@ -177,12 +204,14 @@ impl TakenIn for Devices {
                 {
                     return Err("its export is not [approvers] tables and nothing else");
                 }
-                let skipped = skipped.iter().map(|h| clean(h)).collect();
+                if !skipped.iter().all(|h| is_handle(h)) {
+                    return Err(NOT_A_HANDLE);
+                }
                 Some(Exported { tables, skipped })
             }
         };
         Ok(Devices {
-            devices: all_cleaned(self.devices, clean),
+            devices: all_cleaned(self.devices, clean)?,
             exported,
         })
     }
@@ -207,7 +236,7 @@ fn are_approver_tables(text: &str) -> bool {
             .find_map(|key| line.strip_prefix(key)?.strip_suffix('"'));
         line.is_empty()
             || (line.starts_with('#') && line.bytes().all(|b| (b' '..=b'~').contains(&b)))
-            || header.or(value).is_some_and(word)
+            || header.map_or_else(|| value.is_some_and(word), is_table_name)
     };
     let Ok(table) = toml::from_str::<toml::Table>(text) else {
         return false;
@@ -233,10 +262,10 @@ impl TakenIn for Forgotten {
                 remaining,
             },
             Forgotten::Ambiguous { matches } => Forgotten::Ambiguous {
-                matches: all_cleaned(matches, clean),
+                matches: all_cleaned(matches, clean)?,
             },
             Forgotten::NoMatch { devices } => Forgotten::NoMatch {
-                devices: all_cleaned(devices, clean),
+                devices: all_cleaned(devices, clean)?,
             },
             Forgotten::Vanished => Forgotten::Vanished,
         })
@@ -253,6 +282,10 @@ impl TakenIn for Untrusted {
         });
         Ok(Untrusted { record })
     }
+}
+
+fn refused(why: &str) -> Error {
+    Error::Protocol(format!("the daemon's reply was refused: {why}"))
 }
 
 pub struct Remote {
@@ -285,6 +318,20 @@ impl Remote {
     pub fn is_origin(&self, origin: &str) -> bool {
         Url::parse(origin).is_ok_and(|o| o.origin() == self.url.origin())
     }
+    /// The devices, with the export if and only if it was asked for. What the
+    /// operator pipes into a runner's configuration must never be the
+    /// listing, whose text is the daemon's.
+    pub fn devices(&self, export_keys: bool) -> Result<Devices, Error> {
+        let reply: Devices = self.call("devices", &DevicesRequest { export_keys })?;
+        if reply.exported.is_some() != export_keys {
+            return Err(refused(if export_keys {
+                "it has no export, which was asked for"
+            } else {
+                "it has an export, which was not asked for"
+            }));
+        }
+        Ok(reply)
+    }
 
     /// `POST /api/admin/<verb>`.
     pub fn call<T: DeserializeOwned + TakenIn>(
@@ -300,11 +347,7 @@ impl Remote {
             .map_err(Error::from)
             .and_then(decode);
         reply
-            .and_then(|reply: T| {
-                reply.taken_in(&|text| self.clean(text)).map_err(|why| {
-                    Error::Protocol(format!("the daemon's reply was refused: {why}"))
-                })
-            })
+            .and_then(|reply: T| reply.taken_in(&|text| self.clean(text)).map_err(refused))
             .map_err(|e| self.without_token(e))
     }
 

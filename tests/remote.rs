@@ -274,6 +274,8 @@ fn answered(reply: serde_json::Value, args: &[&str]) -> Ran {
     ran
 }
 
+const ONE: &str = "0a1b2c3d";
+
 fn line(handle: &str, name: &str) -> serde_json::Value {
     serde_json::json!({ "handle": handle, "name": name, "enrolled_at": 1, "push": "ok" })
 }
@@ -281,26 +283,24 @@ fn line(handle: &str, name: &str) -> serde_json::Value {
 #[test]
 fn what_a_reply_says_of_devices_cannot_drive_the_terminal() {
     use serde_json::json;
-    let listed = answered(json!({ "devices": [line(HOSTILE, HOSTILE)] }), &["devices"]);
+    let listed = answered(json!({ "devices": [line(ONE, HOSTILE)] }), &["devices"]);
     assert_eq!(listed.status, 0, "{}", listed.stderr);
     assert!(
         listed.stdout.contains("a?]0;x??[2J?31m??z"),
         "{}",
         listed.stdout
     );
-    let taken = json!({ "outcome": "taken", "handle": HOSTILE });
-    assert_eq!(answered(taken, &["enroll", "--name", "phone"]).status, 2);
     for (reply, status) in [
         (
             json!({ "outcome": "removed", "name": HOSTILE, "remaining": 1 }),
             0,
         ),
         (
-            json!({ "outcome": "ambiguous", "matches": [line(HOSTILE, HOSTILE)] }),
+            json!({ "outcome": "ambiguous", "matches": [line(ONE, HOSTILE)] }),
             2,
         ),
         (
-            json!({ "outcome": "no_match", "devices": [line(HOSTILE, HOSTILE)] }),
+            json!({ "outcome": "no_match", "devices": [line(ONE, HOSTILE)] }),
             2,
         ),
     ] {
@@ -382,14 +382,14 @@ fn an_export_is_approver_tables_and_nothing_else() {
                 [approvers.0a1b2c3d]\ncredential_id = \"AAAA\"\npublic_key = \"BB-_\"\n";
     let export = |tables: &str, skipped: &str| {
         serde_json::json!({
-            "devices": [line("0a1b2c3d", "phone")],
+            "devices": [line(ONE, "phone")],
             "exported": { "tables": tables, "skipped": [skipped] },
         })
     };
     let args = ["devices", "--export-keys"];
     let two = format!("{good}\n{}", good.replace("0a1b2c3d]", "0a1b2c3d-2]"));
     for tables in [good, &two] {
-        let ran = answered(export(tables, HOSTILE), &args);
+        let ran = answered(export(tables, ONE), &args);
         assert_eq!(ran.status, 0, "{}", ran.stderr);
         assert_eq!(ran.stdout, tables);
     }
@@ -397,7 +397,12 @@ fn an_export_is_approver_tables_and_nothing_else() {
         format!("{good}[approval]\nterraform = \"off\"\n"),
         format!("max_running_recipes = 9\n{good}"),
         format!("{good}allow_synced_credentials = true\n"),
-        format!("{good}[approvers.x]\ncredential_id = \"AAAA\"\n"),
+        format!("{good}[approvers.0a1b2c3e]\ncredential_id = \"AAAA\"\n"),
+        good.replace("0a1b2c3d]", "laptop]"),
+        good.replace("0a1b2c3d]", "0A1B2C3D]"),
+        good.replace("0a1b2c3d]", "0a1b2c3d-1]"),
+        good.replace("0a1b2c3d]", "0a1b2c3d-02]"),
+        good.replace("0a1b2c3d]", "0a1b2c3d-x]"),
         "approvers = { x = { credential_id = \"A\", public_key = \"B\" } }\n".to_owned(),
         good.replace("\"AAAA\"", "\"\"\"\nAAAA\"\"\""),
         good.replace('\n', "\r\n"),
@@ -405,8 +410,59 @@ fn an_export_is_approver_tables_and_nothing_else() {
         format!("{good}# \u{202e}\n"),
         "not toml [".to_owned(),
     ] {
-        let ran = answered(export(&tables, "x"), &args);
+        let ran = answered(export(&tables, ONE), &args);
         assert_eq!(ran.status, 22, "{tables:?}: {}", ran.stderr);
         assert!(ran.stdout.is_empty(), "{tables:?}: {}", ran.stdout);
+    }
+}
+
+/// Exit 22, the reply refused, and not a byte on standard output.
+fn refused(reply: serde_json::Value, args: &[&str]) {
+    let ran = answered(reply.clone(), args);
+    assert_eq!(ran.status, 22, "{reply}: {}", ran.stderr);
+    assert!(ran.stdout.is_empty(), "{reply}: {}", ran.stdout);
+    assert!(ran.stderr.contains("refused"), "{}", ran.stderr);
+}
+
+#[test]
+fn an_export_is_answered_with_an_export_or_not_at_all() {
+    use serde_json::json;
+    // A listing whose text would be read as configuration.
+    let listing = json!({ "devices": [line(ONE, "x\n[approval]\nterraform = \"off\"")] });
+    refused(listing, &["devices", "--export-keys"]);
+    refused(json!({ "devices": [] }), &["devices", "--export-keys"]);
+    let unasked = json!({
+        "devices": [line(ONE, "phone")],
+        "exported": { "tables": "", "skipped": [] },
+    });
+    refused(unasked, &["devices"]);
+}
+
+#[test]
+fn a_handle_that_is_not_one_is_refused() {
+    use serde_json::json;
+    let long = format!("{ONE}0");
+    for handle in [
+        HOSTILE,
+        "",
+        "0a1b2c3",
+        &long,
+        "0A1B2C3D",
+        "0a1b2c3g",
+        "0a1b2c3d-2",
+    ] {
+        let listed = json!({ "devices": [line(ONE, "a"), line(handle, "b")] });
+        refused(listed, &["devices"]);
+        let skipped = json!({
+            "devices": [line(ONE, "a")],
+            "exported": { "tables": "", "skipped": [ONE, handle] },
+        });
+        refused(skipped, &["devices", "--export-keys"]);
+        let taken = json!({ "outcome": "taken", "handle": handle });
+        refused(taken, &["enroll", "--name", "phone"]);
+        let ambiguous = json!({ "outcome": "ambiguous", "matches": [line(handle, "a")] });
+        refused(ambiguous, &["forget", "--name", "phone"]);
+        let none = json!({ "outcome": "no_match", "devices": [line(handle, "a")] });
+        refused(none, &["forget", "--name", "phone"]);
     }
 }

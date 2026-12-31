@@ -300,7 +300,7 @@ fn remote_verbs(args: &[String]) -> Status {
             })
         }
         Ask::Devices(export_keys) => remote
-            .call("devices", &admin::DevicesRequest { export_keys })
+            .devices(export_keys)
             .map(|reply| console::devices(&program, &reply)),
         Ask::Forget(target) => {
             let request = admin::ForgetRequest {
