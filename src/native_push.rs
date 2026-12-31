@@ -96,14 +96,22 @@ fn send_ntfy(agent: &ureq::Agent, request: &PushRequest) -> Result<(), String> {
     }
 }
 
-/// `e` with no part of the address in it. These are ureq's errors that carry
-/// the address or a piece of it.
+/// `e` with no part of the address or of the reply in it. Only what is known
+/// to hold neither is passed on: a redirect ureq cannot read is printed with
+/// its whole `Location`, and a TLS or I/O error can name the host.
 fn without_url(e: &ureq::Error) -> String {
     match e {
+        ureq::Error::StatusCode(status) => format!("HTTP {status}"),
+        ureq::Error::Io(e) => format!("io: {}", e.kind()),
+        ureq::Error::Timeout(which) => format!("timeout: {which}"),
+        ureq::Error::HostNotFound => "host not found".into(),
+        ureq::Error::ConnectionFailed => "connection failed".into(),
+        ureq::Error::TooManyRedirects => "too many redirects".into(),
+        ureq::Error::Protocol(_) => "protocol error".into(),
         ureq::Error::BadUri(_) => "bad uri".into(),
         ureq::Error::RequireHttpsOnly(_) => "configured for https only".into(),
         ureq::Error::ConnectProxyFailed(_) => "CONNECT proxy failed".into(),
-        other => other.to_string(),
+        _ => "could not be sent".into(),
     }
 }
 
@@ -250,7 +258,11 @@ mod tests {
         let receiver = receive_one(listener, "403 Forbidden");
         let (closed, gone) = listen();
         drop(closed);
+        // A redirect ureq cannot read is printed with its whole `Location`.
+        let (echoing, echo) = listen();
+        let echoer = receive_one(echoing, "302 Found\r\nLocation: /s3cret-topic-\u{e9}");
         for url in [
+            format!("http://127.0.0.1:{echo}/s3cret-topic"),
             format!("http://127.0.0.1:{port}/s3cret-topic"),
             format!("http://127.0.0.1:{gone}/s3cret-topic"),
             "s3cret-topic".to_owned(),
@@ -261,6 +273,7 @@ mod tests {
             assert!(!line.contains("s3cret"), "{line}");
         }
         receiver.join().unwrap();
+        echoer.join().unwrap();
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
