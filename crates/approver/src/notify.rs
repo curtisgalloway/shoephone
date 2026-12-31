@@ -312,12 +312,20 @@ pub fn outcome(channel: Channel, status: u16, body: &[u8]) -> Option<String> {
             "shoephoned: apns rejected a device token as unregistered; the app re-registers on launch"
                 .into(),
         ),
+        // Apple's own words, which are a short reason. Nothing makes a server
+        // keep them short, so the line does.
         Channel::Apns => Some(format!(
             "shoephoned: apns HTTP {status}: {}",
             String::from_utf8_lossy(body)
+                .chars()
+                .take(MAX_REPLY_CHARS)
+                .collect::<String>()
         )),
     }
 }
+
+/// The most of a refusal's reply that goes into a log line.
+const MAX_REPLY_CHARS: usize = 200;
 
 fn unregistered(status: u16, body: &[u8]) -> bool {
     status == 410 || (status == 400 && String::from_utf8_lossy(body).contains("BadDeviceToken"))
@@ -632,6 +640,16 @@ impl Apns {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_reply_to_a_refused_push_is_cut() {
+        let body = "x".repeat(10_000);
+        let line = outcome(Channel::Apns, 500, body.as_bytes()).unwrap();
+        assert_eq!(
+            line,
+            format!("shoephoned: apns HTTP 500: {}", "x".repeat(MAX_REPLY_CHARS))
+        );
+    }
 
     /// The request's headers and body as one lowercase text, one header to a
     /// line.

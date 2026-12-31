@@ -102,7 +102,18 @@ fn send_ntfy(agent: &ureq::Agent, request: &PushRequest) -> Result<(), String> {
 fn without_url(e: &ureq::Error) -> String {
     match e {
         ureq::Error::StatusCode(status) => format!("HTTP {status}"),
-        ureq::Error::Io(e) => format!("io: {}", e.kind()),
+        ureq::Error::Io(e) => match e.get_ref().and_then(|e| e.downcast_ref()) {
+            Some(tls) => tls_failure(tls).into(),
+            // What the standard library calls a failed lookup. It has no
+            // stable name to match on.
+            None if e.kind().to_string() == "uncategorized error" => {
+                "name lookup failed or no connection".into()
+            }
+            None => format!("io: {}", e.kind()),
+        },
+        ureq::Error::Rustls(e) => tls_failure(e).into(),
+        // A fixed string of ureq's own.
+        ureq::Error::Tls(why) => format!("TLS: {why}"),
         ureq::Error::Timeout(which) => format!("timeout: {which}"),
         ureq::Error::HostNotFound => "host not found".into(),
         ureq::Error::ConnectionFailed => "connection failed".into(),
@@ -112,6 +123,17 @@ fn without_url(e: &ureq::Error) -> String {
         ureq::Error::RequireHttpsOnly(_) => "configured for https only".into(),
         ureq::Error::ConnectProxyFailed(_) => "CONNECT proxy failed".into(),
         _ => "could not be sent".into(),
+    }
+}
+
+/// What kind of TLS failure, in fixed words: the error itself can name the
+/// host.
+fn tls_failure(e: &rustls::Error) -> &'static str {
+    match e {
+        rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented => {
+            "TLS: the server's certificate was refused"
+        }
+        _ => "TLS handshake failed",
     }
 }
 
@@ -142,12 +164,80 @@ async fn send_apns(client: &reqwest::Client, request: PushRequest) -> Result<(),
 mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::sync::Arc;
     use std::time::SystemTime;
 
     use super::*;
     use crate::notify::{Apns, ApnsConfig, Notifier, NotifyConfig, Push};
 
     const TEST_P8: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg+oKoPfDu7DflZp9l\nfOKPyvzrLjlwKeVXUXXgQCY5nr2hRANCAAS5mnKOiUa2BySN8XGctQKpHZYocfQ/\nWsawjDiBH7HeZz2NDpnF/f3x2j2+VT0soQ250J0rZngMDhnfYg2YrC2H\n-----END PRIVATE KEY-----\n";
+
+    /// Self-signed, for `localhost`, trusted by nobody and used only here.
+    const TEST_CERT: &str = "-----BEGIN CERTIFICATE-----\nMIIBSzCB86ADAgECAgkA7BR85G3nT38wCgYIKoZIzj0EAwIwFzEVMBMGA1UEAwwM\ndGVzdC5pbnZhbGlkMCAXDTI2MTIzMTAzMDAyNFoYDzIxMjYxMjA3MDMwMDI0WjAX\nMRUwEwYDVQQDDAx0ZXN0LmludmFsaWQwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAARbPerMV7qdQY47FRQ0BKvcQfo/qFlzAXy4j7hRzCw7n1MmJJL89qr0++Glltrt\ncQulGaVKnSdJOvqxzp1Wd9rqoyYwJDAUBgNVHREEDTALgglsb2NhbGhvc3QwDAYD\nVR0TAQH/BAIwADAKBggqhkjOPQQDAgNHADBEAiBX8Cm/I6SnmEsVJqPDO+ZhP8Ow\nzjKuARrEO35HYocOqgIgDWXwmzpuhmA+HtVbB3lYmIYMkMHR/zlt1B9hhWbVmo4=\n-----END CERTIFICATE-----\n";
+    const TEST_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgn8r3lsk0C9LztSqR\n+TCLn1xgu207Mt+4OinUc2Jx3fihRANCAARbPerMV7qdQY47FRQ0BKvcQfo/qFlz\nAXy4j7hRzCw7n1MmJJL89qr0++GlltrtcQulGaVKnSdJOvqxzp1Wd9rq\n-----END PRIVATE KEY-----\n";
+
+    /// A TLS server with that certificate, for one connection.
+    fn untrusted_tls(listener: TcpListener) -> std::thread::JoinHandle<()> {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from_pem_slice(TEST_CERT.as_bytes()).unwrap()],
+                PrivateKeyDer::from_pem_slice(TEST_KEY.as_bytes()).unwrap(),
+            )
+            .unwrap();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut tls = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            // Ends when the client gives up on the certificate.
+            while tls.complete_io(&mut sock).is_ok() && tls.is_handshaking() {}
+        })
+    }
+
+    /// An operator can tell these apart from the line alone, and neither
+    /// line names the host or the path.
+    #[test]
+    fn a_failed_certificate_and_a_failed_lookup_are_told_apart() {
+        let sender = Sender::new(false).unwrap();
+        let line = |url: String| {
+            let request = Notifier::new(NotifyConfig {
+                url,
+                token: None,
+                click: None,
+            })
+            .request(Push::RequestWaiting);
+            send_ntfy(&sender.agent, &request).unwrap_err()
+        };
+        let (listener, port) = listen();
+        let server = untrusted_tls(listener);
+        assert_eq!(
+            line(format!("https://localhost:{port}/s3cret-topic")),
+            "shoephoned: push: TLS: the server's certificate was refused"
+        );
+        server.join().unwrap();
+
+        // A machine whose resolver answers `.invalid` fails here.
+        assert_eq!(
+            line("https://s3cret-host.invalid/s3cret-topic".to_owned()),
+            "shoephoned: push: name lookup failed or no connection"
+        );
+
+        let (listener, port) = listen();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.read(&mut [0; 1024]).unwrap();
+            sock.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").unwrap();
+        });
+        assert_eq!(
+            line(format!("https://localhost:{port}/s3cret-topic")),
+            "shoephoned: push: TLS handshake failed"
+        );
+        server.join().unwrap();
+    }
 
     /// Accept one connection, answer with `status`, and hand back the raw
     /// request.
