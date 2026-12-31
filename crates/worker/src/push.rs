@@ -11,7 +11,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::future::{Either, join_all, select};
 use h2::client::SendRequest;
-use shoephone_approver::notify::{Channel, PushRequest, outcome};
+use shoephone_approver::notify::{Channel, PushRequest};
 use worker::{Delay, Fetch, Method, Request, RequestInit, SecureTransport, Socket, console_log};
 
 /// What one push, or one connection, is given.
@@ -31,8 +31,7 @@ pub async fn send(batch: Vec<PushRequest>) {
         for request in &ntfy {
             match in_time(send_ntfy(request)).await {
                 Some(status) => {
-                    // Not `request.outcome`, which names the topic.
-                    if let Some(line) = outcome(request.channel, status, b"") {
+                    if let Some(line) = request.outcome(status, b"") {
                         console_log!("{line}");
                     }
                 }

@@ -284,19 +284,17 @@ pub enum Channel {
 
 impl PushRequest {
     /// The line to log about this request's answer, `None` when it was
-    /// accepted. [`outcome`], naming what this request knows: the topic, or
-    /// that the token was a Live Activity's.
+    /// accepted. [`outcome`], naming what this request knows: that the token
+    /// was a Live Activity's. Never the address, which can be a secret.
     pub fn outcome(&self, status: u16, body: &[u8]) -> Option<String> {
         let line = outcome(self.channel, status, body)?;
-        Some(match self.channel {
-            Channel::Ntfy => format!("shoephoned: push to {}: HTTP {status}", self.url),
-            Channel::Apns
-                if unregistered(status, body)
-                    && self.headers.iter().any(|(_, v)| v == "liveactivity") =>
-            {
-                "shoephoned: apns rejected a Live Activity token as unregistered; dropped".into()
-            }
-            Channel::Apns => line,
+        let activity = self.channel == Channel::Apns
+            && unregistered(status, body)
+            && self.headers.iter().any(|(_, v)| v == "liveactivity");
+        Some(if activity {
+            "shoephoned: apns rejected a Live Activity token as unregistered; dropped".into()
+        } else {
+            line
         })
     }
 }

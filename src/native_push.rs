@@ -89,10 +89,21 @@ fn send_ntfy(agent: &ureq::Agent, request: &PushRequest) -> Result<(), String> {
     }
     let resp = req
         .send(&request.body[..])
-        .map_err(|e| format!("shoephoned: push to {}: {e}", request.url))?;
+        .map_err(|e| format!("shoephoned: push: {}", without_url(&e)))?;
     match request.outcome(resp.status().as_u16(), b"") {
         None => Ok(()),
         Some(line) => Err(line),
+    }
+}
+
+/// `e` with no part of the address in it. These are ureq's errors that carry
+/// the address or a piece of it.
+fn without_url(e: &ureq::Error) -> String {
+    match e {
+        ureq::Error::BadUri(_) => "bad uri".into(),
+        ureq::Error::RequireHttpsOnly(_) => "configured for https only".into(),
+        ureq::Error::ConnectProxyFailed(_) => "CONNECT proxy failed".into(),
+        other => other.to_string(),
     }
 }
 
@@ -110,7 +121,7 @@ async fn send_apns(client: &reqwest::Client, request: PushRequest) -> Result<(),
         .body(request.body.clone())
         .send()
         .await
-        .map_err(|e| failed(&e))?;
+        .map_err(|e| failed(&e.without_url()))?;
     let status = resp.status().as_u16();
     let body = resp.text().await.unwrap_or_default();
     match request.outcome(status, body.as_bytes()) {
@@ -220,6 +231,56 @@ mod tests {
         drop(listener);
         let request = topic(port).request(Push::WindowOpened);
         assert!(send_ntfy(&sender.agent, &request).is_err());
+    }
+
+    /// A topic's address can be its password, and APNs' ends in the device
+    /// token: no failure names either (final security review, S5).
+    #[test]
+    fn a_failure_never_names_the_address() {
+        let sender = Sender::new(false).unwrap();
+        let topic = |url: String| {
+            Notifier::new(NotifyConfig {
+                url,
+                token: None,
+                click: None,
+            })
+            .request(Push::RequestWaiting)
+        };
+        let (listener, port) = listen();
+        let receiver = receive_one(listener, "403 Forbidden");
+        let (closed, gone) = listen();
+        drop(closed);
+        for url in [
+            format!("http://127.0.0.1:{port}/s3cret-topic"),
+            format!("http://127.0.0.1:{gone}/s3cret-topic"),
+            "s3cret-topic".to_owned(),
+            "http://s3cret-topic .invalid/".to_owned(),
+        ] {
+            let line = send_ntfy(&sender.agent, &topic(url)).unwrap_err();
+            assert!(line.starts_with("shoephoned: push"), "{line}");
+            assert!(!line.contains("s3cret"), "{line}");
+        }
+        receiver.join().unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = apns_client().unwrap();
+        for url in [
+            format!("http://127.0.0.1:{gone}/3/device/0badc0ffee"),
+            "0badc0ffee".to_owned(),
+        ] {
+            let request = PushRequest {
+                channel: Channel::Apns,
+                url,
+                headers: Vec::new(),
+                body: Vec::new(),
+            };
+            let line = rt.block_on(send_apns(&client, request)).unwrap_err();
+            assert!(line.starts_with("shoephoned: apns"), "{line}");
+            assert!(!line.contains("0badc0ffee"), "{line}");
+        }
     }
 
     #[test]
