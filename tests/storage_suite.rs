@@ -546,6 +546,21 @@ impl Storage for Memory {
     }
 }
 
+/// With no counter file, a ledger that names the largest id there is leaves
+/// none to hand out: the daemon does not start, and says why.
+#[test]
+fn a_ledger_naming_the_largest_id_stops_the_start_and_says_why() {
+    let dir = common::scratch("storage-last-id");
+    let line = format!(
+        "{{\"at\":1,\"kind\":\"outcome_unknown\",\"host\":\"net\",\"id\":{}}}\n",
+        u64::MAX
+    );
+    std::fs::write(dir.join("ledger.jsonl"), line).unwrap();
+    let refused = FileStorage::new(&dir).load_next_id().unwrap_err();
+    assert!(refused.contains("ledger.jsonl"), "{refused}");
+    assert!(refused.contains("no id is left"), "{refused}");
+}
+
 #[test]
 fn the_suite_passes_on_files() {
     storage_suite::run(|| {

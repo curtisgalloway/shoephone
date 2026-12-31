@@ -667,7 +667,8 @@ impl Jobs {
     ///
     /// A job comes back only if the ledger shows, for its id, what its state
     /// claims: a job not yet over was filed (with this kind, for this
-    /// project or recipe) and has not ended, one still to be decided has no
+    /// project or recipe) and has not ended (a line that ends it counts only
+    /// when it names the same one), one still to be decided has no
     /// approval, and an approved or claimed one has. A finished job can
     /// grant nothing and needs no line. A job whose project or recipe now
     /// has another runner, or none, is dropped whatever its state.
@@ -735,7 +736,7 @@ impl Jobs {
             .is_some_and(|(kind, name)| kind == job.kind.name() && *name == job.project);
         if !filed {
             Some("the ledger does not show it filed")
-        } else if ledger.job_ended.contains(&job.id) {
+        } else if ledger.job_ended.contains(&(job.id, job.project.clone())) {
             Some("the ledger shows it over")
         } else if ledger.job_approved.contains(&job.id) != approved {
             Some("the ledger does not agree about its approval")

@@ -18,11 +18,13 @@ use shoephone::client::{Client, Error};
 use shoephone::config::{AttestServiceConfig, Config, RecipeConfig};
 use shoephone::file_storage::FileStorage;
 use shoephone::host::{Duration, Host, Instant, Secrets, SystemTime};
+use shoephone::job::JobEvent;
 use shoephone::notify::{NotifyConfig, PushRequest};
 use shoephone::runner_auth::{RUNNER_HEADER, SIGNATURE_HEADER, canonical, sign};
 use shoephone::scope::args_digest;
 use shoephone::server::Daemon;
 use shoephone::store::EnrollCode;
+use shoephone::store::LedgerEntry;
 use shoephone::store::sha256_hex;
 use ssh_key::PrivateKey;
 
@@ -479,6 +481,33 @@ async fn a_claim_that_cannot_be_saved_is_refused_and_can_be_retried() {
     let body = json!({ "id": id, "result": "trusted" });
     let reply = rig.runner("/api/runner/finish", body, Some(id)).await;
     assert_eq!(reply.http, 200, "{}", String::from_utf8_lossy(&reply.body));
+}
+
+/// A ledger line that ends a job counts at restore only when it names the
+/// job's own project (final security review, F3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_over_line_naming_another_project_ends_no_saved_job() {
+    let mut rig = Rig::new("over-elsewhere").await;
+    let id = approved_trust(&rig).await;
+    let over = |project: &str| {
+        LedgerEntry::from(&JobEvent::OutcomeUnknown {
+            id,
+            project: project.to_owned(),
+            at: SystemTime::UNIX_EPOCH,
+        })
+    };
+    common::store(&rig.dir)
+        .append_ledger(&[over("web")])
+        .unwrap();
+    rig.restart().await;
+    assert_eq!(rig.job_state(id).await, "approved");
+
+    common::store(&rig.dir)
+        .append_ledger(&[over("net")])
+        .unwrap();
+    rig.restart().await;
+    let reply = rig.claim(id).await;
+    assert_eq!(reply.code(), "no_such_request", "{}", reply.http);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

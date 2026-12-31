@@ -1584,7 +1584,19 @@ async fn a_recipe_job_nothing_picks_up_times_out_and_frees_the_slot() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recipe_whose_outcome_is_lost_ends_outcome_unknown() {
     let key = runner_key();
-    let s = setup("recipe-lapsed", &[(RECIPE, "r1")], &[("r1", &key)], |_| {}).await;
+    let mut kept = None;
+    let s = setup("recipe-lapsed", &[(RECIPE, "r1")], &[("r1", &key)], |c| {
+        kept = Some(c.clone())
+    })
+    .await;
+    // Ids up to here were handed out, to jobs this daemon no longer holds.
+    common::store(&s.dir).save_next_id(10_000).unwrap();
+    let (client, _d) = start_config(kept.unwrap()).await;
+    let s = Setup {
+        base: client.base().to_owned(),
+        client: Arc::new(client),
+        ..s
+    };
     let rig = Rig::new(&s.client, "r1", &key);
     rig.upload(json!([entry(RECIPE, 2)])).await;
     let id = file_run(&s.base, RECIPE, "name=old-host\ntype=A").await;

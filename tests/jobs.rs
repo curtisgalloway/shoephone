@@ -631,11 +631,50 @@ async fn claim_is_single_use() {
     );
 }
 
+/// A result for a job that never was (final security review, F2 and F3): no
+/// runner can end an id before it is handed out, or put one in the ledger
+/// that the storage cannot keep.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_for_an_id_never_handed_out_is_refused() {
+    let dir = scratch("jobs-never-handed-out");
+    let key = runner_key();
+    let (client, _d) = start_runners(&dir, &[("net", "r1")], &[("r1", &key)]).await;
+    let rig = Rig::new(&client, "r1", &key);
+
+    // One past the largest integer the Worker's database keeps.
+    for id in [1, 4242, 1 << 53, u64::MAX] {
+        let body = json!({ "id": id, "result": "outcome_unknown", "project": "net" });
+        let reply = rig.post("/api/runner/finish", body, Some(id)).await;
+        assert_eq!(
+            (reply.http, reply.code().as_str()),
+            (404, "no_such_request"),
+            "{id}"
+        );
+    }
+    let client = Arc::new(client);
+    let id = file_trust(&client, "net", b"tar").await;
+    let ledger = blocking(move || {
+        ureq::get(format!("{}/api/ledger", client.base()))
+            .call()
+            .unwrap()
+            .into_body()
+            .read_to_string()
+            .unwrap()
+    })
+    .await;
+    assert!(ledger.contains("trust_requested"), "{id}: {ledger}");
+    assert!(!ledger.contains("outcome_unknown"), "{ledger}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_job_result_is_ledgered_as_outcome_unknown() {
     let dir = scratch("jobs-unknown-result");
     let key = runner_key();
-    let (client, _d) = start_runners(&dir, &[("net", "r1")], &[("r1", &key)]).await;
+    let (_first, _d) = start_runners(&dir, &[("net", "r1")], &[("r1", &key)]).await;
+    // Ids up to here were handed out, to jobs this daemon no longer holds.
+    common::store(&dir).save_next_id(10_000).unwrap();
+    let ca = dir.join("user_ca");
+    let (client, _d) = start_everything(&dir, &ca, None, &[("net", "r1")], &[("r1", &key)]).await;
     let rig = Rig::new(&client, "r1", &key);
 
     let applied = rig
@@ -861,6 +900,8 @@ async fn finish_trusted_with_broken_ledger_is_refused() {
     }
     let dir = scratch("jobs-ledger-broken");
     let key = runner_key();
+    // So that the id reported for a forgotten job was once handed out.
+    common::store(&dir).save_next_id(10_000).unwrap();
     let (client, _d) = start_broken_disk(&dir, &[("net", "r1")], &[("r1", &key)]).await;
     let rig = Rig::new(&client, "r1", &key);
     let client = Arc::new(client);

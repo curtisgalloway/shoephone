@@ -14,6 +14,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::json;
 use shoephone::api::{ApplyBody, JobStatus, TrustBody};
+use shoephone::ca::UserCaFiles as _;
 use shoephone::client::Client;
 use shoephone::runner::client::Fault;
 use shoephone::runner::config::{ProjectConfig, RunnerConfig, Source};
@@ -54,7 +55,19 @@ impl Fx {
         let key = runner_key();
         let daemon_dir = root.join("daemon");
         std::fs::create_dir_all(&daemon_dir).unwrap();
-        let (client, daemon) = start_runners(&daemon_dir, &[("web", "r1")], &[("r1", &key)]).await;
+        let ca_key = daemon_dir.join("user_ca");
+        shoephone::ca::UserCa::generate("test CA")
+            .unwrap()
+            .write_openssh_file(&ca_key)
+            .unwrap();
+        let config = test_config(
+            &daemon_dir,
+            &ca_key,
+            None,
+            &[("web", "r1")],
+            &[("r1", &key)],
+        );
+        let (client, daemon) = start_with_ids_handed_out(config).await;
         let key_file = root.join("runner.key");
         key.write_openssh_file(&key_file, LineEnding::LF).unwrap();
         std::fs::create_dir_all(root.join("plugins/registry/p")).unwrap();

@@ -226,12 +226,24 @@ impl DurableStorage {
         };
         let done = fault.and_then(|()| run().map_err(|e| e.to_string()));
         if done.is_err() {
-            let mut flags = self.0.flags.borrow_mut();
-            flags.refused |= flags.depth > 0;
+            self.refuse();
         }
         let (rows, written) = done?;
         self.0.meter.wrote(written);
         Ok(rows)
+    }
+
+    /// Fail the transaction that is open, if one is.
+    fn refuse(&self) {
+        let mut flags = self.0.flags.borrow_mut();
+        flags.refused |= flags.depth > 0;
+    }
+
+    /// `id` as the database is given it. One it cannot keep counts as a
+    /// statement it refused: the step is undone, whatever the core does with
+    /// the error, rather than half of it kept.
+    fn exact(&self, id: u64) -> Result<f64, String> {
+        exact(id).inspect_err(|_| self.refuse())
     }
 
     fn write(&self, query: &str, bound: Vec<Value>) -> Result<(), String> {
@@ -373,7 +385,7 @@ impl Storage for DurableStorage {
         }
         self.transaction(|| {
             for entry in entries {
-                let id = entry.id.map(exact).transpose()?;
+                let id = entry.id.map(|id| self.exact(id)).transpose()?;
                 let json = serde_json::to_string(entry).map_err(|e| e.to_string())?;
                 self.write(
                     "INSERT INTO ledger (id, kind, json) VALUES (?, ?, ?)",
@@ -409,7 +421,7 @@ impl Storage for DurableStorage {
         for some in ids.chunks(MOST_BOUND) {
             let bound = some
                 .iter()
-                .map(|id| exact(*id).map(Value::from))
+                .map(|id| self.exact(*id).map(Value::from))
                 .collect::<Result<Vec<_>, _>>()?;
             let marks = vec!["?"; some.len()].join(",");
             let query = format!("SELECT json FROM ledger WHERE id IN ({marks}) ORDER BY seq");
@@ -430,7 +442,7 @@ impl Storage for DurableStorage {
     }
 
     fn save_next_id(&self, next_id: u64) -> Result<(), String> {
-        exact(next_id)?;
+        self.exact(next_id)?;
         self.save_json("next_id", &next_id)
     }
 

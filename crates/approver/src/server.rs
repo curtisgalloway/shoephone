@@ -5005,6 +5005,12 @@ fn finish_other(
     result: JobResult,
 ) -> Reply<serde_json::Value> {
     let project = finish_project(inner, now, req)?;
+    // A job this daemon does not hold is taken as one it lost only if its id
+    // was ever handed out. Without this a runner could end ids to come, or
+    // name one the storage cannot keep.
+    if inner.jobs.job(now, req.id).is_none() && req.id >= inner.grants.next_id() {
+        return Err(Refusal::NoSuchRequest.into());
+    }
     inner
         .jobs
         .finish(now, runner, &project, req.id, result)
