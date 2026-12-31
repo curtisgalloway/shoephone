@@ -366,6 +366,14 @@ impl Storage for Object {
         self.send("POST", "enroll_code", code)
     }
 
+    fn load_enroll_code(&self) -> Result<Option<EnrollCode>, String> {
+        self.doc("enroll-code")
+    }
+
+    fn save_next_id(&self, next_id: u64) -> Result<(), String> {
+        self.send("PUT", "doc/next_id", &next_id)
+    }
+
     not_here! {
         load_state() -> Option<String>;
         save_state(&str) -> ();
@@ -373,12 +381,10 @@ impl Storage for Object {
         read_ledger(Option<u64>, usize) -> Vec<LedgerEntry>;
         ledger_facts(&BTreeSet<u64>) -> LedgerFacts;
         load_next_id() -> u64;
-        save_next_id(u64) -> ();
         save_blob(&str, &[u8]) -> ();
         load_blob(&str) -> Option<Vec<u8>>;
         remove_blob(&str) -> ();
         blob_names() -> Vec<String>;
-        load_enroll_code() -> Option<EnrollCode>;
         clear_enroll_code() -> ();
         load_or_create_seal_key() -> [u8; 32];
         replace_seal_key() -> [u8; 32];
