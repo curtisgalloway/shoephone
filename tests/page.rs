@@ -187,7 +187,7 @@ const withChallenge = async (job, bytes) => {
   assert.equal(parseAddressText('create a' + bidi + 'b\n'), null);
   assert.equal(parseAddressText('create a' + c1 + 'b\n'), null);
   assert.equal(visible('a' + bidi + 'b' + c1 + String.fromCharCode(0x2028)), 'a\\u202eb\\u0085\\u2028');
-  assert.equal(visible('x\ny', true), 'x\ny');
+  assert.equal(ascii('x\ny', true), 'x\ny');
   assert.equal(visible('x\ny'), 'x\\u000ay');
 
   const big = variableDiff('{"a":9007199254740992}', '{"a":9007199254740993}');
@@ -223,7 +223,7 @@ const withChallenge = async (job, bytes) => {
 
   const bs = String.fromCharCode(92);
   assert.equal(visible(bs + 'u202e'), bs + bs + 'u202e', 'a literal backslash is escaped');
-  assert.equal(visible(bs + 'u202e', false, true), bs + 'u202e');
+  assert.equal(ascii(bs + 'u202e', false, true), bs + 'u202e');
   const hidden = [0x61c, 0x200b, 0x2060, 0xfeff, 0xad].map(c => String.fromCharCode(c)).join('') + String.fromCodePoint(0xe0001, 0xe007f);
   assert.equal(visible(hidden), bs + 'u061c' + bs + 'u200b' + bs + 'u2060' + bs + 'ufeff' + bs + 'u00ad' + bs + 'u{e0001}' + bs + 'u{e007f}');
   const rows = variableRows(variableDiff('{"k":"a' + bs + bs + 'b"}', '{"k' + bs + 'u202e":"v' + bs + '"q"}'.replace(bs + '"', bs + '"')));
@@ -495,7 +495,7 @@ const withChallenge = async (job, bytes) => {
   for (let cp = 0; cp <= 0x10ffff; cp += 1) {
     if (cp >= 0xd800 && cp <= 0xdfff) continue;
     const ch = String.fromCodePoint(cp);
-    if (RECIPE_UNSEEN.test(ch) !== unseenByRust(cp)) assert.fail('unseen differs at U+' + cp.toString(16));
+    if (UNSEEN.test(ch) !== unseenByRust(cp)) assert.fail('unseen differs at U+' + cp.toString(16));
     if (PLAIN_ASCII.test(ch) !== R.plain.includes(cp)) assert.fail('plain ASCII differs at U+' + cp.toString(16));
     checked += 1;
   }
@@ -855,6 +855,147 @@ fn page_shows_and_signs_a_recipe() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("recipe harness ok"));
+}
+
+/// What a person reads before approving a trust or an apply (review finding
+/// F1 of the final security review): nothing outside printable ASCII is shown
+/// as itself, so neither an invisible character nor a look-alike letter can
+/// make two different texts read the same.
+const WIDE_HARNESS: &str = r#"
+const assert = require('node:assert/strict');
+const sha = async s => {
+  const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+  return Array.from(new Uint8Array(d), b => b.toString(16).padStart(2, '0')).join('');
+};
+(async () => {
+  const bs = String.fromCharCode(92), vs = String.fromCharCode(0xfe0f), cyr = String.fromCharCode(0x430);
+
+  // Everything the page's earlier, shorter list escaped is still unseen, here
+  // and to the daemon; visible() escapes exactly that set and the backslash,
+  // ascii() everything outside printable ASCII. Code point by code point.
+  const EARLIER = /[\u{0}-\u{8}\u{9}\u{a}\u{b}-\u{1f}\u{7f}-\u{9f}\u{ad}\u{61c}\u{200b}\u{200e}-\u{200f}\u{2028}-\u{202e}\u{2060}\u{2066}-\u{2069}\u{feff}\u{e0000}-\u{e007f}]/u;
+  let ri = 0;
+  const unseenByRust = cp => {
+    while (ri < R.unseen.length && R.unseen[ri][1] < cp) ri += 1;
+    return ri < R.unseen.length && R.unseen[ri][0] <= cp;
+  };
+  let earlier = 0;
+  for (let cp = 0; cp <= 0x10ffff; cp += 1) {
+    if (cp >= 0xd800 && cp <= 0xdfff) continue;
+    const ch = String.fromCodePoint(cp), u = unseenByRust(cp);
+    if (EARLIER.test(ch)) { earlier += 1; if (!u || !UNSEEN.test(ch)) assert.fail('no longer unseen: U+' + cp.toString(16)); }
+    if ((visible(ch) !== ch) !== (u || ch === bs)) assert.fail('visible differs at U+' + cp.toString(16));
+    const wide = cp < 0x20 || cp > 0x7e || ch === bs;
+    if ((ascii(ch) !== ch) !== wide) assert.fail('ascii differs at U+' + cp.toString(16));
+    if ((ascii(ch, true) !== ch) !== (wide && ch !== '\t' && ch !== '\n')) assert.fail('ascii block differs at U+' + cp.toString(16));
+  }
+  assert.ok(earlier > 150, String(earlier));
+
+  // The reviewer's example, through the card: the diff shows the selector.
+  const diff = '+++ b/main.tf\n+  source_ranges = lookup(local.nets, "office' + vs + '", ["0.0.0.0/0"])\n+  tier = "pr' + cyr + 'd"\n';
+  const scope = {project: 'p', baseline: null, candidate: 'a'.repeat(64), diff: await sha(diff),
+    schema: 'b'.repeat(64), policy_version: 1, files_changed: 1, lines_added: 2, lines_removed: 0, schema_changed: false};
+  const job = {id: 8, kind: 'trust', project: 'p', nonce: 'n3', reason: 'r', match_code: 'M', expires: 0,
+    scope: {kind: 'trust', ...scope}, display: {diff, warnings: [{kind: 'bogus' + vs, file: 'm' + cyr + 'in.tf', line: 1},
+      {kind: 'schema_variable_steers', file: 'a.tf', line: 2, variable: 'n' + vs, into: 'co' + cyr + 'nt'}]}};
+  const realCreate = document.createElement;
+  const rec = () => ({className: '', textContent: '', children: [], append(...c) { this.children.push(...c); }});
+  const texts = n => [n.textContent, ...n.children.map(texts)].join('');
+  const rendered = (render, j) => {
+    document.createElement = rec;
+    try { return render(j).map(texts).join('\n'); } finally { document.createElement = realCreate; }
+  };
+  const printableOnly = text => assert.ok(/^[\x20-\x7e\t\n]*$/.test(text), JSON.stringify(text));
+  const shown = rendered(renderTrust, job);
+  assert.ok(shown.includes('lookup(local.nets, "office' + bs + 'ufe0f", ["0.0.0.0/0"])'), shown);
+  assert.ok(shown.includes('tier = "pr' + bs + 'u0430d"'), shown);
+  assert.ok(shown.includes('m' + bs + 'u0430in.tf:1') && shown.includes('co' + bs + 'u0430nt'), shown);
+  printableOnly(shown);
+  // The bytes that are signed are the bytes as they came.
+  const signed = trustBytes(job.scope, job.nonce);
+  job.challenge = b64u.enc(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(signed)));
+  assert.equal(await verifyJob(job), signed);
+  // A diff that was typed to look like the escape is another text on screen.
+  assert.notEqual(visibleDiff('office' + vs), visibleDiff('office' + bs + 'ufe0f'));
+
+  // An apply: keys, values, addresses and the digests shown whole.
+  const manifest = '{"n' + cyr + 'me":"office' + vs + '"}';
+  const address = 'aws_x.y["pr' + cyr + 'd"]';
+  const apply = {id: 9, kind: 'apply', scope: {kind: 'apply', baseline_status: 'applied' + vs, destructive: true,
+    revision: 'r' + cyr, schema: 's' + vs, counts: {create: 0, update: 0, replace: 0, delete: 1}},
+    display: {manifest, baseline_manifest: null, address_text: 'delete ' + address + '\n'}};
+  const applied = rendered(renderApply, apply);
+  assert.ok(applied.includes('n' + bs + 'u0430me = "office' + bs + 'ufe0f"'), applied);
+  assert.ok(applied.includes('delete aws_x.y["pr' + bs + 'u0430d"]'), applied);
+  assert.ok(applied.includes('r' + bs + 'u0430') && applied.includes('s' + bs + 'ufe0f'), applied);
+  printableOnly(applied);
+
+  // Project names and headings.
+  for (const kind of ['trust', 'apply']) {
+    showJob(null);
+    showJob({id: 1, kind, project: 'p' + cyr, reason: 'r', match_code: 'M', expires: 0, scope: {kind, project: 'p' + cyr}, display: {}});
+    assert.ok(document.getElementById('jobheading').textContent.endsWith('p' + bs + 'u0430'));
+  }
+  showJob(null);
+
+  // An address refuses what the unseen set names; a look-alike is shown.
+  for (const cp of [0xa0, 0xad, 0x34f, 0x180b, 0x200b, 0x2060, 0x3164, 0xfe0f, 0xfeff, 0xffa0, 0xe0001]) {
+    assert.equal(parseAddressText('create a' + String.fromCodePoint(cp) + 'b\n'), null, cp.toString(16));
+  }
+  assert.deepEqual(parseAddressText('create a["x y' + cyr + '"]\n'), [{action: 'create', address: 'a["x y' + cyr + '"]'}]);
+
+  // Injective: no two texts are shown alike. Every run of up to five of
+  // these pieces, which hold characters, their own escapes, and what an
+  // escape is made of.
+  const pieces = [bs, 'u', 'U', 'fe0f', vs, '00e9', String.fromCharCode(0xe9), '{1f600}', String.fromCodePoint(0x1f600), '\n', '\t', 'x'];
+  const views = {visibleDiff, key: t => ascii(t), prose: t => visible(t),
+    value: t => variableRows({added: [{key: 'k', new: JSON.stringify(t)}], removed: [], changed: []})[0]};
+  const seen = Object.fromEntries(Object.keys(views).map(n => [n, new Map()]));
+  let all = [''], made = 0;
+  for (let n = 0; n <= 5; n += 1) {
+    for (const text of all) {
+      for (const [name, view] of Object.entries(views)) {
+        const out = view(text), other = seen[name].get(out);
+        if (other !== undefined && other !== text) assert.fail(name + ' shows alike: ' + JSON.stringify([other, text, out]));
+        seen[name].set(out, text);
+      }
+      made += 1;
+    }
+    if (n < 5) all = all.flatMap(t => pieces.map(p => t + p));
+  }
+  assert.ok(made > 250000, String(made));
+  console.log('wide harness ok');
+})().catch(e => { console.error(e); process.exit(1); });
+"#;
+
+#[test]
+fn a_trust_and_an_apply_are_shown_in_printable_ascii() {
+    let script = inline_script(PAGE);
+    let rust = rust_side();
+    let program = format!("{NODE_PRELUDE}\n{script}\nconst R = {rust};\n{WIDE_HARNESS}\n");
+    let mut child = match Command::new("node")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!("skipping: node is not runnable ({e}); the page's escaping was not checked");
+            return;
+        }
+    };
+    let mut stdin = child.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || stdin.write_all(program.as_bytes()).unwrap());
+    let out = child.wait_with_output().unwrap();
+    writer.join().unwrap();
+    assert!(
+        out.status.success(),
+        "the page's trust and apply views failed under node:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("wide harness ok"));
 }
 
 #[test]
