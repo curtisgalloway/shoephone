@@ -363,7 +363,7 @@ struct Fx {
     base: String,
     cfg: RunnerConfig,
     device: Arc<Mutex<softkey::Enrolled>>,
-    _daemon: Arc<shoephone::server::Daemon>,
+    _daemon: Running,
 }
 
 fn agent() -> ureq::Agent {
