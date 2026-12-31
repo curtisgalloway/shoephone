@@ -7,7 +7,8 @@
 mod common;
 
 use shoephone::access::{ROUTES, Who};
-use shoephone::client::Client;
+use shoephone::api::TrustBody;
+use shoephone::client::{Client, Error};
 use ssh_key::PrivateKey;
 
 fn worker() -> String {
@@ -175,5 +176,31 @@ fn a_short_admin_token_configures_nothing() {
         assert_eq!(status, 503, "{path}: {body}");
         assert!(body.contains("not_configured"), "{path}: {body}");
         assert!(!body.contains("ADMIN_TOKEN"), "{body}");
+    }
+}
+
+/// Over what the Worker reads of a body, the CLI is still told why: the
+/// reply comes from the outer Worker while the body is on its way.
+#[test]
+#[ignore = "run by scripts/test-worker.sh"]
+fn the_release_worker_names_its_limit_to_an_archive_far_over_it() {
+    let key = std::env::var("SHOEPHONE_TEST_CALLER_KEY").unwrap();
+    let key = PrivateKey::read_openssh_file(key.as_ref()).unwrap();
+    let client = Client::new(&worker()).signed_by("laptop", key);
+    for mib in [6, 16] {
+        let refused = client.trust(&TrustBody {
+            project: "web".into(),
+            archive: "A".repeat((mib << 20) / 3 * 4),
+            requester: "a test".into(),
+            reason: "a test".into(),
+            context: None,
+        });
+        match refused {
+            Err(Error::Daemon { http, reply }) => {
+                assert_eq!((http, reply.code.as_str()), (413, "archive_too_large"));
+                assert!(reply.error.contains("4 MiB"), "{}", reply.error);
+            }
+            other => panic!("{mib} MiB: {other:?}"),
+        }
     }
 }

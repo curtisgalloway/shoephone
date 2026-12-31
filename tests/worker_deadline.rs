@@ -50,7 +50,16 @@ async fn an_idle_daemon_has_no_deadline_and_a_request_brings_one() {
     };
     let host = Arc::new(Moved::default());
     let storage = Box::new(FileStorage::new(&dir));
-    let daemon = Arc::new(Daemon::new(config, secrets, storage, host.clone()).unwrap());
+    let daemon = Arc::new(
+        Daemon::new(
+            config,
+            secrets,
+            storage,
+            host.clone(),
+            shoephone::access::Limits::default(),
+        )
+        .unwrap(),
+    );
     assert_eq!(daemon.next_deadline(), None);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -105,7 +114,16 @@ async fn a_job_brings_a_deadline_too() {
     };
     let storage = Box::new(FileStorage::new(&dir));
     let host = Arc::new(Moved::default());
-    let daemon = Arc::new(Daemon::new(config, secrets, storage, host.clone()).unwrap());
+    let daemon = Arc::new(
+        Daemon::new(
+            config,
+            secrets,
+            storage,
+            host.clone(),
+            shoephone::access::Limits::default(),
+        )
+        .unwrap(),
+    );
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -192,7 +210,13 @@ impl Still {
             apns_key: self.config.apns.is_some().then(|| P8.to_owned()),
         };
         let storage = Box::new(FileStorage::new(&self.dir));
-        let daemon = Daemon::new(self.config.clone(), secrets, storage, self.host.clone());
+        let daemon = Daemon::new(
+            self.config.clone(),
+            secrets,
+            storage,
+            self.host.clone(),
+            shoephone::access::Limits::default(),
+        );
         let daemon = Arc::new(daemon.unwrap());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());

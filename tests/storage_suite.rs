@@ -51,7 +51,16 @@ mod storage_suite {
             failing: failing.clone(),
         });
         let host = Arc::new(NativeHost::new(&config).unwrap());
-        let daemon = Arc::new(Daemon::new(config, secrets, storage, host).unwrap());
+        let daemon = Arc::new(
+            Daemon::new(
+                config,
+                secrets,
+                storage,
+                host,
+                shoephone::access::Limits::default(),
+            )
+            .unwrap(),
+        );
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let base = runtime.block_on(serve(daemon));
@@ -205,7 +214,16 @@ fn faulty_daemon(
         failing: failing.clone(),
     });
     let host = Arc::new(NativeHost::new(&config).unwrap());
-    let daemon = Arc::new(Daemon::new(config, secrets, storage, host).unwrap());
+    let daemon = Arc::new(
+        Daemon::new(
+            config,
+            secrets,
+            storage,
+            host,
+            shoephone::access::Limits::default(),
+        )
+        .unwrap(),
+    );
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let listener = runtime
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
@@ -602,6 +620,7 @@ fn files_written_by_the_last_release_load() {
         secrets,
         Box::new(files.clone()),
         Arc::new(Then(log.clone())),
+        shoephone::access::Limits::default(),
     )
     .unwrap();
     assert_eq!(
@@ -704,7 +723,16 @@ fn enroll_with(name: &str, break_it: impl FnOnce(&Failing)) -> (u16, Found) {
         failing: failing.clone(),
     });
     let host = Arc::new(Recording::default());
-    let daemon = Arc::new(Daemon::new(config, secrets, storage, host.clone()).unwrap());
+    let daemon = Arc::new(
+        Daemon::new(
+            config,
+            secrets,
+            storage,
+            host.clone(),
+            shoephone::access::Limits::default(),
+        )
+        .unwrap(),
+    );
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let listener = runtime
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
@@ -894,7 +922,14 @@ fn recording_daemon(dir: &Path, storage: Box<dyn Storage>) -> (Daemon, Arc<Recor
         apns_key: None,
     };
     let host = Arc::new(Recording::default());
-    let daemon = Daemon::new(config, secrets, storage, host.clone()).unwrap();
+    let daemon = Daemon::new(
+        config,
+        secrets,
+        storage,
+        host.clone(),
+        shoephone::access::Limits::default(),
+    )
+    .unwrap();
     (daemon, host)
 }
 
@@ -1071,7 +1106,14 @@ fn an_alert_stays_queued_until_the_sender_has_it() {
         sent: Mutex::new(0),
     });
     let storage = Box::new(FileStorage::new(&dir));
-    let daemon = Daemon::new(config, secrets, storage, host.clone()).unwrap();
+    let daemon = Daemon::new(
+        config,
+        secrets,
+        storage,
+        host.clone(),
+        shoephone::access::Limits::default(),
+    )
+    .unwrap();
     FileStorage::new(&dir)
         .queue_announcement(Announcement::DeviceRemoved)
         .unwrap();

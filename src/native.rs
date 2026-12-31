@@ -6,6 +6,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::access::Limits;
 use crate::ca;
 use crate::config::{AccessConfig, Config, Error};
 use crate::file_storage::FileStorage;
@@ -50,7 +51,7 @@ pub fn daemon(config: Config) -> Result<Daemon, String> {
     let secrets = secrets(&config)?;
     let storage = Box::new(FileStorage::new(&config.state_dir));
     let host = Arc::new(NativeHost::new(&config)?);
-    Daemon::new(config, secrets, storage, host)
+    Daemon::new(config, secrets, storage, host, Limits::default())
 }
 
 fn secrets(config: &Config) -> Result<Secrets, String> {

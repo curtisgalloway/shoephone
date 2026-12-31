@@ -255,7 +255,14 @@ async fn a_wrong_clock_is_named() {
         apns_key: None,
     };
     let storage = Box::new(FileStorage::new(&config.state_dir));
-    let daemon = Daemon::new(config, secrets, storage, Arc::new(Slow)).unwrap();
+    let daemon = Daemon::new(
+        config,
+        secrets,
+        storage,
+        Arc::new(Slow),
+        shoephone::access::Limits::default(),
+    )
+    .unwrap();
     let app = Arc::new(daemon).router();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());

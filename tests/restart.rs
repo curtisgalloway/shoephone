@@ -1105,7 +1105,16 @@ impl Clock {
         };
         let storage = Box::new(FileStorage::new(&config.state_dir));
         let host = Arc::new(self.clone());
-        let daemon = Arc::new(Daemon::new(config, secrets, storage, host).unwrap());
+        let daemon = Arc::new(
+            Daemon::new(
+                config,
+                secrets,
+                storage,
+                host,
+                shoephone::access::Limits::default(),
+            )
+            .unwrap(),
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let app = daemon.clone().router();

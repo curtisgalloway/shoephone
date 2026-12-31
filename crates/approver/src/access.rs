@@ -82,7 +82,63 @@ impl Identity {
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
 
 /// Request body limit for `trust`: the archive's base64 form plus JSON.
-const TRUST_BODY_LIMIT: usize = MAX_ARCHIVE_BYTES / 3 * 4 + 4 * 1024 + 4;
+const fn trust_body_limit(archive: usize) -> usize {
+    archive / 3 * 4 + 4 * 1024 + 4
+}
+
+const TRUST_BODY_LIMIT: usize = trust_body_limit(MAX_ARCHIVE_BYTES);
+
+/// What a host can take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// The largest trust archive, after base64 decoding.
+    pub max_archive_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            max_archive_bytes: MAX_ARCHIVE_BYTES,
+        }
+    }
+}
+
+impl Route {
+    /// How much of a body this route takes on a host with `limits`: the
+    /// table's `body_limit`, except where it carries an archive.
+    pub fn body_limit_under(&self, limits: &Limits) -> usize {
+        if self.path == ARCHIVE_PATH {
+            trust_body_limit(limits.max_archive_bytes)
+        } else {
+            self.body_limit
+        }
+    }
+}
+
+/// The one route that is sent an archive.
+const ARCHIVE_PATH: &str = "/api/trust";
+
+/// The refusal of an archive over the host's limit, which it names.
+pub(crate) fn archive_too_large(limits: &Limits) -> Fail {
+    let bytes = limits.max_archive_bytes;
+    let limit = if bytes.is_multiple_of(1 << 20) {
+        format!("{} MiB", bytes >> 20)
+    } else {
+        format!("{bytes} bytes")
+    };
+    Fail::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "archive_too_large",
+        format!("the archive is too large: the limit is {limit}"),
+    )
+}
+
+/// What stands for the server's plain reply to a body over its limit, where
+/// the host's limit is one a repository may well be over.
+fn over_body_limit(route: &Route, limits: &Limits) -> Option<Response> {
+    (route.path == ARCHIVE_PATH && *limits != Limits::default())
+        .then(|| archive_too_large(limits).into_response())
+}
 
 /// Request body limit for `apply`: a manifest of 64 KiB can double in size
 /// once JSON-escaped, so leave room for that and the other fields.
@@ -349,7 +405,12 @@ fn sends_credentials(headers: &HeaderMap) -> bool {
 /// reply the router gives with sign-in on, and this must only be used with
 /// sign-in on. `None` passes the request on; nothing is verified here and
 /// nothing is added to the request.
-pub fn turned_away(method: &Method, path: &str, headers: &HeaderMap) -> Option<Response> {
+pub fn turned_away(
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    limits: &Limits,
+) -> Option<Response> {
     let mut routes = ROUTES.iter().filter(|r| serves(r.path, path)).peekable();
     if routes.peek().is_none() {
         return Some(StatusCode::NOT_FOUND.into_response());
@@ -382,8 +443,11 @@ pub fn turned_away(method: &Method, path: &str, headers: &HeaderMap) -> Option<R
         .and_then(|v| v.parse::<u64>().ok());
     if route.method == Method::POST
         && !route.path.starts_with(SIGNIN_PATHS)
-        && declared.is_some_and(|n| n > route.body_limit as u64)
+        && declared.is_some_and(|n| n > route.body_limit_under(limits) as u64)
     {
+        if let Some(reply) = over_body_limit(route, limits) {
+            return Some(reply);
+        }
         // As axum words it when the limit is met while reading.
         return Some(
             (
@@ -472,7 +536,12 @@ async fn identify(
     let (body, signed) = if route.method == Method::POST {
         let bytes = Bytes::from_request(Request::from_parts(parts.clone(), body), &())
             .await
-            .map_err(IntoResponse::into_response)?;
+            .map_err(|rejected| {
+                let ours = (rejected.status() == StatusCode::PAYLOAD_TOO_LARGE)
+                    .then(|| over_body_limit(route, daemon.limits()))
+                    .flatten();
+                ours.unwrap_or_else(|| rejected.into_response())
+            })?;
         (Body::from(bytes.clone()), bytes)
     } else {
         (body, Bytes::new())

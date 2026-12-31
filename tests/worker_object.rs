@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use shoephone::api::RequestBody;
+use shoephone::ca::{UserCa, UserCaFiles as _};
 use shoephone::client::{Client, Error};
 
 use common::*;
@@ -152,7 +153,16 @@ fn slow_request(base: &str, between: impl FnOnce()) -> (u16, Value) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "run by scripts/test-worker.sh"]
 async fn a_retired_daemon_neither_writes_nor_answers() {
-    let (dir, client) = started("retired").await;
+    // The daemon that serves the second request is held, so no restart before
+    // each request: the slow one would hold up the other.
+    let dir = scratch("object-retired");
+    let ca_key = dir.join("user_ca");
+    UserCa::generate("test CA")
+        .unwrap()
+        .write_openssh_file(&ca_key)
+        .unwrap();
+    let config = test_config(&dir, &ca_key, None, &[], &[]);
+    let (client, _daemon) = start_remembering(config).await;
     let base = client.base().to_owned();
     blocking(move || {
         let (status, reply) = slow_request(&base, || {

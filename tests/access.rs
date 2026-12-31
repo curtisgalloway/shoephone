@@ -118,7 +118,14 @@ async fn run(config: &Config) -> (String, Arc<TestHost>) {
         apns_key: None,
     };
     let storage = Box::new(FileStorage::new(&config.state_dir));
-    let daemon = Daemon::new(config.clone(), secrets, storage, host.clone()).unwrap();
+    let daemon = Daemon::new(
+        config.clone(),
+        secrets,
+        storage,
+        host.clone(),
+        shoephone::access::Limits::default(),
+    )
+    .unwrap();
     let app = Arc::new(daemon).router();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

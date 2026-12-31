@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
+use shoephone_approver::access::Limits;
 use shoephone_approver::api::ErrorReply;
 #[cfg(not(feature = "test-hooks"))]
 use shoephone_approver::config::Config;
@@ -40,6 +41,12 @@ use crate::storage::{DurableStorage, Meter};
 
 /// The one object there is.
 const OBJECT: &str = "one";
+
+/// What this Worker takes of an archive: a repository's, which it holds
+/// whole in memory. P5.6 sets the number.
+const LIMITS: Limits = Limits {
+    max_archive_bytes: 4 << 20,
+};
 
 /// The binding in `wrangler.jsonc`.
 const BINDING: &str = "SHOEPHONE";
@@ -110,7 +117,7 @@ pub async fn main(request: Request, env: Env, _context: Context) -> Result<Respo
     if admin::verb(&request.path()).is_some() {
         return forward(&env, OBJECT, request).await;
     }
-    match shoephone_approver::access::turned_away(&method, &request.path(), &headers) {
+    match shoephone_approver::access::turned_away(&method, &request.path(), &headers, &LIMITS) {
         Some(reply) => reply.try_into(),
         None => forward(&env, OBJECT, request).await,
     }
@@ -272,7 +279,8 @@ impl Shoephone {
             .atomic(&mut || {
                 let (config, secrets, kept, host) =
                     input.take().ok_or("the storage ran a call twice")?;
-                let daemon = Daemon::new(config, secrets, kept, host).map_err(|e| e.to_string())?;
+                let daemon =
+                    Daemon::new(config, secrets, kept, host, LIMITS).map_err(|e| e.to_string())?;
                 made = Some(Arc::new(daemon));
                 Ok(())
             })

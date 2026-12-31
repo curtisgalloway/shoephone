@@ -71,7 +71,16 @@ fn daemon(config: &Config, host: &Arc<TestHost>) -> Arc<Daemon> {
         apns_key: config.apns.is_some().then(|| P8.to_owned()),
     };
     let storage = Box::new(FileStorage::new(&config.state_dir));
-    Arc::new(Daemon::new(config.clone(), secrets, storage, host.clone()).unwrap())
+    Arc::new(
+        Daemon::new(
+            config.clone(),
+            secrets,
+            storage,
+            host.clone(),
+            shoephone::access::Limits::default(),
+        )
+        .unwrap(),
+    )
 }
 
 fn build(config: &Config, host: &Arc<TestHost>) -> axum::Router {
@@ -1463,8 +1472,14 @@ fn a_seal_key_that_cannot_be_replaced_stops_the_start() {
         apns_key: None,
     };
     let storage = Box::new(FileStorage::new(&s.dir));
-    let why = Daemon::new(s.config.clone(), secrets, storage, s.host.clone())
-        .err()
-        .expect("no start");
+    let why = Daemon::new(
+        s.config.clone(),
+        secrets,
+        storage,
+        s.host.clone(),
+        shoephone::access::Limits::default(),
+    )
+    .err()
+    .expect("no start");
     assert!(why.contains("does not start"), "{why}");
 }

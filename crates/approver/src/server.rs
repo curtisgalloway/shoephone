@@ -45,7 +45,9 @@ use serde_json::Value;
 use webauthn_rs::prelude::*;
 
 use crate::VERSION;
-use crate::access::{Identity, ROUTES, Route, SIGNIN_PATHS, Signs, sign_in};
+use crate::access::{
+    Identity, Limits, ROUTES, Route, SIGNIN_PATHS, Signs, archive_too_large, sign_in,
+};
 use crate::api::*;
 use crate::attest::{AttestEvent, AttestScope, AttestState, Attests, AttestsSnapshot};
 use crate::ca::{self, UserCa};
@@ -92,6 +94,7 @@ pub struct Daemon {
     /// which is sign-in off.
     caller_keys: Option<Verifier>,
     /// What seals a sign-in in progress; there when the page can sign in.
+    limits: Limits,
     seal: Option<SealKey>,
     /// Set once the announcement queue has failed to load and that is
     /// logged, so that the timer does not log it on every tick.
@@ -602,6 +605,7 @@ impl Daemon {
         secrets: Secrets,
         storage: Box<dyn Storage>,
         host: Arc<dyn Host>,
+        limits: Limits,
     ) -> Result<Self, String> {
         let ca = UserCa::from_openssh(secrets.ca_key.as_bytes()).map_err(|e| e.to_string())?;
         let origin = Url::parse(&config.rp_origin).map_err(|e| format!("rp_origin: {e}"))?;
@@ -750,6 +754,7 @@ impl Daemon {
             apns,
             runner_keys,
             caller_keys,
+            limits,
             seal,
             queue_error_logged: AtomicBool::new(false),
             announced: Mutex::default(),
@@ -1772,6 +1777,10 @@ impl Daemon {
         }
     }
 
+    pub(crate) fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
     /// The router, one route for each entry of [`ROUTES`].
     pub fn router(self: Arc<Self>) -> Router {
         let mut router = Router::new();
@@ -1785,7 +1794,8 @@ impl Daemon {
             let mut routed = handler(route).route_layer(checked);
             // Outside the sign-in, so that it reads under the same limit.
             if route.method == Method::POST {
-                routed = routed.route_layer(DefaultBodyLimit::max(route.body_limit));
+                let limit = route.body_limit_under(&self.limits);
+                routed = routed.route_layer(DefaultBodyLimit::max(limit));
             }
             router = router.route(route.path, routed);
         }
@@ -2813,14 +2823,15 @@ async fn trust(
 ) -> Reply<JobReply> {
     precheck_job(&d, &body.project)?;
     // Bound the work before doing any of it: base64 grows data by 4/3.
-    if body.archive.len() > MAX_ARCHIVE_BYTES.div_ceil(3) * 4 {
-        return Err(too_large("archive_too_large", "the archive"));
+    let most = d.limits.max_archive_bytes;
+    if body.archive.len() > most.div_ceil(3) * 4 {
+        return Err(archive_too_large(&d.limits));
     }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(body.archive.as_bytes())
         .map_err(|e| Fail::new(StatusCode::BAD_REQUEST, "bad_archive", e.to_string()))?;
-    if bytes.len() > MAX_ARCHIVE_BYTES {
-        return Err(too_large("archive_too_large", "the archive"));
+    if bytes.len() > most {
+        return Err(archive_too_large(&d.limits));
     }
     let digest = sha256(&bytes);
     let (job, expires) = file_job(

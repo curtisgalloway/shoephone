@@ -92,8 +92,10 @@ async fn oversized_archive_is_413() {
     let (client, _d) = start_projects(&dir, &[("net", "r1")]).await;
     let client = Arc::new(client);
 
+    // The Worker takes less of an archive than the normal program.
+    let most = if on_worker() { 4 } else { 16 } * 1024 * 1024;
     let c = client.clone();
-    let body = trust_body("net", &vec![0u8; 16 * 1024 * 1024 + 1]);
+    let body = trust_body("net", &vec![0u8; most + 1]);
     let err = blocking(move || c.trust(&body)).await.unwrap_err();
     assert_eq!(code(&err).0, 413, "{err}");
 
@@ -109,7 +111,7 @@ async fn oversized_archive_is_413() {
     assert_eq!(code(&err).0, 413, "{err}");
 
     let c = client.clone();
-    let body = trust_body("net", &vec![0u8; 16 * 1024 * 1024]);
+    let body = trust_body("net", &vec![0u8; most]);
     blocking(move || c.trust(&body)).await.unwrap();
 }
 
