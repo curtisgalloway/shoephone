@@ -303,6 +303,7 @@ impl Storage for Faulty {
         self.inner.append_ledger(entries)
     }
     fn read_ledger(&self, before: Option<u64>, limit: usize) -> Result<Vec<LedgerEntry>, String> {
+        self.failing.take("read_ledger")?;
         self.inner.read_ledger(before, limit)
     }
     fn ledger_facts(&self, ids: &BTreeSet<u64>) -> Result<LedgerFacts, String> {
@@ -1133,4 +1134,68 @@ fn an_alert_stays_queued_until_the_sender_has_it() {
     assert_eq!(*host.sent.lock().unwrap(), 1);
     let waiting = FileStorage::new(&dir).load_announcements().unwrap();
     assert!(waiting.is_empty());
+}
+
+/// A ledger only grows, and a Worker reads all it reads within one call: a
+/// start asks about the ids it needs and reads none of the rest.
+#[test]
+fn a_start_does_not_read_the_whole_ledger() {
+    let line = |kind: &str, host: &str, id: u64| LedgerEntry {
+        seq: None,
+        at: 1,
+        kind: kind.into(),
+        host: host.into(),
+        id: Some(id),
+        serial: None,
+        until: None,
+        reason: None,
+        context: None,
+        category: None,
+        caller: None,
+    };
+    let record = |project: &str, job: u64| TrustRecord {
+        project: project.into(),
+        digest: "d".repeat(64),
+        schema: "s".repeat(64),
+        job,
+        at: 1,
+    };
+    // With no trust record, and with one the ledger shows beside three it
+    // does not: another project's line, another kind, another job.
+    let shown = record("web", 7);
+    let not_shown = [record("db", 7), record("web", 8), record("web", 9)];
+    for (name, records) in [
+        ("none", vec![]),
+        ("some", [vec![shown.clone()], not_shown.to_vec()].concat()),
+    ] {
+        let dir = common::scratch(&format!("storage-start-{name}"));
+        let ca_key = dir.join("user_ca");
+        UserCa::generate("test CA")
+            .unwrap()
+            .write_openssh_file(&ca_key)
+            .unwrap();
+        let files = FileStorage::new(&dir);
+        let mut lines: Vec<_> = (100..1100).map(|id| line("killed", "web01", id)).collect();
+        lines.push(line("trusted", "web", 7));
+        lines.push(line("trust_requested", "web", 8));
+        files.append_ledger(&lines).unwrap();
+        files.save_trusted(&records).unwrap();
+        let failing = Failing::default();
+        failing.fail_next("read_ledger");
+        let config = common::test_config(&dir, &ca_key, None, &[], &[]);
+        let secrets = Secrets {
+            ca_key: std::fs::read_to_string(&ca_key).unwrap(),
+            apns_key: None,
+        };
+        let storage = Box::new(Faulty {
+            inner: Box::new(FileStorage::new(&dir)),
+            failing: failing.clone(),
+        });
+        let host = Arc::new(Recording::default());
+        let limits = shoephone::access::Limits::default();
+        Daemon::new(config, secrets, storage, host, limits).unwrap();
+        assert_eq!(failing.pending(), ["read_ledger"], "{name}");
+        let kept: Vec<_> = records.into_iter().filter(|r| *r == shown).collect();
+        assert_eq!(files.load_trusted().unwrap(), kept, "{name}");
+    }
 }

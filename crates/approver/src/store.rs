@@ -12,12 +12,13 @@
 //! so a restart is not a kill switch.
 
 use crate::host::{SystemTime, UNIX_EPOCH};
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use webauthn_rs::prelude::SecurityKey;
 
-use crate::grant::Event;
+use crate::grant::{Event, LedgerFacts};
 use crate::job::JobEvent;
 use crate::storage::Storage;
 
@@ -537,10 +538,16 @@ pub struct TrustRecord {
 /// keeping the rest, and return what was dropped. A trust that cannot be
 /// shown in the audit trail is not trusted. The daemon runs this at startup.
 pub fn reconcile_trusted(storage: &dyn Storage) -> Result<Vec<TrustRecord>, String> {
-    let ledger = storage.read_ledger(None, usize::MAX)?;
+    // Only what the records' jobs need: the ledger grows for ever, and a
+    // start must not read all of it where that costs.
+    let jobs: BTreeSet<u64> = storage.load_trusted()?.iter().map(|r| r.job).collect();
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let facts = storage.ledger_facts(&jobs)?;
     let mut dropped = Vec::new();
     storage.update_trusted(&mut |records| {
-        let (kept, gone) = reconcile(std::mem::take(records), &ledger);
+        let (kept, gone) = reconcile(std::mem::take(records), &facts);
         *records = kept;
         dropped = gone;
         Ok(())
@@ -552,13 +559,11 @@ pub fn reconcile_trusted(storage: &dyn Storage) -> Result<Vec<TrustRecord>, Stri
 /// project and job, and those without.
 fn reconcile(
     records: Vec<TrustRecord>,
-    ledger: &[LedgerEntry],
+    facts: &LedgerFacts,
 ) -> (Vec<TrustRecord>, Vec<TrustRecord>) {
-    records.into_iter().partition(|r| {
-        ledger
-            .iter()
-            .any(|e| e.kind == "trusted" && e.host == r.project && e.id == Some(r.job))
-    })
+    records
+        .into_iter()
+        .partition(|r| facts.trusted.contains(&(r.job, r.project.clone())))
 }
 
 pub fn unix(t: SystemTime) -> u64 {
@@ -626,7 +631,11 @@ mod tests {
             entry("trusted", "web", 7),
             entry("trust_requested", "db", 8),
         ];
-        let (kept, dropped) = reconcile(vec![with.clone(), without.clone()], &ledger);
+        let mut facts = LedgerFacts::default();
+        for line in &ledger {
+            facts.record(line);
+        }
+        let (kept, dropped) = reconcile(vec![with.clone(), without.clone()], &facts);
         assert_eq!(kept, vec![with]);
         assert_eq!(dropped, vec![without]);
     }
