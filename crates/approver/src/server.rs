@@ -2349,6 +2349,22 @@ fn bind_algorithms(
     Ok((ccr, reg))
 }
 
+/// Take the credential protection extension out of what a new security key
+/// is asked for.
+///
+/// `webauthn-rs` asks for `userVerificationRequired` protection while asking
+/// for user verification only as `preferred`, and Chromium refuses that pair
+/// (`NotSupportedError`), so no key could enroll on the web page. `preferred`
+/// stays: `required` would shut out keys without a PIN. Nothing relied on is
+/// lost: the library refuses an approval without user verification from a key
+/// that verified its holder when it enrolled.
+fn without_cred_protect(mut ccr: CreationChallengeResponse) -> CreationChallengeResponse {
+    if let Some(extensions) = ccr.public_key.extensions.as_mut() {
+        extensions.cred_protect = None;
+    }
+    ccr
+}
+
 /// Times out whatever waits past its limit in the shared gate, jobs and
 /// attest requests alike (an SSH request is settled by `Grants` itself).
 /// Every handler that asks the gate for a place, or shows what holds it,
@@ -3629,7 +3645,7 @@ async fn enroll_start(
             reg,
             started: now,
         });
-        Ok(Json(challenge))
+        Ok(Json(without_cred_protect(challenge)))
     })?
 }
 

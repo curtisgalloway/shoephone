@@ -704,7 +704,7 @@ fn request(opts: &Opts, host: &str) -> Status {
         in_minutes(reply.ends_at)
     );
     eprintln!(
-        "shoephone: match code {}  <- the person compares this with their phone",
+        "shoephone: match code {}  <- the person compares this with what their phone or the web page shows",
         printable(&reply.match_code)
     );
     if !opts.json {
@@ -1233,7 +1233,7 @@ fn apply(opts: &Opts, project: &str) -> Status {
 /// Poll a filed job until it is done, then report and map the outcome.
 fn wait_for_job(opts: &Opts, client: &Client, reply: &JobReply, kind: &str) -> Status {
     eprintln!(
-        "shoephone: match code {}  <- the person compares this with their phone",
+        "shoephone: match code {}  <- the person compares this with what their phone or the web page shows",
         printable(&reply.match_code)
     );
     if !opts.json {
@@ -1269,13 +1269,17 @@ fn wait_for_job(opts: &Opts, client: &Client, reply: &JobReply, kind: &str) -> S
                 if job.state == "waiting" && !hinted {
                     hinted = true;
                     if kind == "trust" {
-                        eprintln!("shoephone: approve on your phone: trust this code");
+                        eprintln!(
+                            "shoephone: approve in the phone app or on the web page: trust this code"
+                        );
                     } else if kind == "recipe" {
                         eprintln!(
-                            "shoephone: approve this command on your phone; it shows the recipe's name and its exact arguments"
+                            "shoephone: approve this command in the phone app or on the web page; both show the recipe's name and its exact arguments"
                         );
                     } else {
-                        eprintln!("shoephone: approve this apply on your phone");
+                        eprintln!(
+                            "shoephone: approve this apply in the phone app or on the web page"
+                        );
                     }
                 }
             }
