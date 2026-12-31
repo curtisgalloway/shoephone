@@ -314,8 +314,15 @@ async fn held(name: &str) -> (PathBuf, Client) {
     (dir, client)
 }
 
+/// Refuse every read of the document `name` until the fault is taken back.
 fn refuse_reads(dir: &Path, name: &str) {
     fault(dir, json!({ "table": "docs", "name": name, "read": true }));
+}
+
+/// Refuse the next read of the document `name`, and nothing after it.
+fn refuse_one_read(dir: &Path, name: &str) {
+    let read = json!({ "table": "docs", "name": name, "read": true, "once": true });
+    fault(dir, read);
 }
 
 fn doc(dir: &Path, name: &str) -> Option<String> {
@@ -356,7 +363,7 @@ async fn a_refused_read_undoes_the_whole_call() {
         window(&base, &client);
         let saved = saved_state(&dir).expect("a window is saved");
         // Saving reads what is there, to leave what has not changed.
-        refuse_reads(&dir, "state");
+        refuse_one_read(&dir, "state");
         assert_eq!(code(client.kill("web01")), "storage_failed");
         fault(&dir, Value::Null);
         assert_eq!(saved_state(&dir), Some(saved));
@@ -377,7 +384,7 @@ async fn a_refused_read_at_the_start_fails_the_start() {
         window(&base, &client);
         let saved = saved_state(&dir).expect("a window is saved");
         assert_eq!(hook(&dir, "POST", "retire", None).0, 200);
-        refuse_reads(&dir, "state");
+        refuse_one_read(&dir, "state");
         assert_eq!(code(client.status()), "storage_failed");
         fault(&dir, Value::Null);
         assert_eq!(saved_state(&dir), Some(saved));

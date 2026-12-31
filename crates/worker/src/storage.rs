@@ -85,6 +85,10 @@ pub struct Fault {
     pub name: Option<String>,
     #[serde(default)]
     pub read: bool,
+    /// Refuse the first such statement only, so that what comes after it
+    /// would be kept if nothing undid the call.
+    #[serde(default)]
+    pub once: bool,
     /// Panic rather than answer with an error.
     #[serde(default)]
     pub panic: bool,
@@ -131,7 +135,7 @@ impl Meter {
 
     #[cfg(feature = "test-hooks")]
     fn fault(&self, query: &str, bound: &[Value]) -> Result<(), String> {
-        let fault = self.0.fault.borrow();
+        let mut fault = self.0.fault.borrow_mut();
         let Some(f) = fault.as_ref() else {
             return Ok(());
         };
@@ -143,6 +147,9 @@ impl Meter {
         });
         if table && named && query.starts_with("SELECT") == f.read {
             assert!(!f.panic, "a test made this statement panic");
+            if f.once {
+                *fault = None;
+            }
             return Err("a test made this statement fail".to_owned());
         }
         Ok(())
