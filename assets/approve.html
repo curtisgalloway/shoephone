@@ -319,6 +319,9 @@ $('signinbtn').onclick = async () => {
 const MISMATCH = "the daemon's challenge does not match the request on screen";
 const OBLIGATION = 'For every manifest the schema accepts, protected credentials may reach only their provider authentication and the approved destinations, and nothing the agent can see (results, addresses, which actions run) may reveal them.';
 const ACTIONS = ['create', 'update', 'replace', 'delete'];
+// What no address may hold: the daemon's `scope::clean`, and no more, or an
+// address it filed could never be approved.
+const BAD_ADDRESS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
 // Two rules for the characters shown as escapes, both written as escapes so
 // the source holds no invisible character. Either way a literal backslash is
 // shown as two, so no text can pass for an escape.
@@ -335,12 +338,12 @@ const UNSEEN_OR_BACKSLASH = new RegExp(String.raw`\\|` + UNSEEN.source, 'gu');
 // Everything outside printable ASCII, U+0020 to U+007E: the rule for what
 // belongs to a trust or an apply (the diff, variables, addresses, warnings,
 // names) and for an attest statement, where a look-alike letter must not pass
-// either. A multi-line block keeps tab and newline.
+// either. A multi-line block has its own rule, in visibleDiff.
 const NOT_ASCII = String.raw`[^\x20-\x7e]`;
-const NOT_ASCII_IN_BLOCK = String.raw`[^\x20-\x7e\t\n]`;
 const WIDE = new RegExp(String.raw`\\|` + NOT_ASCII, 'gu');
-const WIDE_KEEP_LINES = new RegExp(String.raw`\\|` + NOT_ASCII_IN_BLOCK, 'gu');
-const BLOCK_BACKSLASHES = new RegExp(String.raw`\\+(?=[uU]|` + NOT_ASCII_IN_BLOCK + ')', 'gu');
+// In a line of a block: the runs of backslashes that are doubled, and what is
+// escaped.
+const BLOCK_ESCAPES = /\\+(?=[uU]|[^\x20-\x7e])|[^\x20-\x7e]/gu;
 const SLUG = /^[A-Za-z0-9._-]{1,64}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
 
@@ -374,18 +377,27 @@ function escapeAll(text, set, keepBackslash) {
 }
 // Prose, under the UNSEEN rule.
 function visible(text) { return escapeAll(text, UNSEEN_OR_BACKSLASH); }
-// Under the printable ASCII rule. keepLines leaves newline and tab alone.
-function ascii(text, keepLines, keepBackslash) {
-  return escapeAll(text, keepLines ? WIDE_KEEP_LINES : WIDE, keepBackslash);
-}
+// Under the printable ASCII rule.
+function ascii(text, keepBackslash) { return escapeAll(text, WIDE, keepBackslash); }
 
 // For a multi-line code block: backslashes are shown as written, so \n and
 // \" in source read as typed, except a run of them right before a u, a U, or
 // a character this page escapes. That run is doubled, so typed text can never
 // pass for one of the page's own \u escapes: before an escape the count of
 // backslashes is odd, before a typed u it is even.
+//
+// A tab is kept where it is indentation: every character before it on its
+// line, after the first (the diff's marker), is a space or a tab. Anywhere
+// else it can be drawn with no width, so it is escaped.
 function visibleDiff(text) {
-  return ascii(String(text).replace(BLOCK_BACKSLASHES, m => m + m), true, true);
+  return String(text).split('\n').map(line => {
+    const indent = line.match(/^.?[ \t]*/su)[0].length;
+    const kept = at => line[at] === '\t' && at < indent;
+    return line.replace(BLOCK_ESCAPES, (m, at) => {
+      if (m[0] === '\\') return kept(at + m.length) ? m : m + m;
+      return kept(at) ? m : uEscape(m);
+    });
+  }).join('\n');
 }
 
 async function sha256Hex(text) {
@@ -484,7 +496,7 @@ function parseAddressText(text) {
     const i = line.indexOf(' ');
     if (i < 0) return null;
     const action = line.slice(0, i), address = line.slice(i + 1);
-    if (!ACTIONS.includes(action) || address === '' || UNSEEN.test(address)) return null;
+    if (!ACTIONS.includes(action) || address === '' || BAD_ADDRESS.test(address)) return null;
     out.push({action, address});
   }
   return out;
@@ -763,7 +775,7 @@ function renderTrust(j) {
 // backslash, while JSON values keep theirs (they are JSON escapes already).
 function variableRows(v) {
   const k = x => ascii(x.key);
-  const j = t => ascii(t, false, true);
+  const j = t => ascii(t, true);
   const rows = [];
   for (const x of v.added) rows.push('+ ' + k(x) + ' = ' + j(x.new));
   for (const x of v.removed) rows.push('- ' + k(x) + ' (was ' + j(x.old) + ')');

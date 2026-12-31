@@ -187,7 +187,7 @@ const withChallenge = async (job, bytes) => {
   assert.equal(parseAddressText('create a' + bidi + 'b\n'), null);
   assert.equal(parseAddressText('create a' + c1 + 'b\n'), null);
   assert.equal(visible('a' + bidi + 'b' + c1 + String.fromCharCode(0x2028)), 'a\\u202eb\\u0085\\u2028');
-  assert.equal(ascii('x\ny', true), 'x\ny');
+  assert.equal(visibleDiff('x\ny'), 'x\ny');
   assert.equal(visible('x\ny'), 'x\\u000ay');
 
   const big = variableDiff('{"a":9007199254740992}', '{"a":9007199254740993}');
@@ -223,7 +223,7 @@ const withChallenge = async (job, bytes) => {
 
   const bs = String.fromCharCode(92);
   assert.equal(visible(bs + 'u202e'), bs + bs + 'u202e', 'a literal backslash is escaped');
-  assert.equal(ascii(bs + 'u202e', false, true), bs + 'u202e');
+  assert.equal(ascii(bs + 'u202e', true), bs + 'u202e');
   const hidden = [0x61c, 0x200b, 0x2060, 0xfeff, 0xad].map(c => String.fromCharCode(c)).join('') + String.fromCodePoint(0xe0001, 0xe007f);
   assert.equal(visible(hidden), bs + 'u061c' + bs + 'u200b' + bs + 'u2060' + bs + 'ufeff' + bs + 'u00ad' + bs + 'u{e0001}' + bs + 'u{e007f}');
   const rows = variableRows(variableDiff('{"k":"a' + bs + bs + 'b"}', '{"k' + bs + 'u202e":"v' + bs + '"q"}'.replace(bs + '"', bs + '"')));
@@ -760,6 +760,7 @@ fn rust_side() -> String {
         .collect();
     let mut ranges: Vec<(u32, u32)> = Vec::new();
     let mut plain = Vec::new();
+    let mut unclean: Vec<(u32, u32)> = Vec::new();
     for cp in 0..=0x10ffff_u32 {
         let Some(c) = char::from_u32(cp) else {
             continue;
@@ -770,6 +771,12 @@ fn rust_side() -> String {
             match ranges.last_mut() {
                 Some((_, end)) if *end + 1 == cp => *end = cp,
                 _ => ranges.push((cp, cp)),
+            }
+        }
+        if !shoephone::scope::clean(&c.to_string()) {
+            match unclean.last_mut() {
+                Some((_, end)) if *end + 1 == cp => *end = cp,
+                _ => unclean.push((cp, cp)),
             }
         }
         if plain_ascii(&c.to_string(), 4) {
@@ -814,7 +821,7 @@ fn rust_side() -> String {
     .map(|text| serde_json::json!({ "text": text, "ok": shoephone::text::subject(text) }))
     .collect();
     serde_json::json!({
-        "args": args, "unseen": ranges, "plain": plain, "commits": commits, "subjects": subjects
+        "args": args, "unseen": ranges, "unclean": unclean, "plain": plain, "commits": commits, "subjects": subjects
     })
     .to_string()
 }
@@ -887,7 +894,7 @@ const sha = async s => {
     if ((visible(ch) !== ch) !== (u || ch === bs)) assert.fail('visible differs at U+' + cp.toString(16));
     const wide = cp < 0x20 || cp > 0x7e || ch === bs;
     if ((ascii(ch) !== ch) !== wide) assert.fail('ascii differs at U+' + cp.toString(16));
-    if ((ascii(ch, true) !== ch) !== (wide && ch !== '\t' && ch !== '\n')) assert.fail('ascii block differs at U+' + cp.toString(16));
+    if ((visibleDiff(ch) !== ch) !== (wide && ch !== bs && ch !== '\t' && ch !== '\n')) assert.fail('block differs at U+' + cp.toString(16));
   }
   assert.ok(earlier > 150, String(earlier));
 
@@ -918,6 +925,20 @@ const sha = async s => {
   // A diff that was typed to look like the escape is another text on screen.
   assert.notEqual(visibleDiff('office' + vs), visibleDiff('office' + bs + 'ufe0f'));
 
+  // A tab is kept in a line's indentation, after the diff's marker, and
+  // nowhere else: far along a line it is drawn with no width.
+  const tab = String.fromCharCode(9), nine = bs + 'u0009';
+  for (const kept of ['+' + tab + tab + 'x = 1', '+  ' + tab + 'x', tab + 'x', tab + tab + 'x']) {
+    assert.equal(visibleDiff(kept), kept, JSON.stringify(kept));
+  }
+  assert.equal(visibleDiff('+x' + tab + '= 1'), '+x' + nine + '= 1');
+  assert.equal(visibleDiff('+ a = "office' + tab + '"'), '+ a = "office' + nine + '"');
+  assert.equal(visibleDiff('+"' + bs + tab + '"'), '+"' + bs + bs + nine + '"');
+  assert.equal(visibleDiff('+x' + tab + '\n+' + tab + 'y'), '+x' + nine + '\n+' + tab + 'y');
+  // JSON text keeps the backslashes it has.
+  assert.deepEqual(variableRows({added: [{key: 'k', new: JSON.stringify('a' + tab + 'b')}], removed: [], changed: []}),
+    ['+ k = "a' + bs + 'tb"']);
+
   // An apply: keys, values, addresses and the digests shown whole.
   const manifest = '{"n' + cyr + 'me":"office' + vs + '"}';
   const address = 'aws_x.y["pr' + cyr + 'd"]';
@@ -938,11 +959,22 @@ const sha = async s => {
   }
   showJob(null);
 
-  // An address refuses what the unseen set names; a look-alike is shown.
-  for (const cp of [0xa0, 0xad, 0x34f, 0x180b, 0x200b, 0x2060, 0x3164, 0xfe0f, 0xfeff, 0xffa0, 0xe0001]) {
-    assert.equal(parseAddressText('create a' + String.fromCodePoint(cp) + 'b\n'), null, cp.toString(16));
+  // An address is refused for exactly what the daemon's scope::clean refuses,
+  // so one it filed can be approved; whatever else it holds is shown escaped.
+  let ui = 0, refused = 0;
+  for (let cp = 0; cp <= 0x10ffff; cp += 1) {
+    if (cp >= 0xd800 && cp <= 0xdfff || cp === 0x0a) continue;
+    while (ui < R.unclean.length && R.unclean[ui][1] < cp) ui += 1;
+    const unclean = ui < R.unclean.length && R.unclean[ui][0] <= cp;
+    if (unclean) refused += 1;
+    const read = parseAddressText('create a' + String.fromCodePoint(cp) + 'b\n');
+    if ((read === null) !== unclean) assert.fail('address differs at U+' + cp.toString(16));
   }
-  assert.deepEqual(parseAddressText('create a["x y' + cyr + '"]\n'), [{action: 'create', address: 'a["x y' + cyr + '"]'}]);
+  assert.ok(refused > 70, String(refused));
+  const odd = 'a["x' + String.fromCharCode(0xa0) + vs + '"]';
+  const filed = rendered(renderApply, {...apply, display: {...apply.display, address_text: 'delete ' + odd + '\n'}});
+  assert.ok(filed.includes('delete a["x' + bs + 'u00a0' + bs + 'ufe0f"]'), filed);
+  printableOnly(filed);
 
   // Injective: no two texts are shown alike. Every run of up to five of
   // these pieces, which hold characters, their own escapes, and what an
