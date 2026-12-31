@@ -11,6 +11,7 @@ use std::time::Duration;
 use shoephone::ca::UserCaFiles as _;
 use shoephone::client::Client;
 use shoephone::exit::Status;
+use shoephone::runner::client::RunnerClient;
 use shoephone::session::Session;
 
 fn scratch(name: &str) -> PathBuf {
@@ -1643,4 +1644,68 @@ fn a_refusal_and_a_match_code_from_the_daemon_cannot_move_the_cursor() {
         assert!(!stdout.contains(raw) && !err.contains(raw), "{err}");
     }
     assert_no_value(&out);
+}
+
+/// A server that records every request line and answers each with `reply`.
+fn answering(reply: String) -> (String, Arc<Mutex<Vec<String>>>) {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for sock in listener.incoming() {
+            let mut sock = sock.unwrap();
+            let mut buf = [0u8; 8192];
+            let n = sock.read(&mut buf).unwrap();
+            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+            log.lock()
+                .unwrap()
+                .push(head.lines().next().unwrap_or_default().to_owned());
+            let _ = sock.write_all(reply.as_bytes());
+        }
+    });
+    (base, seen)
+}
+
+/// Neither client goes where a daemon sends it (final security review, F4):
+/// a redirect is an error that names the status and no more of the address
+/// than its scheme and host.
+#[test]
+fn neither_client_follows_a_redirect() {
+    let (elsewhere, followed) =
+        answering("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_owned());
+    let port = elsewhere.rsplit(':').next().unwrap().to_owned();
+    for status in [301, 302, 303, 307, 308] {
+        let location = format!("http://user:pw@127.0.0.1:{port}/private-path?token=t0ken");
+        let (base, _) = answering(format!(
+            "HTTP/1.1 {status} X\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ));
+        let cli = Client::new(&base);
+        let key = runner_auth_key();
+        let runner = RunnerClient::new(&base, "r1", key).unwrap();
+        let said = [
+            cli.status().map(drop).unwrap_err(),
+            cli.kill("web01").unwrap_err(),
+            runner.poll().map(drop).unwrap_err(),
+            runner.job(1).map(drop).unwrap_err(),
+            runner.archive(1).map(drop).unwrap_err(),
+        ];
+        for e in said {
+            assert_eq!(e.status(), Status::Precondition, "{e}");
+            let e = e.to_string();
+            assert!(e.contains(&status.to_string()), "{e}");
+            assert!(e.contains("http://127.0.0.1,"), "{e}");
+            assert!(e.contains("final address"), "{e}");
+            for private in ["pw", "private-path", "t0ken", port.as_str()] {
+                assert!(!e.contains(private), "{e}");
+            }
+        }
+    }
+    assert!(followed.lock().unwrap().is_empty());
+}
+
+fn runner_auth_key() -> ssh_key::PrivateKey {
+    ssh_key::PrivateKey::random(&mut ssh_key::rand_core::OsRng, ssh_key::Algorithm::Ed25519)
+        .unwrap()
 }

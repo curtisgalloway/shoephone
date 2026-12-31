@@ -187,7 +187,7 @@ const withChallenge = async (job, bytes) => {
   assert.equal(parseAddressText('create a' + bidi + 'b\n'), null);
   assert.equal(parseAddressText('create a' + c1 + 'b\n'), null);
   assert.equal(visible('a' + bidi + 'b' + c1 + String.fromCharCode(0x2028)), 'a\\u202eb\\u0085\\u2028');
-  assert.equal(visible('x\ny', true), 'x\ny');
+  assert.equal(visibleDiff('x\ny'), 'x\ny');
   assert.equal(visible('x\ny'), 'x\\u000ay');
 
   const big = variableDiff('{"a":9007199254740992}', '{"a":9007199254740993}');
@@ -223,7 +223,7 @@ const withChallenge = async (job, bytes) => {
 
   const bs = String.fromCharCode(92);
   assert.equal(visible(bs + 'u202e'), bs + bs + 'u202e', 'a literal backslash is escaped');
-  assert.equal(visible(bs + 'u202e', false, true), bs + 'u202e');
+  assert.equal(ascii(bs + 'u202e', true), bs + 'u202e');
   const hidden = [0x61c, 0x200b, 0x2060, 0xfeff, 0xad].map(c => String.fromCharCode(c)).join('') + String.fromCodePoint(0xe0001, 0xe007f);
   assert.equal(visible(hidden), bs + 'u061c' + bs + 'u200b' + bs + 'u2060' + bs + 'ufeff' + bs + 'u00ad' + bs + 'u{e0001}' + bs + 'u{e007f}');
   const rows = variableRows(variableDiff('{"k":"a' + bs + bs + 'b"}', '{"k' + bs + 'u202e":"v' + bs + '"q"}'.replace(bs + '"', bs + '"')));
@@ -495,7 +495,7 @@ const withChallenge = async (job, bytes) => {
   for (let cp = 0; cp <= 0x10ffff; cp += 1) {
     if (cp >= 0xd800 && cp <= 0xdfff) continue;
     const ch = String.fromCodePoint(cp);
-    if (RECIPE_UNSEEN.test(ch) !== unseenByRust(cp)) assert.fail('unseen differs at U+' + cp.toString(16));
+    if (UNSEEN.test(ch) !== unseenByRust(cp)) assert.fail('unseen differs at U+' + cp.toString(16));
     if (PLAIN_ASCII.test(ch) !== R.plain.includes(cp)) assert.fail('plain ASCII differs at U+' + cp.toString(16));
     checked += 1;
   }
@@ -760,6 +760,7 @@ fn rust_side() -> String {
         .collect();
     let mut ranges: Vec<(u32, u32)> = Vec::new();
     let mut plain = Vec::new();
+    let mut unclean: Vec<(u32, u32)> = Vec::new();
     for cp in 0..=0x10ffff_u32 {
         let Some(c) = char::from_u32(cp) else {
             continue;
@@ -770,6 +771,12 @@ fn rust_side() -> String {
             match ranges.last_mut() {
                 Some((_, end)) if *end + 1 == cp => *end = cp,
                 _ => ranges.push((cp, cp)),
+            }
+        }
+        if !shoephone::scope::clean(&c.to_string()) {
+            match unclean.last_mut() {
+                Some((_, end)) if *end + 1 == cp => *end = cp,
+                _ => unclean.push((cp, cp)),
             }
         }
         if plain_ascii(&c.to_string(), 4) {
@@ -814,7 +821,7 @@ fn rust_side() -> String {
     .map(|text| serde_json::json!({ "text": text, "ok": shoephone::text::subject(text) }))
     .collect();
     serde_json::json!({
-        "args": args, "unseen": ranges, "plain": plain, "commits": commits, "subjects": subjects
+        "args": args, "unseen": ranges, "unclean": unclean, "plain": plain, "commits": commits, "subjects": subjects
     })
     .to_string()
 }
@@ -855,6 +862,172 @@ fn page_shows_and_signs_a_recipe() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("recipe harness ok"));
+}
+
+/// What a person reads before approving a trust or an apply (review finding
+/// F1 of the final security review): nothing outside printable ASCII is shown
+/// as itself, so neither an invisible character nor a look-alike letter can
+/// make two different texts read the same.
+const WIDE_HARNESS: &str = r#"
+const assert = require('node:assert/strict');
+const sha = async s => {
+  const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
+  return Array.from(new Uint8Array(d), b => b.toString(16).padStart(2, '0')).join('');
+};
+(async () => {
+  const bs = String.fromCharCode(92), vs = String.fromCharCode(0xfe0f), cyr = String.fromCharCode(0x430);
+
+  // Everything the page's earlier, shorter list escaped is still unseen, here
+  // and to the daemon; visible() escapes exactly that set and the backslash,
+  // ascii() everything outside printable ASCII. Code point by code point.
+  const EARLIER = /[\u{0}-\u{8}\u{9}\u{a}\u{b}-\u{1f}\u{7f}-\u{9f}\u{ad}\u{61c}\u{200b}\u{200e}-\u{200f}\u{2028}-\u{202e}\u{2060}\u{2066}-\u{2069}\u{feff}\u{e0000}-\u{e007f}]/u;
+  let ri = 0;
+  const unseenByRust = cp => {
+    while (ri < R.unseen.length && R.unseen[ri][1] < cp) ri += 1;
+    return ri < R.unseen.length && R.unseen[ri][0] <= cp;
+  };
+  let earlier = 0;
+  for (let cp = 0; cp <= 0x10ffff; cp += 1) {
+    if (cp >= 0xd800 && cp <= 0xdfff) continue;
+    const ch = String.fromCodePoint(cp), u = unseenByRust(cp);
+    if (EARLIER.test(ch)) { earlier += 1; if (!u || !UNSEEN.test(ch)) assert.fail('no longer unseen: U+' + cp.toString(16)); }
+    if ((visible(ch) !== ch) !== (u || ch === bs)) assert.fail('visible differs at U+' + cp.toString(16));
+    const wide = cp < 0x20 || cp > 0x7e || ch === bs;
+    if ((ascii(ch) !== ch) !== wide) assert.fail('ascii differs at U+' + cp.toString(16));
+    if ((visibleDiff(ch) !== ch) !== (wide && ch !== bs && ch !== '\t' && ch !== '\n')) assert.fail('block differs at U+' + cp.toString(16));
+  }
+  assert.ok(earlier > 150, String(earlier));
+
+  // The reviewer's example, through the card: the diff shows the selector.
+  const diff = '+++ b/main.tf\n+  source_ranges = lookup(local.nets, "office' + vs + '", ["0.0.0.0/0"])\n+  tier = "pr' + cyr + 'd"\n';
+  const scope = {project: 'p', baseline: null, candidate: 'a'.repeat(64), diff: await sha(diff),
+    schema: 'b'.repeat(64), policy_version: 1, files_changed: 1, lines_added: 2, lines_removed: 0, schema_changed: false};
+  const job = {id: 8, kind: 'trust', project: 'p', nonce: 'n3', reason: 'r', match_code: 'M', expires: 0,
+    scope: {kind: 'trust', ...scope}, display: {diff, warnings: [{kind: 'bogus' + vs, file: 'm' + cyr + 'in.tf', line: 1},
+      {kind: 'schema_variable_steers', file: 'a.tf', line: 2, variable: 'n' + vs, into: 'co' + cyr + 'nt'}]}};
+  const realCreate = document.createElement;
+  const rec = () => ({className: '', textContent: '', children: [], append(...c) { this.children.push(...c); }});
+  const texts = n => [n.textContent, ...n.children.map(texts)].join('');
+  const rendered = (render, j) => {
+    document.createElement = rec;
+    try { return render(j).map(texts).join('\n'); } finally { document.createElement = realCreate; }
+  };
+  const printableOnly = text => assert.ok(/^[\x20-\x7e\t\n]*$/.test(text), JSON.stringify(text));
+  const shown = rendered(renderTrust, job);
+  assert.ok(shown.includes('lookup(local.nets, "office' + bs + 'ufe0f", ["0.0.0.0/0"])'), shown);
+  assert.ok(shown.includes('tier = "pr' + bs + 'u0430d"'), shown);
+  assert.ok(shown.includes('m' + bs + 'u0430in.tf:1') && shown.includes('co' + bs + 'u0430nt'), shown);
+  printableOnly(shown);
+  // The bytes that are signed are the bytes as they came.
+  const signed = trustBytes(job.scope, job.nonce);
+  job.challenge = b64u.enc(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(signed)));
+  assert.equal(await verifyJob(job), signed);
+  // A diff that was typed to look like the escape is another text on screen.
+  assert.notEqual(visibleDiff('office' + vs), visibleDiff('office' + bs + 'ufe0f'));
+
+  // A tab is kept in a line's indentation, after the diff's marker, and
+  // nowhere else: far along a line it is drawn with no width.
+  const tab = String.fromCharCode(9), nine = bs + 'u0009';
+  for (const kept of ['+' + tab + tab + 'x = 1', '+  ' + tab + 'x', tab + 'x', tab + tab + 'x']) {
+    assert.equal(visibleDiff(kept), kept, JSON.stringify(kept));
+  }
+  assert.equal(visibleDiff('+x' + tab + '= 1'), '+x' + nine + '= 1');
+  assert.equal(visibleDiff('+ a = "office' + tab + '"'), '+ a = "office' + nine + '"');
+  assert.equal(visibleDiff('+"' + bs + tab + '"'), '+"' + bs + bs + nine + '"');
+  assert.equal(visibleDiff('+x' + tab + '\n+' + tab + 'y'), '+x' + nine + '\n+' + tab + 'y');
+  // JSON text keeps the backslashes it has.
+  assert.deepEqual(variableRows({added: [{key: 'k', new: JSON.stringify('a' + tab + 'b')}], removed: [], changed: []}),
+    ['+ k = "a' + bs + 'tb"']);
+
+  // An apply: keys, values, addresses and the digests shown whole.
+  const manifest = '{"n' + cyr + 'me":"office' + vs + '"}';
+  const address = 'aws_x.y["pr' + cyr + 'd"]';
+  const apply = {id: 9, kind: 'apply', scope: {kind: 'apply', baseline_status: 'applied' + vs, destructive: true,
+    revision: 'r' + cyr, schema: 's' + vs, counts: {create: 0, update: 0, replace: 0, delete: 1}},
+    display: {manifest, baseline_manifest: null, address_text: 'delete ' + address + '\n'}};
+  const applied = rendered(renderApply, apply);
+  assert.ok(applied.includes('n' + bs + 'u0430me = "office' + bs + 'ufe0f"'), applied);
+  assert.ok(applied.includes('delete aws_x.y["pr' + bs + 'u0430d"]'), applied);
+  assert.ok(applied.includes('r' + bs + 'u0430') && applied.includes('s' + bs + 'ufe0f'), applied);
+  printableOnly(applied);
+
+  // Project names and headings.
+  for (const kind of ['trust', 'apply']) {
+    showJob(null);
+    showJob({id: 1, kind, project: 'p' + cyr, reason: 'r', match_code: 'M', expires: 0, scope: {kind, project: 'p' + cyr}, display: {}});
+    assert.ok(document.getElementById('jobheading').textContent.endsWith('p' + bs + 'u0430'));
+  }
+  showJob(null);
+
+  // An address is refused for exactly what the daemon's scope::clean refuses,
+  // so one it filed can be approved; whatever else it holds is shown escaped.
+  let ui = 0, refused = 0;
+  for (let cp = 0; cp <= 0x10ffff; cp += 1) {
+    if (cp >= 0xd800 && cp <= 0xdfff || cp === 0x0a) continue;
+    while (ui < R.unclean.length && R.unclean[ui][1] < cp) ui += 1;
+    const unclean = ui < R.unclean.length && R.unclean[ui][0] <= cp;
+    if (unclean) refused += 1;
+    const read = parseAddressText('create a' + String.fromCodePoint(cp) + 'b\n');
+    if ((read === null) !== unclean) assert.fail('address differs at U+' + cp.toString(16));
+  }
+  assert.ok(refused > 70, String(refused));
+  const odd = 'a["x' + String.fromCharCode(0xa0) + vs + '"]';
+  const filed = rendered(renderApply, {...apply, display: {...apply.display, address_text: 'delete ' + odd + '\n'}});
+  assert.ok(filed.includes('delete a["x' + bs + 'u00a0' + bs + 'ufe0f"]'), filed);
+  printableOnly(filed);
+
+  // Injective: no two texts are shown alike. Every run of up to five of
+  // these pieces, which hold characters, their own escapes, and what an
+  // escape is made of.
+  const pieces = [bs, 'u', 'U', 'fe0f', vs, '00e9', String.fromCharCode(0xe9), '{1f600}', String.fromCodePoint(0x1f600), '\n', '\t', 'x'];
+  const views = {visibleDiff, key: t => ascii(t), prose: t => visible(t),
+    value: t => variableRows({added: [{key: 'k', new: JSON.stringify(t)}], removed: [], changed: []})[0]};
+  const seen = Object.fromEntries(Object.keys(views).map(n => [n, new Map()]));
+  let all = [''], made = 0;
+  for (let n = 0; n <= 5; n += 1) {
+    for (const text of all) {
+      for (const [name, view] of Object.entries(views)) {
+        const out = view(text), other = seen[name].get(out);
+        if (other !== undefined && other !== text) assert.fail(name + ' shows alike: ' + JSON.stringify([other, text, out]));
+        seen[name].set(out, text);
+      }
+      made += 1;
+    }
+    if (n < 5) all = all.flatMap(t => pieces.map(p => t + p));
+  }
+  assert.ok(made > 250000, String(made));
+  console.log('wide harness ok');
+})().catch(e => { console.error(e); process.exit(1); });
+"#;
+
+#[test]
+fn a_trust_and_an_apply_are_shown_in_printable_ascii() {
+    let script = inline_script(PAGE);
+    let rust = rust_side();
+    let program = format!("{NODE_PRELUDE}\n{script}\nconst R = {rust};\n{WIDE_HARNESS}\n");
+    let mut child = match Command::new("node")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!("skipping: node is not runnable ({e}); the page's escaping was not checked");
+            return;
+        }
+    };
+    let mut stdin = child.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || stdin.write_all(program.as_bytes()).unwrap());
+    let out = child.wait_with_output().unwrap();
+    writer.join().unwrap();
+    assert!(
+        out.status.success(),
+        "the page's trust and apply views failed under node:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("wide harness ok"));
 }
 
 #[test]
@@ -1016,6 +1189,10 @@ const assert = require('node:assert/strict');
   assert.equal(hidden.caller, true);
   assert.equal(at('caller').textContent, '');
   assert.ok(!history[0].made[1].textContent.includes('signed by'));
+  delete entry.id;
+  entry.kind = 'outcome_unknown';
+  await refresh();
+  assert.equal(history[0].made[1].textContent, 'outcome unknown web01');
 
   showJob({id: 3, kind: 'future', reason: 'r', match_code: 'M', expires: 0, requester: 'box',
     caller: HOSTILE, scope: {kind: 'future'}});
@@ -1055,4 +1232,231 @@ fn the_page_shows_a_caller_as_text() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("caller harness ok"));
+}
+
+/// An attest request holds the one slot, so the page says that one is
+/// waiting and can decline it (final security review, S2). It cannot approve
+/// one.
+const ATTEST_HARNESS: &str = r#"
+const assert = require('node:assert/strict');
+(async () => {
+  const at = id => document.getElementById(id);
+  const hidden = {};
+  for (const id of ['signin', 'pending', 'idle', 'windows', 'job', 'attest', 'attestcallerlabel', 'attestcaller']) {
+    at(id).classList = {toggle(name, on) { hidden[id] = on; }, add() {}, remove() {}};
+  }
+  const bs = String.fromCharCode(92), vs = String.fromCharCode(0xfe0f), cyr = String.fromCharCode(0x430);
+  const attest = {id: 12, service: 'b' + cyr + 'rd', description: 'd', fields: [{key: 'k', value: 'v'}], service_nonce: 's',
+    nonce: 'n', match_code: 'M', requester: 'box' + vs, caller: 'agent' + cyr, reason: 'gr' + cyr + 'nt' + bs, created: 0, expires: 0};
+  let state = {pending: null, job: null, attest, windows: [], enrolled: 1};
+  const sent = [];
+  globalThis.fetch = (path, options) => {
+    sent.push([path, options]);
+    return Promise.resolve({ok: true, status: 200, json: () => Promise.resolve(path === '/api/ledger' ? [] : state)});
+  };
+  await refresh();
+  assert.equal(hidden.attest, false);
+  assert.equal(hidden.idle, true, 'not also "No request is waiting"');
+  assert.equal(at('attestservice').textContent, 'Attest request from b' + bs + 'u0430rd');
+  assert.equal(at('attestreason').textContent, 'gr' + bs + 'u0430nt' + bs + bs);
+  assert.equal(at('attestrequester').textContent, 'box' + bs + 'ufe0f');
+  assert.equal(at('attestcaller').textContent, 'agent' + bs + 'u0430');
+  assert.equal(hidden.attestcaller, false);
+
+  sent.length = 0;
+  await at('attestdecline').onclick();
+  assert.equal(sent[0][0], '/api/decline');
+  assert.deepEqual(JSON.parse(sent[0][1].body), {id: 12});
+  assert.equal(at('atteststatus').textContent, 'Declined.');
+  assert.ok(sent.every(([path]) => !path.startsWith('/api/approve')));
+
+  state = {pending: null, job: null, windows: [], enrolled: 1};
+  await refresh();
+  assert.equal(hidden.attest, true);
+  assert.equal(hidden.idle, false);
+  sent.length = 0;
+  await at('attestdecline').onclick();
+  assert.equal(sent.length, 0, 'nothing that left the screen can be declined');
+
+  state = {pending: null, job: null, attest, windows: [], enrolled: 1};
+  await refresh();
+  signedOut();
+  assert.equal(hidden.attest, true);
+  sent.length = 0;
+  await at('attestdecline').onclick();
+  assert.equal(sent.length, 0);
+  console.log('attest harness ok');
+})().catch(e => { console.error(e); process.exit(1); });
+"#;
+
+#[test]
+fn the_page_shows_a_waiting_attest_request_and_can_only_decline_it() {
+    let script = inline_script(PAGE);
+    assert!(PAGE.contains("Approve it in the phone app"));
+    for id in ["attest", "attestservice", "attestreason", "attestdecline"] {
+        assert!(PAGE.contains(&format!("id=\"{id}\"")), "{id}");
+    }
+    assert!(!PAGE.contains("id=\"attestapprove\""));
+    let program = format!("{NODE_PRELUDE}\n{script}\n{ATTEST_HARNESS}\n");
+    let mut child = match Command::new("node")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!(
+                "skipping: node is not runnable ({e}); the page's attest card was not checked"
+            );
+            return;
+        }
+    };
+    let mut stdin = child.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || stdin.write_all(program.as_bytes()).unwrap());
+    let out = child.wait_with_output().unwrap();
+    writer.join().unwrap();
+    assert!(
+        out.status.success(),
+        "the page's attest card failed under node:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("attest harness ok"));
+}
+
+/// A verdict belongs to the request it was about. It is written on a line of
+/// the page's own, which stays when the card goes, and nothing is left under
+/// the next request's card, however late the daemon answers (seen in a real
+/// browser, 2026-12-30).
+const VERDICT_HARNESS: &str = r#"
+const assert = require('node:assert/strict');
+(async () => {
+  const at = id => document.getElementById(id);
+  const hidden = {};
+  for (const id of ['signin', 'pending', 'idle', 'windows', 'job', 'attest', 'verdict']) {
+    at(id).classList = {toggle(name, on) { hidden[id] = on; }, add() {}, remove() {}};
+  }
+  const ssh = (id, match, host) => ({id, host, principal: 'p', public_key: 'k', ends_at: 0, match_code: match,
+    nonce: 'n', requester: 'box', reason: 'r', fingerprint: 'f', created: 0, expires: 0});
+  const job = (id, match) => ({id, kind: 'future', project: 'net', nonce: 'n', reason: 'r', match_code: match,
+    expires: 0, requester: 'box', scope: {kind: 'future'}});
+  const attest = (id, match) => ({id, service: 'board', match_code: match, requester: 'box', reason: 'r', expires: 0});
+  const idle = {pending: null, windows: [], enrolled: 1};
+  let state = idle;
+  let held = null;
+  let hold = false;
+  const reply = (status, body) => ({ok: status === 200, status, json: () => Promise.resolve(body)});
+  const challenge = async p => {
+    const text = 'shoephone-scope-v1\nhost=' + p.host + '\nprincipal=' + p.principal + '\nkey=' + p.public_key +
+      '\nends_at=' + p.ends_at + '\nnonce=' + p.nonce + '\n';
+    return b64u.enc(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
+  };
+  globalThis.fetch = async path => {
+    if (path === '/api/pending') return reply(200, state);
+    if (path === '/api/ledger') return reply(200, []);
+    if (path === '/api/approve/start') return reply(200, {publicKey: {challenge: await challenge(state.pending)}});
+    if (path === '/api/approve/finish') return reply(200, {host: 'web01', ends_at: 0});
+    if (hold) return new Promise(resolve => { held = resolve; });
+    return reply(200, {});
+  };
+  navigator.credentials = {get: async () => ({id: 'AAAA', rawId: new Uint8Array(3), type: 'public-key',
+    response: {clientDataJSON: new Uint8Array(1), authenticatorData: new Uint8Array(1), signature: new Uint8Array(1)}})};
+  const line = () => hidden.verdict ? '' : at('verdict').textContent;
+  const show = async s => { state = s; await refresh(); };
+  // Press `button`, let the card move on to `next` while the daemon has not
+  // answered, then let it answer.
+  const late = async (button, next, status, body) => {
+    hold = true;
+    const pressed = at(button).onclick();
+    while (!held) await new Promise(r => setImmediate(r));
+    busy = false;
+    await show(next);
+    held(reply(status, body));
+    held = null;
+    hold = false;
+    await pressed;
+  };
+
+  await show({...idle, pending: ssh(1, 'copper-turtle', 'web01')});
+  await at('approve').onclick();
+  assert.equal(line(), 'copper-turtle: approved, admin on web01 until ' + when(0));
+  await show(idle);
+  assert.equal(line(), 'copper-turtle: approved, admin on web01 until ' + when(0), 'it stays when the card goes');
+  await show({...idle, pending: ssh(2, 'amber-fox', 'web02')});
+  assert.equal(at('status').textContent, '', 'nothing of the last request under this one');
+  assert.equal(line(), '');
+
+  await late('decline', {...idle, pending: ssh(3, 'red-owl', 'web03')}, 200, {});
+  assert.equal(at('status').textContent, '');
+  assert.equal(line(), 'amber-fox: declined, admin on web02');
+  await late('decline', {...idle, pending: ssh(4, 'tin-hare', 'web04')}, 409, {error: 'too late' + String.fromCharCode(0x202e)});
+  assert.equal(at('status').textContent, '');
+  assert.equal(line(), 'red-owl: not declined, admin on web03: too late' + String.fromCharCode(92) + 'u202e');
+  await show({...idle, pending: ssh(4, 'tin-hare', 'web04')});
+  assert.notEqual(line(), '', 'no new request has appeared since');
+
+  await show({...idle, job: job(5, 'jade-crow')});
+  assert.equal(line(), '');
+  await at('jobdecline').onclick();
+  assert.equal(line(), 'jade-crow: declined, future net');
+  await show({...idle, job: job(6, 'blue-ant')});
+  assert.equal(at('jobstatus').textContent, '');
+  assert.equal(line(), '');
+  await late('jobdecline', {...idle, job: job(7, 'gray-eel')}, 200, {});
+  assert.equal(at('jobstatus').textContent, '');
+  assert.equal(line(), 'blue-ant: declined, future net');
+
+  await show({...idle, attest: attest(8, 'pink-yak')});
+  await at('attestdecline').onclick();
+  assert.equal(line(), 'pink-yak: declined, attest request from board');
+  await show({...idle, attest: attest(9, 'lime-bat')});
+  assert.equal(at('atteststatus').textContent, '');
+  await late('attestdecline', {...idle, attest: attest(10, 'navy-elk')}, 409, {error: 'gone'});
+  assert.equal(at('atteststatus').textContent, '');
+  assert.equal(line(), 'lime-bat: not declined, attest request from board: gone');
+
+  signedOut();
+  assert.equal(line(), '', 'it goes when the person signs out');
+  assert.equal(at('verdict').textContent, '');
+  await show({...idle, pending: ssh(11, 'cyan-ram', 'web05')});
+  hold = true;
+  const pressed = at('decline').onclick();
+  while (!held) await new Promise(r => setImmediate(r));
+  signedOut();
+  held(reply(200, {}));
+  await pressed;
+  assert.equal(line(), '', 'nor does one that arrives afterwards come back');
+  console.log('verdict harness ok');
+})().catch(e => { console.error(e); process.exit(1); });
+"#;
+
+#[test]
+fn a_verdict_stays_and_is_never_shown_as_the_next_requests() {
+    let script = inline_script(PAGE);
+    assert!(PAGE.contains("id=\"verdict\""));
+    let program = format!("{NODE_PRELUDE}\n{script}\n{VERDICT_HARNESS}\n");
+    let mut child = match Command::new("node")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!("skipping: node is not runnable ({e}); the page's verdicts were not checked");
+            return;
+        }
+    };
+    let mut stdin = child.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || stdin.write_all(program.as_bytes()).unwrap());
+    let out = child.wait_with_output().unwrap();
+    writer.join().unwrap();
+    assert!(
+        out.status.success(),
+        "the page's verdicts failed under node:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("verdict harness ok"));
 }

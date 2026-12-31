@@ -25,6 +25,7 @@
   button:disabled { opacity: .5; }
   .muted { color: var(--muted); font-size: .92rem; }
   .status { min-height: 1.4em; font-size: .95rem; }
+  #verdict { margin: 0 0 1rem; font-weight: 650; overflow-wrap: anywhere; }
   ul { list-style: none; padding: 0; margin: 0; } li { padding: .35rem 0; border-top: 1px solid rgba(127,127,127,.2); font-size: .9rem; display: flex; gap: .6rem; }
   li time { color: var(--muted); white-space: nowrap; }
   input { font: inherit; padding: .7rem; border-radius: 10px; border: 1px solid rgba(127,127,127,.4); width: 100%; box-sizing: border-box; text-transform: uppercase; letter-spacing: .1em; }
@@ -48,6 +49,8 @@
 </head>
 <body>
 <h1>shoephone</h1>
+
+<p id="verdict" class="hidden" role="status"></p>
 
 <div id="signin" class="card hidden">
   <p id="signintext">Sign in to see what is waiting.</p>
@@ -95,6 +98,19 @@
   <p class="status" id="jobstatus"></p>
 </div>
 
+<div id="attest" class="card job hidden">
+  <h2 id="attestservice"></h2>
+  <p class="reason"><span class="muted">the agent says:</span> <span id="attestreason"></span></p>
+  <dl class="kv">
+    <dt>from</dt><dd id="attestrequester"></dd>
+    <dt id="attestcallerlabel" class="hidden">signed by</dt><dd id="attestcaller" class="hidden"></dd>
+    <dt>expires</dt><dd id="attestexpires"></dd>
+  </dl>
+  <p>This page cannot approve it. Approve it in the phone app, or decline it here.</p>
+  <div class="row"><button class="no" id="attestdecline">Decline</button></div>
+  <p class="status" id="atteststatus"></p>
+</div>
+
 <div id="idle" class="card">
   <p class="muted" id="idletext">No request is waiting.</p>
 </div>
@@ -111,7 +127,7 @@
 
 <details class="card" id="enroll">
   <summary>Enroll this security key</summary>
-  <p class="muted">Run <code>shoephoned enroll --name &lt;device&gt;</code> at the failsafe host's console and enter the code it prints.</p>
+  <p class="muted">Run <code>shoephoned enroll --name &lt;device&gt;</code> on the machine that runs the daemon and enter the code it prints.</p>
   <input id="code" placeholder="code from the console" autocomplete="off" autocapitalize="characters">
   <div class="row"><button class="plain" id="enrollbtn">Register key</button></div>
   <p class="status" id="enrollstatus"></p>
@@ -147,9 +163,13 @@ function signedOut() {
     $('signintext').textContent = signedIn ? 'Your session has ended. Sign in again.' : 'Sign in to see what is waiting.';
   }
   signedIn = false;
+  sayVerdict('');
+  $('status').textContent = '';
+  waiting = [];
   current = null;
   currentJob = null;
   showJob(null);
+  showAttest(null);
   $('pending').classList.toggle('hidden', true);
   $('idle').classList.toggle('hidden', true);
   $('windows').classList.toggle('hidden', true);
@@ -160,7 +180,37 @@ function signedOut() {
 
 let current = null;
 let currentJob = null;
+let currentAttest = null;
 let busy = false;
+
+// What became of the last request acted on, on a line of the page's own,
+// since its card goes a moment later. It names the request, so that it cannot
+// be read as the next one's, and it goes when the next one appears.
+let waiting = [];
+// A card's own status line is written only while the card still shows the
+// request the answer is about.
+function sayOn(line, shows, text) {
+  if (shows) $(line).textContent = text;
+}
+function sayVerdict(text) {
+  if (text && signedIn === false) return;
+  $('verdict').textContent = text;
+  $('verdict').classList.toggle('hidden', !text);
+}
+
+// A waiting attest request holds the one slot every request shares, so it is
+// shown, to be declined. Its text is under the printable ASCII rule.
+function showAttest(a) {
+  if (a?.id !== currentAttest?.id) $('atteststatus').textContent = '';
+  currentAttest = a;
+  $('attest').classList.toggle('hidden', !a);
+  if (!a) return;
+  $('attestservice').textContent = ascii('Attest request from ' + a.service);
+  $('attestreason').textContent = ascii(a.reason);
+  $('attestrequester').textContent = ascii(a.requester || '(unnamed)');
+  setCaller('attest', a.caller, ascii);
+  $('attestexpires').textContent = `request expires ${when(a.expires)}`;
+}
 
 async function refresh() {
   if (busy) return;
@@ -170,10 +220,15 @@ async function refresh() {
   signedIn = true;
   $('signin').classList.toggle('hidden', true);
   $('signinstatus').textContent = '';
+  const shown = [['ssh', s.pending], ['job', s.job], ['attest', s.attest]].filter(([, r]) => r).map(([kind, r]) => `${kind} ${r.id}`);
+  if (shown.some(r => !waiting.includes(r))) sayVerdict('');
+  waiting = shown;
+  if (s.pending?.id !== current?.id) $('status').textContent = '';
   current = s.pending;
   currentJob = s.job || null;
+  showAttest(s.attest || null);
   $('pending').classList.toggle('hidden', !s.pending);
-  $('idle').classList.toggle('hidden', !!s.pending || !!currentJob);
+  $('idle').classList.toggle('hidden', !!s.pending || !!currentJob || !!currentAttest);
   showJob(currentJob);
   if (s.pending) {
     const p = s.pending;
@@ -220,12 +275,13 @@ function toCredentialJSON(cred) {
 }
 
 $('approve').onclick = async () => {
-  if (!current) return;
+  const p = current;
+  if (!p) return;
+  const what = `admin on ${visible(p.host)}`;
   busy = true; $('approve').disabled = $('decline').disabled = true; $('status').textContent = 'Touch your security key…';
   try {
-    const opts = await api('/api/approve/start', {id: current.id});
+    const opts = await api('/api/approve/start', {id: p.id});
     const pk = opts.publicKey;
-    const p = current;
     const bytes = "shoephone-scope-v1\nhost=" + p.host + "\nprincipal=" + p.principal + "\nkey=" + p.public_key + "\nends_at=" + p.ends_at + "\nnonce=" + p.nonce + "\n";
     const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(bytes));
     if (b64u.enc(digest) !== pk.challenge) {
@@ -234,21 +290,45 @@ $('approve').onclick = async () => {
     pk.challenge = b64u.dec(pk.challenge);
     (pk.allowCredentials || []).forEach(c => c.id = b64u.dec(c.id));
     const cred = await navigator.credentials.get({publicKey: pk});
-    const r = await api('/api/approve/finish', {id: current.id, credential: toCredentialJSON(cred)});
-    $('status').textContent = `Approved: admin on ${r.host} until ${when(r.ends_at)}.`;
+    const r = await api('/api/approve/finish', {id: p.id, credential: toCredentialJSON(cred)});
+    sayOn('status', current?.id === p.id, `Approved: admin on ${r.host} until ${when(r.ends_at)}.`);
+    sayVerdict(`${visible(p.match_code)}: approved, admin on ${visible(r.host)} until ${when(r.ends_at)}`);
   } catch (e) {
-    $('status').textContent = 'Not approved: ' + e.message;
+    sayOn('status', current?.id === p.id, 'Not approved: ' + e.message);
+    sayVerdict(`${visible(p.match_code)}: not approved, ${what}: ${visible(e.message)}`);
   } finally {
     busy = false; $('approve').disabled = $('decline').disabled = false; setTimeout(refresh, 800);
   }
 };
 
 $('decline').onclick = async () => {
-  if (!current) return;
+  const p = current;
+  if (!p) return;
+  const named = `${visible(p.match_code)}: `, what = `, admin on ${visible(p.host)}`;
   busy = true;
-  try { await api('/api/decline', {id: current.id}); $('status').textContent = 'Declined.'; }
-  catch (e) { $('status').textContent = e.message; }
-  finally { busy = false; setTimeout(refresh, 300); }
+  try {
+    await api('/api/decline', {id: p.id});
+    sayOn('status', current?.id === p.id, 'Declined.');
+    sayVerdict(named + 'declined' + what);
+  } catch (e) {
+    sayOn('status', current?.id === p.id, e.message);
+    sayVerdict(named + 'not declined' + what + ': ' + visible(e.message));
+  } finally { busy = false; setTimeout(refresh, 300); }
+};
+
+$('attestdecline').onclick = async () => {
+  const a = currentAttest;
+  if (!a) return;
+  busy = true; $('attestdecline').disabled = true;
+  const named = `${ascii(a.match_code)}: `, what = `, attest request from ${ascii(a.service)}`;
+  try {
+    await api('/api/decline', {id: a.id});
+    sayOn('atteststatus', currentAttest?.id === a.id, 'Declined.');
+    sayVerdict(named + 'declined' + what);
+  } catch (e) {
+    sayOn('atteststatus', currentAttest?.id === a.id, e.message);
+    sayVerdict(named + 'not declined' + what + ': ' + visible(e.message));
+  } finally { busy = false; $('attestdecline').disabled = false; setTimeout(refresh, 300); }
 };
 
 $('signinbtn').onclick = async () => {
@@ -280,19 +360,31 @@ $('signinbtn').onclick = async () => {
 const MISMATCH = "the daemon's challenge does not match the request on screen";
 const OBLIGATION = 'For every manifest the schema accepts, protected credentials may reach only their provider authentication and the approved destinations, and nothing the agent can see (results, addresses, which actions run) may reveal them.';
 const ACTIONS = ['create', 'update', 'replace', 'delete'];
+// What no address may hold: the daemon's `scope::clean`, and no more, or an
+// address it filed could never be approved.
 const BAD_ADDRESS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
-// The one list of characters the page shows as escapes (besides the
-// backslash, handled below): C0 and C1 controls, DEL, soft hyphen, Arabic
-// letter mark, zero-width space, LRM and RLM, line and paragraph separators,
-// bidi embeddings and isolates, word joiner, BOM and tag characters. Written
-// as escape text, so the source holds no invisible character. A multi-line
-// block keeps tab and newline, so its set is this one with those removed.
-const HIDDEN_CHARS = String.raw`\u{0}-\u{8}\u{9}\u{a}\u{b}-\u{1f}\u{7f}-\u{9f}\u{ad}\u{61c}\u{200b}\u{200e}-\u{200f}\u{2028}-\u{202e}\u{2060}\u{2066}-\u{2069}\u{feff}\u{e0000}-\u{e007f}`;
-const LINE_CHARS = String.raw`\u{9}\u{a}`;
-const ESCAPED_IN_BLOCK = HIDDEN_CHARS.replace(LINE_CHARS, '');
-const HIDDEN_ANY = new RegExp(String.raw`[\\` + HIDDEN_CHARS + ']', 'gu');
-const HIDDEN_KEEP_LINES = new RegExp(String.raw`[\\` + ESCAPED_IN_BLOCK + ']', 'gu');
-const BLOCK_BACKSLASHES = new RegExp(String.raw`\\+(?=[uU` + ESCAPED_IN_BLOCK + '])', 'gu');
+// Two rules for the characters shown as escapes, both written as escapes so
+// the source holds no invisible character. Either way a literal backslash is
+// shown as two, so no text can pass for an escape.
+//
+// UNSEEN: a character a reader may not see, may take for a space, or that
+// changes how its neighbors are laid out: every control character, every
+// white-space character but the plain space, the format characters, the
+// combining grapheme joiner and the letters that render blank. It is the
+// daemon's `text::unseen`, held to it by a test, code point by code point.
+// The rule for prose that may hold other letters: a reason, a sender's name,
+// a recipe's description.
+const UNSEEN = /(?! )[\p{Cc}\p{White_Space}\u{ad}\u{34f}\u{600}-\u{605}\u{61c}\u{6dd}\u{70f}\u{890}-\u{891}\u{8e2}\u{115f}-\u{1160}\u{17b4}-\u{17b5}\u{180b}-\u{180f}\u{200b}-\u{200f}\u{202a}-\u{202e}\u{2060}-\u{206f}\u{2800}\u{3164}\u{fe00}-\u{fe0f}\u{feff}\u{ffa0}\u{fff9}-\u{fffb}\u{110bd}\u{110cd}\u{13430}-\u{1343f}\u{1bca0}-\u{1bca3}\u{1d173}-\u{1d17a}\u{e0000}-\u{e0fff}]/u;
+const UNSEEN_OR_BACKSLASH = new RegExp(String.raw`\\|` + UNSEEN.source, 'gu');
+// Everything outside printable ASCII, U+0020 to U+007E: the rule for what
+// belongs to a trust or an apply (the diff, variables, addresses, warnings,
+// names) and for an attest statement, where a look-alike letter must not pass
+// either. A multi-line block has its own rule, in visibleDiff.
+const NOT_ASCII = String.raw`[^\x20-\x7e]`;
+const WIDE = new RegExp(String.raw`\\|` + NOT_ASCII, 'gu');
+// In a line of a block: the runs of backslashes that are doubled, and what is
+// escaped.
+const BLOCK_ESCAPES = /\\+(?=[uU]|[^\x20-\x7e])|[^\x20-\x7e]/gu;
 const SLUG = /^[A-Za-z0-9._-]{1,64}$/;
 const DIGEST = /^[0-9a-f]{64}$/;
 
@@ -305,43 +397,48 @@ const DIGEST = /^[0-9a-f]{64}$/;
 // argument and every secret name: an allowed set, so no look-alike or
 // invisible character can be missing from it.
 const PLAIN_ASCII = /^[\x20-\x7e]*$/;
-// RECIPE_UNSEEN: a character a reader may not see, may take for a space, or
-// that changes how its neighbors are laid out: every control character,
-// every white-space character but the plain space, the format characters,
-// the combining grapheme joiner and the letters that render blank. The rule
-// for a recipe's description, which may hold other letters. Written as
-// escapes, so the source holds no invisible character.
-const RECIPE_UNSEEN = /(?! )[\p{Cc}\p{White_Space}\u{ad}\u{34f}\u{600}-\u{605}\u{61c}\u{6dd}\u{70f}\u{890}-\u{891}\u{8e2}\u{115f}-\u{1160}\u{17b4}-\u{17b5}\u{180b}-\u{180f}\u{200b}-\u{200f}\u{202a}-\u{202e}\u{2060}-\u{206f}\u{2800}\u{3164}\u{fe00}-\u{fe0f}\u{feff}\u{ffa0}\u{fff9}-\u{fffb}\u{110bd}\u{110cd}\u{13430}-\u{1343f}\u{1bca0}-\u{1bca3}\u{1d173}-\u{1d17a}\u{e0000}-\u{e0fff}]/u;
 const MAX_RECIPE_ARGS = 64, MAX_RECIPE_ARG_BYTES = 4096, MAX_RECIPE_SECRETS = 64;
 const MAX_RECIPE_SECRET_BYTES = 256, MAX_RECIPE_DESCRIPTION_CHARS = 200;
 // A source commit, as the daemon's text.rs allows one to be shown: the id
 // is lowercase hex, exactly 40 characters or exactly 64, and the subject is
-// one line of at most 200 characters with nothing RECIPE_UNSEEN names.
+// one line of at most 200 characters with nothing UNSEEN names.
 const COMMIT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const MAX_RECIPE_SUBJECT_CHARS = 200;
 
-// Shows control, zero-width, line-separator, bidirectional and tag characters
-// as \uXXXX, and a literal backslash as two, so no text can pass for an
-// escape. keepLines leaves newline and tab alone, for a multi-line block.
-// keepBackslash is for JSON text, whose backslashes are already escapes.
 function uEscape(c) {
   const n = c.codePointAt(0).toString(16).padStart(4, '0');
   return n.length > 4 ? '\\u{' + n + '}' : '\\u' + n;
 }
-function visible(text, keepLines, keepBackslash) {
-  return String(text).replace(keepLines ? HIDDEN_KEEP_LINES : HIDDEN_ANY, c => {
+// keepBackslash is for JSON text, whose backslashes are already escapes.
+function escapeAll(text, set, keepBackslash) {
+  return String(text).replace(set, c => {
     if (c === '\\') return keepBackslash ? c : '\\\\';
     return uEscape(c);
   });
 }
+// Prose, under the UNSEEN rule.
+function visible(text) { return escapeAll(text, UNSEEN_OR_BACKSLASH); }
+// Under the printable ASCII rule.
+function ascii(text, keepBackslash) { return escapeAll(text, WIDE, keepBackslash); }
 
 // For a multi-line code block: backslashes are shown as written, so \n and
 // \" in source read as typed, except a run of them right before a u, a U, or
 // a character this page escapes. That run is doubled, so typed text can never
 // pass for one of the page's own \u escapes: before an escape the count of
 // backslashes is odd, before a typed u it is even.
+//
+// A tab is kept where it is indentation: every character before it on its
+// line, after the first (the diff's marker), is a space or a tab. Anywhere
+// else it can be drawn with no width, so it is escaped.
 function visibleDiff(text) {
-  return visible(String(text).replace(BLOCK_BACKSLASHES, m => m + m), true, true);
+  return String(text).split('\n').map(line => {
+    const indent = line.match(/^.?[ \t]*/su)[0].length;
+    const kept = at => line[at] === '\t' && at < indent;
+    return line.replace(BLOCK_ESCAPES, (m, at) => {
+      if (m[0] === '\\') return kept(at + m.length) ? m : m + m;
+      return kept(at) ? m : uEscape(m);
+    });
+  }).join('\n');
 }
 
 async function sha256Hex(text) {
@@ -400,7 +497,7 @@ async function argsDigest(args) {
 function recipeDisplayProblems(r, s) {
   if (!r || typeof r !== 'object') return ['The daemon sent nothing to show for this command.'];
   const out = [];
-  if (!isText(r.description) || [...r.description].length > MAX_RECIPE_DESCRIPTION_CHARS || RECIPE_UNSEEN.test(r.description)) {
+  if (!isText(r.description) || [...r.description].length > MAX_RECIPE_DESCRIPTION_CHARS || UNSEEN.test(r.description)) {
     out.push('The description is missing, too long, or holds an invisible or blank character.');
   }
   if (!Array.isArray(r.args) || r.args.length > MAX_RECIPE_ARGS ||
@@ -417,7 +514,7 @@ function recipeDisplayProblems(r, s) {
   if (pinned) {
     if (!c || typeof c !== 'object' || !isText(c.commit) || !COMMIT_ID.test(c.commit)) {
       out.push('This request pins a source tree, and the commit it came from is missing or is not a commit id.');
-    } else if (!isText(c.subject ?? '') || [...(c.subject ?? '')].length > MAX_RECIPE_SUBJECT_CHARS || RECIPE_UNSEEN.test(c.subject ?? '')) {
+    } else if (!isText(c.subject ?? '') || [...(c.subject ?? '')].length > MAX_RECIPE_SUBJECT_CHARS || UNSEEN.test(c.subject ?? '')) {
       out.push('The source commit\'s subject line is too long, or holds an invisible or blank character.');
     }
   } else if (c !== null && c !== undefined) {
@@ -613,9 +710,9 @@ async function verifyJob(job) {
 
 // The caller's name, which the daemon verified, apart from what the request
 // says of its sender. Hidden when nothing signed it.
-function setCaller(card, name) {
+function setCaller(card, name, escape = visible) {
   for (const id of [card + 'callerlabel', card + 'caller']) $(id).classList.toggle('hidden', !name);
-  $(card + 'caller').textContent = name ? visible(name) : '';
+  $(card + 'caller').textContent = name ? escape(name) : '';
 }
 
 // Only https links are offered; anything else would be agent-chosen script
@@ -626,9 +723,11 @@ function setLink(a, url) {
   if (ok) a.href = url;
 }
 
+// Everything built here is shown in printable ASCII, unless the caller has
+// escaped it already under its own rule.
 function el(tag, text, cls, escaped) {
   const e = document.createElement(tag);
-  if (text !== undefined) e.textContent = escaped ? text : visible(text);
+  if (text !== undefined) e.textContent = escaped ? text : ascii(text);
   if (cls) e.className = cls;
   return e;
 }
@@ -716,8 +815,8 @@ function renderTrust(j) {
 // The variable diff as display lines, already escaped: keys escape every
 // backslash, while JSON values keep theirs (they are JSON escapes already).
 function variableRows(v) {
-  const k = x => visible(x.key);
-  const j = t => visible(t, false, true);
+  const k = x => ascii(x.key);
+  const j = t => ascii(t, true);
   const rows = [];
   for (const x of v.added) rows.push('+ ' + k(x) + ' = ' + j(x.new));
   for (const x of v.removed) rows.push('- ' + k(x) + ' (was ' + j(x.old) + ')');
@@ -726,7 +825,7 @@ function variableRows(v) {
 }
 
 // The first 12 hex digits of a digest, enough to compare by eye with the
-// trust that was approved. Anything else is shown whole, through visible().
+// trust that was approved. Anything else is shown whole.
 function shortDigest(d) {
   return isDigest(d) ? d.slice(0, 12) : String(d);
 }
@@ -771,10 +870,6 @@ function renderApply(j) {
 // Anything outside printable ASCII breaks the rule for these, and is shown
 // as an escape too, so a look-alike letter cannot pass for the plain one.
 function quoted(text) { return JSON.stringify(String(text)).replace(/[^\x20-\x7e]/gu, uEscape); }
-// A recipe's description as it is shown: visible(), and then everything else
-// RECIPE_UNSEEN names as an escape as well.
-const RECIPE_UNSEEN_EACH = new RegExp(RECIPE_UNSEEN.source, 'gu');
-function visibleDescription(text) { return visible(text).replace(RECIPE_UNSEEN_EACH, uEscape); }
 
 // A recipe, in two parts that say in words what each is worth.
 //
@@ -822,12 +917,12 @@ function renderRecipe(j) {
       args.length ? lineList(args.map(a => [quoted(a), 'argline', true])) : el('p', 'no arguments', 'muted')),
     kv([['definition digest', shortDigest(s.definition)], ['source tree', s.tree ? shortDigest(s.tree) : 'none']]));
   const pinned = s.tree !== null && s.tree !== undefined;
-  if (pinned) signed.append(section('source tree digest, whole', el('p', visibleDescription(String(s.tree)), 'argline', true)));
+  if (pinned) signed.append(section('source tree digest, whole', el('p', visible(String(s.tree)), 'argline', true)));
   nodes.push(signed);
   const secrets = Array.isArray(r.secrets) ? r.secrets : [];
   const unsigned = el('div', undefined, 'unsignedpart');
   unsigned.append(el('h3', RECIPE_UNSIGNED), el('p', RECIPE_UNSIGNED_NOTE, 'muted'),
-    section('description', isText(r.description) ? el('p', visibleDescription(r.description), undefined, true) : el('p', 'none', 'muted')),
+    section('description', isText(r.description) ? el('p', visible(r.description), undefined, true) : el('p', 'none', 'muted')),
     section('secrets the command receives (names only)',
       secrets.length ? lineList(secrets.map(n => [quoted(n), 'argline', true])) : el('p', 'none', 'muted')));
   const c = r.source;
@@ -835,9 +930,9 @@ function renderRecipe(j) {
     const commit = c && typeof c === 'object' ? c : {};
     unsigned.append(el('p', RECIPE_COMMIT_NOTE, 'muted'),
       section('source commit',
-        isText(commit.commit) ? el('p', visibleDescription(commit.commit), 'argline', true) : el('p', 'none', 'muted')),
+        isText(commit.commit) ? el('p', visible(commit.commit), 'argline', true) : el('p', 'none', 'muted')),
       section('subject line of that commit',
-        isText(commit.subject) && commit.subject !== '' ? el('p', visibleDescription(commit.subject), undefined, true) : el('p', 'none', 'muted')));
+        isText(commit.subject) && commit.subject !== '' ? el('p', visible(commit.subject), undefined, true) : el('p', 'none', 'muted')));
   }
   nodes.push(unsigned);
   return nodes;
@@ -884,7 +979,7 @@ function showJob(j) {
   const band = $('jobband');
   band.textContent = labels ? labels.band : 'UNKNOWN REQUEST';
   band.className = 'band ' + (labels ? labels.cls : 'unknown');
-  $('jobheading').textContent = visible(labels ? labels.heading + scopeName(s) : 'A request of kind ' + String(j.kind));
+  $('jobheading').textContent = ascii(labels ? labels.heading + scopeName(s) : 'A request of kind ' + String(j.kind));
   $('jobreason').textContent = visible(j.reason);
   $('jobmatch').textContent = visible(j.match_code);
   setLink($('jobcontext'), j.context);
@@ -914,6 +1009,7 @@ function showJob(j) {
 $('jobapprove').onclick = async () => {
   const j = jobToSign();
   if (!j || shownJob.unknown) return;
+  const named = `${visible(j.match_code)}: `, what = `, ${visible(j.kind)} ${ascii(j.project)}`;
   busy = true; $('jobapprove').disabled = $('jobdecline').disabled = true; $('jobstatus').textContent = 'Touch your security key…';
   try {
     const opts = await api('/api/approve/start', {id: j.id});
@@ -923,9 +1019,11 @@ $('jobapprove').onclick = async () => {
     (pk.allowCredentials || []).forEach(c => c.id = b64u.dec(c.id));
     const cred = await navigator.credentials.get({publicKey: pk});
     await api('/api/approve/finish', {id: j.id, credential: toCredentialJSON(cred)});
-    $('jobstatus').textContent = 'Approved.';
+    sayOn('jobstatus', jobToSign()?.id === j.id, 'Approved.');
+    sayVerdict(named + 'approved' + what);
   } catch (e) {
-    $('jobstatus').textContent = 'Not approved: ' + e.message;
+    sayOn('jobstatus', jobToSign()?.id === j.id, 'Not approved: ' + e.message);
+    sayVerdict(named + 'not approved' + what + ': ' + visible(e.message));
   } finally {
     busy = false; releaseJobButtons(); setTimeout(refresh, 800);
   }
@@ -934,10 +1032,16 @@ $('jobapprove').onclick = async () => {
 $('jobdecline').onclick = async () => {
   const j = jobToSign();
   if (!j) return;
+  const named = `${visible(j.match_code)}: `, what = `, ${visible(j.kind)} ${ascii(j.project)}`;
   busy = true; $('jobapprove').disabled = $('jobdecline').disabled = true;
-  try { await api('/api/decline', {id: j.id}); $('jobstatus').textContent = 'Declined.'; }
-  catch (e) { $('jobstatus').textContent = e.message; }
-  finally { busy = false; releaseJobButtons(); setTimeout(refresh, 300); }
+  try {
+    await api('/api/decline', {id: j.id});
+    sayOn('jobstatus', jobToSign()?.id === j.id, 'Declined.');
+    sayVerdict(named + 'declined' + what);
+  } catch (e) {
+    sayOn('jobstatus', jobToSign()?.id === j.id, e.message);
+    sayVerdict(named + 'not declined' + what + ': ' + visible(e.message));
+  } finally { busy = false; releaseJobButtons(); setTimeout(refresh, 300); }
 };
 
 $('enrollbtn').onclick = async () => {

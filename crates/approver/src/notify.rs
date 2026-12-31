@@ -284,19 +284,17 @@ pub enum Channel {
 
 impl PushRequest {
     /// The line to log about this request's answer, `None` when it was
-    /// accepted. [`outcome`], naming what this request knows: the topic, or
-    /// that the token was a Live Activity's.
+    /// accepted. [`outcome`], naming what this request knows: that the token
+    /// was a Live Activity's. Never the address, which can be a secret.
     pub fn outcome(&self, status: u16, body: &[u8]) -> Option<String> {
         let line = outcome(self.channel, status, body)?;
-        Some(match self.channel {
-            Channel::Ntfy => format!("shoephoned: push to {}: HTTP {status}", self.url),
-            Channel::Apns
-                if unregistered(status, body)
-                    && self.headers.iter().any(|(_, v)| v == "liveactivity") =>
-            {
-                "shoephoned: apns rejected a Live Activity token as unregistered; dropped".into()
-            }
-            Channel::Apns => line,
+        let activity = self.channel == Channel::Apns
+            && unregistered(status, body)
+            && self.headers.iter().any(|(_, v)| v == "liveactivity");
+        Some(if activity {
+            "shoephoned: apns rejected a Live Activity token as unregistered; dropped".into()
+        } else {
+            line
         })
     }
 }
@@ -314,12 +312,20 @@ pub fn outcome(channel: Channel, status: u16, body: &[u8]) -> Option<String> {
             "shoephoned: apns rejected a device token as unregistered; the app re-registers on launch"
                 .into(),
         ),
+        // Apple's own words, which are a short reason. Nothing makes a server
+        // keep them short, so the line does.
         Channel::Apns => Some(format!(
             "shoephoned: apns HTTP {status}: {}",
             String::from_utf8_lossy(body)
+                .chars()
+                .take(MAX_REPLY_CHARS)
+                .collect::<String>()
         )),
     }
 }
+
+/// The most of a refusal's reply that goes into a log line.
+const MAX_REPLY_CHARS: usize = 200;
 
 fn unregistered(status: u16, body: &[u8]) -> bool {
     status == 410 || (status == 400 && String::from_utf8_lossy(body).contains("BadDeviceToken"))
@@ -634,6 +640,16 @@ impl Apns {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_reply_to_a_refused_push_is_cut() {
+        let body = "x".repeat(10_000);
+        let line = outcome(Channel::Apns, 500, body.as_bytes()).unwrap();
+        assert_eq!(
+            line,
+            format!("shoephoned: apns HTTP 500: {}", "x".repeat(MAX_REPLY_CHARS))
+        );
+    }
 
     /// The request's headers and body as one lowercase text, one header to a
     /// line.

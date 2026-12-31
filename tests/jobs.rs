@@ -231,6 +231,7 @@ async fn job_status_never_contains_manifest_values() {
 // ---------------------------------------------------------------------
 
 use serde_json::{Value, json};
+use shoephone::notify::NotifyConfig;
 use shoephone::store::{Store, sha256_hex};
 use ssh_key::PrivateKey;
 
@@ -631,11 +632,89 @@ async fn claim_is_single_use() {
     );
 }
 
+/// A result for an id this daemon never handed out is what an honest runner
+/// sends after the daemon was restored from an older backup, and also what a
+/// runner could make up. An `outcome_unknown` for one of its own projects is
+/// written down and announced without the id, so that it ends no job to come
+/// and needs no id the storage can keep (final security review, F2 and F3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_result_from_beyond_the_counter_is_recorded_without_its_id() {
+    let dir = scratch("jobs-never-handed-out");
+    let key = runner_key();
+    let other = runner_key();
+    let ca = dir.join("user_ca");
+    shoephone::ca::UserCa::generate("test CA")
+        .unwrap()
+        .write_openssh_file(&ca)
+        .unwrap();
+    let (topic, pushed) = fake_topic();
+    let mut config = test_config(
+        &dir,
+        &ca,
+        None,
+        &[("net", "r1"), ("web", "r2")],
+        &[("r1", &key), ("r2", &other)],
+    );
+    config.notify = Some(NotifyConfig {
+        url: topic,
+        token: None,
+        click: None,
+    });
+    let (client, _d) = start_config(config).await;
+    let rig = Rig::new(&client, "r1", &key);
+    let report = async |id: u64, result: &str, project: &str| {
+        let body = json!({ "id": id, "result": result, "project": project });
+        let reply = rig.post("/api/runner/finish", body, Some(id)).await;
+        reply.http
+    };
+
+    assert_eq!(report(4242, "applied", "net").await, 404);
+    assert_ne!(report(4242, "outcome_unknown", "web").await, 200);
+    // The next id to be handed out, and one no database keeps.
+    for id in [1, u64::MAX] {
+        assert_eq!(report(id, "outcome_unknown", "net").await, 200, "{id}");
+    }
+
+    let client = Arc::new(client);
+    let ledger = |client: Arc<shoephone::client::Client>| {
+        blocking(move || {
+            ureq::get(format!("{}/api/ledger", client.base()))
+                .call()
+                .unwrap()
+                .into_body()
+                .read_json::<Vec<serde_json::Value>>()
+                .unwrap()
+        })
+    };
+    let lines = ledger(client.clone()).await;
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    for line in &lines {
+        assert_eq!(line["kind"], "outcome_unknown", "{line}");
+        assert_eq!(line["host"], "net", "{line}");
+        assert!(line.get("id").is_none(), "{line}");
+    }
+    let wait = std::time::Duration::from_secs(5);
+    for _ in &lines {
+        pushed.recv_timeout(wait).unwrap();
+    }
+    assert!(
+        pushed
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .is_err()
+    );
+
+    assert_eq!(file_trust(&client, "net", b"tar").await, 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_job_result_is_ledgered_as_outcome_unknown() {
     let dir = scratch("jobs-unknown-result");
     let key = runner_key();
-    let (client, _d) = start_runners(&dir, &[("net", "r1")], &[("r1", &key)]).await;
+    let (_first, _d) = start_runners(&dir, &[("net", "r1")], &[("r1", &key)]).await;
+    // Ids up to here were handed out, to jobs this daemon no longer holds.
+    common::store(&dir).save_next_id(10_000).unwrap();
+    let ca = dir.join("user_ca");
+    let (client, _d) = start_everything(&dir, &ca, None, &[("net", "r1")], &[("r1", &key)]).await;
     let rig = Rig::new(&client, "r1", &key);
 
     let applied = rig
@@ -861,6 +940,8 @@ async fn finish_trusted_with_broken_ledger_is_refused() {
     }
     let dir = scratch("jobs-ledger-broken");
     let key = runner_key();
+    // So that the id reported for a forgotten job was once handed out.
+    common::store(&dir).save_next_id(10_000).unwrap();
     let (client, _d) = start_broken_disk(&dir, &[("net", "r1")], &[("r1", &key)]).await;
     let rig = Rig::new(&client, "r1", &key);
     let client = Arc::new(client);

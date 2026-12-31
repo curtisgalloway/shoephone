@@ -14,6 +14,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::json;
 use shoephone::api::{ApplyBody, JobStatus, TrustBody};
+use shoephone::ca::UserCaFiles as _;
 use shoephone::client::Client;
 use shoephone::runner::client::Fault;
 use shoephone::runner::config::{ProjectConfig, RunnerConfig, Source};
@@ -54,7 +55,19 @@ impl Fx {
         let key = runner_key();
         let daemon_dir = root.join("daemon");
         std::fs::create_dir_all(&daemon_dir).unwrap();
-        let (client, daemon) = start_runners(&daemon_dir, &[("web", "r1")], &[("r1", &key)]).await;
+        let ca_key = daemon_dir.join("user_ca");
+        shoephone::ca::UserCa::generate("test CA")
+            .unwrap()
+            .write_openssh_file(&ca_key)
+            .unwrap();
+        let config = test_config(
+            &daemon_dir,
+            &ca_key,
+            None,
+            &[("web", "r1")],
+            &[("r1", &key)],
+        );
+        let (client, daemon) = start_with_ids_handed_out(config).await;
         let key_file = root.join("runner.key");
         key.write_openssh_file(&key_file, LineEnding::LF).unwrap();
         std::fs::create_dir_all(root.join("plugins/registry/p")).unwrap();
@@ -873,6 +886,38 @@ async fn result_for_a_job_the_restarted_daemon_forgot_is_ledgered_outcome_unknow
         1,
         "nothing was re-applied"
     );
+}
+
+/// The same, of a daemon restored from a backup older than the job: its id
+/// is one the daemon has not handed out yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn result_for_a_job_newer_than_the_daemons_state_is_still_ledgered() {
+    let mut fx = Fx::new("older-state", CREATE_ONLY).await;
+    let runner = fx.runner().await;
+    let runner = fx.trusted(runner).await;
+    let id = fx.apply(r#"{"region":"west"}"#).await;
+    let runner = step(runner).await;
+    fx.approve(id).await;
+    runner.test_hooks_fault("/api/runner/finish", Fault::Unreachable);
+    let (runner, r) = try_step(runner).await;
+    assert!(r.is_err());
+    drop(runner);
+    let daemon_dir = fx.root.join("daemon");
+    remove_saved_state(&daemon_dir);
+    common::store(&daemon_dir).save_next_id(1).unwrap();
+    fx.restart_daemon().await;
+
+    let _runner = fx.runner().await;
+    let paths = ProjectPaths::new(&fx.cfg.state_dir, "web").unwrap();
+    assert_eq!(Journal::new(&paths).unfinished().unwrap(), None);
+    let ledger: Vec<serde_json::Value> = serde_json::from_str(&fx.ledger().await).unwrap();
+    assert!(
+        ledger
+            .iter()
+            .any(|e| e["kind"] == "outcome_unknown" && e["host"] == "web" && e.get("id").is_none()),
+        "{ledger:?}"
+    );
+    assert_eq!(count(&fx.record(), "arg:apply"), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

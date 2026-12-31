@@ -200,7 +200,7 @@ impl Fx {
                 },
             );
         }
-        let (client, daemon) = start_config(config).await;
+        let (client, daemon) = start_with_ids_handed_out(config).await;
         let (dir, base) = (daemon_dir.clone(), client.base().to_owned());
         let device = blocking(move || softkey::enroll(&dir, &base, "test-phone")).await;
         // A runner with no recipes lists no approver: a trust and an apply

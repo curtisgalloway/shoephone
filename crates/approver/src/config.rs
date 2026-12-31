@@ -99,7 +99,7 @@ pub struct Config {
 #[derive(Debug)]
 pub enum Error {
     /// It is not the TOML this expects.
-    Parse(toml::de::Error),
+    Parse(ParseError),
     /// It parses and says something the daemon will not do.
     Invalid(String),
 }
@@ -114,6 +114,188 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// What may be said of a configuration that does not parse: the line, and a
+/// reason made only of text that cannot come from the file. `toml`'s own
+/// `Display` shows the line itself, and a configuration can hold a secret.
+#[derive(Debug)]
+pub struct ParseError {
+    pub line: Option<usize>,
+    pub what: String,
+}
+
+impl std::error::Error for ParseError {}
+
+impl ParseError {
+    /// `error`, from parsing `text`.
+    pub fn new(text: &str, error: &toml::de::Error) -> Self {
+        let line = error
+            .span()
+            .and_then(|span| text.get(..span.start))
+            .map(|before| 1 + before.matches('\n').count());
+        Self {
+            line,
+            what: reason(error.message()),
+        }
+    }
+}
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(line) = self.line {
+            write!(f, "line {line}: ")?;
+        }
+        f.write_str(&self.what)
+    }
+}
+
+/// What `message`, from `toml` or `serde`, can be trusted to say. A value or
+/// a key in it can hold anything, the words and quotes of the message itself
+/// included, so none is searched for: what is kept is only what is fixed.
+/// The line says which key is meant.
+fn reason(message: &str) -> String {
+    // serde's kinds, which quote what the file holds and then, after the
+    // last ", expected ", say what our own types would take.
+    const KINDS: [(&str, &str); 5] = [
+        ("invalid type: ", "invalid type"),
+        ("invalid value: ", "invalid value"),
+        ("invalid length ", "invalid length"),
+        ("unknown variant `", "unknown variant"),
+        ("unknown field `", "unknown field"),
+    ];
+    if let Some((_, kind)) = KINDS.iter().find(|(start, _)| message.starts_with(start)) {
+        let none_to_expect = message.ends_with(", there are no variants")
+            || message.ends_with(", there are no fields");
+        return match message.rsplit_once(", expected ") {
+            Some((_, expected)) if !none_to_expect => format!("{kind}, expected {expected}"),
+            _ => (*kind).to_owned(),
+        };
+    }
+    // Our own field's name.
+    let name = message
+        .strip_prefix("missing field `")
+        .and_then(|rest| rest.strip_suffix('`'));
+    if name.is_some_and(|name| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    }) {
+        return message.to_owned();
+    }
+    for kind in ["duplicate key", "duplicate field"] {
+        if message.starts_with(kind) {
+            return kind.to_owned();
+        }
+    }
+    // A syntax error of `toml_parser`: a fixed description, then perhaps what
+    // it expected, which is fixed too (its `Expected` holds `&'static str`).
+    let description = message
+        .split_once(", expected ")
+        .map_or(message, |(description, _)| description);
+    if FIXED.contains(&description) {
+        return message.to_owned();
+    }
+    "not valid TOML".to_owned()
+}
+
+/// Every description `toml_parser` 1.1 writes, and the fixed messages of
+/// `toml` 1.1, `toml_datetime` 1.1 and the standard library that a
+/// configuration can draw. One a
+/// later release words otherwise is reported as "not valid TOML".
+const FIXED: [&str; 91] = [
+    "`_` may only go between digits",
+    "cannot recurse further; max recursion depth met",
+    "carriage return must be followed by newline",
+    "extra `=`",
+    "extra assignment between key-value pairs",
+    "extra comma in array",
+    "extra comma in inline table",
+    "integers with a radix cannot be signed",
+    "invalid basic string",
+    "invalid binary number",
+    "invalid boolean",
+    "invalid comment character",
+    "invalid date-time",
+    "invalid exponent",
+    "invalid float",
+    "invalid fraction",
+    "invalid hexadecimal number",
+    "invalid inline table element",
+    "invalid integer number",
+    "invalid key",
+    "invalid key-value pair",
+    "invalid literal string",
+    "invalid mantissa",
+    "invalid multi-line basic string",
+    "invalid multi-line literal string",
+    "invalid octal number",
+    "invalid string",
+    "invalid table",
+    "invalid unquoted key",
+    "invalid value",
+    "key with no value",
+    "keys cannot be multi-line basic strings",
+    "keys cannot be multi-line literal strings",
+    "missing array opening",
+    "missing assignment between key-value pairs",
+    "missing comma between array elements",
+    "missing comma between key-value pairs",
+    "missing comment start",
+    "missing escaped value",
+    "missing inline table opening",
+    "missing key for inline table element",
+    "missing opening quote",
+    "missing table open",
+    "missing value for key",
+    "missing value",
+    "radix must be lowercase",
+    "redundant integer number prefix",
+    "redundant numeric sign",
+    "string values must be quoted",
+    "too few unicode value digits",
+    "unclosed array table",
+    "unclosed array",
+    "unclosed inline table",
+    "unclosed table",
+    "unexpected `=` in array",
+    "unexpected content between comment and newline",
+    "unexpected content",
+    "unexpected key or value",
+    "unexpected leading zero",
+    "unexpected sign",
+    "unquoted keys cannot be empty",
+    "integer number overflowed",
+    "floating-point number overflowed",
+    "wanted string or table",
+    "wanted exactly 1 element, found 0 elements",
+    "wanted exactly 1 element, more than 1 element",
+    "expected empty array",
+    "expected empty table",
+    "invalid socket address syntax",
+    "invalid datetime",
+    "cannot extend value of type array with a dotted key",
+    "cannot extend value of type boolean with a dotted key",
+    "cannot extend value of type datetime with a dotted key",
+    "cannot extend value of type float with a dotted key",
+    "cannot extend value of type inline table with a dotted key",
+    "cannot extend value of type integer with a dotted key",
+    "cannot extend value of type string with a dotted key",
+    "cannot extend value of type table with a dotted key",
+    "expected table, found array",
+    "expected table, found boolean",
+    "expected table, found datetime",
+    "expected table, found float",
+    "expected table, found integer",
+    "expected table, found string",
+    "expected table, found table",
+    "expected table with exactly 1 entry, found empty table",
+    "invalid date",
+    "invalid time",
+    "invalid offset",
+    "recursion limit",
+    "could not allocate for string",
+];
 
 /// One recipe, as the daemon knows it.
 #[cfg_attr(feature = "test-hooks", derive(serde::Serialize))]
@@ -214,7 +396,8 @@ fn default_rp_name() -> String {
 impl Config {
     /// The configuration in `text`, checked.
     pub fn from_toml(text: &str) -> Result<Self, Error> {
-        let config: Config = toml::from_str(text).map_err(Error::Parse)?;
+        let config: Config =
+            toml::from_str(text).map_err(|e| Error::Parse(ParseError::new(text, &e)))?;
         config.validate().map_err(Error::Invalid)?;
         Ok(config)
     }

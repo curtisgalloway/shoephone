@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use shoephone_approver::ca::UserCa;
-use shoephone_approver::config::{Config, Error};
+use shoephone_approver::config::{Config, Error, ParseError};
 use shoephone_approver::host::Secrets;
 use shoephone_approver::notify::Apns;
 use shoephone_approver::store::sha256_hex;
@@ -16,17 +16,15 @@ use shoephone_approver::store::sha256_hex;
 const NO_FILE: &str = "/nonexistent";
 
 /// The configuration in `text`, held to the core's checks and to what a
-/// Worker cannot have. A parse error has what it quotes in double quotes
-/// taken out. The core's own refusals name hosts, principals, runners and
+/// Worker cannot have. A parse error is a [`ParseError`]: a line and a
+/// reason, with no value from the file. The core's own refusals name hosts, principals, runners and
 /// callers, because the operator needs them to find what is wrong. Neither
 /// ever holds a secret: the secrets have no place in this text, and one put
 /// there is refused by its key's name alone.
 pub fn worker_config(text: &str) -> Result<Config, String> {
-    let mut table: toml::Table = toml::from_str(text).map_err(|e| {
-        let at = e.span().map_or(0, |span| span.start);
-        let line = 1 + text.get(..at).map_or(0, |s| s.matches('\n').count());
-        format!("the configuration does not parse at line {line}")
-    })?;
+    let unparsed = |e: ParseError| format!("the configuration does not parse: {e}");
+    let mut table: toml::Table =
+        toml::from_str(text).map_err(|e| unparsed(ParseError::new(text, &e)))?;
     for (key, instead) in [
         ("listen", "a Worker has no listening address"),
         (
@@ -57,9 +55,14 @@ pub fn worker_config(text: &str) -> Result<Config, String> {
     if let Some(apns) = table.get_mut("apns").and_then(|v| v.as_table_mut()) {
         apns.insert("key_file".into(), NO_FILE.into());
     }
-    let text = toml::to_string(&table).map_err(|e| e.to_string())?;
-    let config = Config::from_toml(&text).map_err(|e| match e {
-        Error::Parse(e) => unquoted(e.message()),
+    let rewritten = toml::to_string(&table).map_err(|e| e.to_string())?;
+    let config = Config::from_toml(&rewritten).map_err(|e| match e {
+        // The line is the file's own, not the rewritten text's: the same
+        // complaint, where the file as written draws it.
+        Error::Parse(e) => unparsed(match Config::from_toml(text) {
+            Err(Error::Parse(own)) if own.what == e.what => own,
+            _ => ParseError { line: None, ..e },
+        }),
         Error::Invalid(why) => why,
     })?;
     if config.callers.as_ref().is_none_or(|c| c.is_empty()) {
@@ -69,16 +72,6 @@ pub fn worker_config(text: &str) -> Result<Config, String> {
         return Err("rp_origin must be https".into());
     }
     Ok(config)
-}
-
-/// `message` without what it quotes from the file.
-fn unquoted(message: &str) -> String {
-    message
-        .split('"')
-        .enumerate()
-        .map(|(i, part)| if i % 2 == 0 { part } else { "..." })
-        .collect::<Vec<_>>()
-        .join("\"")
 }
 
 /// `path` with its links resolved, refused if that is inside `repository`: a

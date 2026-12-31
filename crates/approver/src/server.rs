@@ -1947,7 +1947,7 @@ fn push_for_job(event: &JobEvent) -> Push {
         JobEvent::ApplyFailed { .. } => Push::ApplyFailed,
         JobEvent::Ran { .. } => Push::RecipeRan,
         JobEvent::RecipeFailed { .. } => Push::RecipeFailed,
-        JobEvent::OutcomeUnknown { .. } => Push::OutcomeUnknown,
+        JobEvent::OutcomeUnknown { .. } | JobEvent::Unissued { .. } => Push::OutcomeUnknown,
         JobEvent::Declined { .. } => Push::RequestDeclined,
         JobEvent::TimedOut { .. } => Push::RequestTimedOut,
         JobEvent::Killed { .. } => Push::JobKilled,
@@ -2347,6 +2347,22 @@ fn bind_algorithms(
         serde_json::from_value(value).map_err(|e| format!("rebuilding registration state: {e}"))?;
 
     Ok((ccr, reg))
+}
+
+/// Take the credential protection extension out of what a new security key
+/// is asked for.
+///
+/// `webauthn-rs` asks for `userVerificationRequired` protection while asking
+/// for user verification only as `preferred`, and Chromium refuses that pair
+/// (`NotSupportedError`), so no key could enroll on the web page. `preferred`
+/// stays: `required` would shut out keys without a PIN. Nothing relied on is
+/// lost: the library refuses an approval without user verification from a key
+/// that verified its holder when it enrolled.
+fn without_cred_protect(mut ccr: CreationChallengeResponse) -> CreationChallengeResponse {
+    if let Some(extensions) = ccr.public_key.extensions.as_mut() {
+        extensions.cred_protect = None;
+    }
+    ccr
 }
 
 /// Times out whatever waits past its limit in the shared gate, jobs and
@@ -3629,7 +3645,7 @@ async fn enroll_start(
             reg,
             started: now,
         });
-        Ok(Json(challenge))
+        Ok(Json(without_cred_protect(challenge)))
     })?
 }
 
@@ -3650,18 +3666,27 @@ async fn enroll_finish(
         check_code(&d, &body.code, now)?;
     }
     let reply = d.with(|inner| {
-        check_code(&d, &body.code, now)?;
+        let code = check_code(&d, &body.code, now)?;
+        let none = || {
+            Fail::new(
+                StatusCode::CONFLICT,
+                "no_ceremony",
+                "no enrollment in progress; start again",
+            )
+        };
+        // Another code's ceremony is left for its own code.
+        if inner
+            .enroll
+            .as_ref()
+            .is_some_and(|c| c.code_sha256 != code.sha256)
+        {
+            return Err(none());
+        }
         let ceremony = inner
             .enroll
             .take()
             .filter(|c| c.started + CEREMONY_TTL > now)
-            .ok_or_else(|| {
-                Fail::new(
-                    StatusCode::CONFLICT,
-                    "no_ceremony",
-                    "no enrollment in progress; start again",
-                )
-            })?;
+            .ok_or_else(none)?;
         let key = d
             .webauthn
             .finish_securitykey_registration(&body.credential, &ceremony.reg)
@@ -4926,7 +4951,7 @@ async fn runner_finish(
             },
         )
     } else {
-        d.with(|inner| finish_other(inner, now, &runner, &req, result))?
+        d.with(|inner| finish_other(&d, inner, now, &runner, &req, result))?
     }
 }
 
@@ -4998,6 +5023,7 @@ fn finish_project(inner: &mut Inner, now: SystemTime, req: &FinishBody) -> Resul
 }
 
 fn finish_other(
+    d: &Daemon,
     inner: &mut Inner,
     now: SystemTime,
     runner: &str,
@@ -5005,6 +5031,25 @@ fn finish_other(
     result: JobResult,
 ) -> Reply<serde_json::Value> {
     let project = finish_project(inner, now, req)?;
+    // An id at or above the counter was never handed out here: the daemon was
+    // restored from before the job was filed, or the runner made it up. A
+    // lost result is still written down and announced, without the id, so
+    // that it ends no job to come and names nothing the storage cannot keep.
+    // Anything else is refused, and the runner sends it again as unknown.
+    if inner.jobs.job(now, req.id).is_none() && req.id >= inner.grants.next_id() {
+        if result != JobResult::OutcomeUnknown {
+            return Err(Refusal::NoSuchRequest.into());
+        }
+        inner
+            .jobs
+            .finish_unissued(now, runner, &project)
+            .map_err(finish_failure)?;
+        d.host.log(&format!(
+            "shoephoned: {runner} reported job {} of {project}, an id never handed out here",
+            req.id
+        ));
+        return Ok(Json(serde_json::json!({})));
+    }
     inner
         .jobs
         .finish(now, runner, &project, req.id, result)
@@ -5505,6 +5550,13 @@ mod tests {
             (
                 E::OutcomeUnknown {
                     id,
+                    project: project.clone(),
+                    at,
+                },
+                Push::OutcomeUnknown,
+            ),
+            (
+                E::Unissued {
                     project: project.clone(),
                     at,
                 },

@@ -7,6 +7,9 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::admin::Url;
+use crate::client::loopback_host;
+use crate::config::ParseError;
 use crate::runner::approval::Approvers;
 use crate::runner::recipe::Recipe;
 
@@ -295,41 +298,27 @@ fn names_a_child(path: &str) -> bool {
 
 /// The runner acts on what the daemon answers, so the channel must be
 /// authenticated: `https://`, or plain `http://` only to a loopback host
-/// (`127.0.0.1`, `::1`, `localhost`), which never leaves the machine.
+/// (`localhost` or a loopback address), which never leaves the machine.
 pub fn check_daemon_url(url: &str) -> Result<(), String> {
     let refuse = || {
         Err(format!(
-            "daemon {url:?} must be an https:// URL (plain http:// only to 127.0.0.1, ::1 or localhost)"
+            "daemon {url:?} must be an https:// URL (plain http:// only to localhost or a loopback address)"
         ))
     };
-    let (scheme, rest) = match url.split_once("://") {
-        Some(parts) => parts,
-        None => return refuse(),
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // The parser reads past an empty address and drops an empty user name.
+    let authority = url
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
+        .unwrap_or_default();
     if authority.is_empty() || authority.contains('@') {
         return refuse();
     }
-    match scheme {
+    let Ok(parsed) = Url::parse(url) else {
+        return refuse();
+    };
+    match parsed.scheme() {
         "https" => Ok(()),
-        "http" => {
-            let host = if let Some(v6) = authority.strip_prefix('[') {
-                match v6.split_once(']') {
-                    Some((host, port)) if port.is_empty() || port.starts_with(':') => host,
-                    _ => return refuse(),
-                }
-            } else {
-                match authority.split_once(':') {
-                    Some((host, _port)) => host,
-                    None => authority,
-                }
-            };
-            if matches!(host, "127.0.0.1" | "::1" | "localhost") {
-                Ok(())
-            } else {
-                refuse()
-            }
-        }
+        "http" if parsed.host_str().is_some_and(loopback_host) => Ok(()),
         _ => refuse(),
     }
 }
@@ -348,8 +337,8 @@ impl RunnerConfig {
     pub fn from_file(path: &Path) -> Result<RunnerConfig, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let cfg: RunnerConfig =
-            toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let cfg: RunnerConfig = toml::from_str(&text)
+            .map_err(|e| format!("{}: {}", path.display(), ParseError::new(&text, &e)))?;
         cfg.validate()?;
         Ok(cfg)
     }

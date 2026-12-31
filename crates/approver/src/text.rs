@@ -7,8 +7,8 @@
 //! whole upload or a finished run over a character.
 //!
 //! The approve page keeps a copy of the two rules in its own script
-//! (`assets/approve.html`, `recipeUnseen` and `PLAIN_ASCII`); a test holds
-//! the copy to these functions.
+//! (`assets/approve.html`, `UNSEEN` and `PLAIN_ASCII`); a test holds the
+//! copy to these functions.
 
 /// True for a character a reader may not see, may take for a space, or
 /// that changes how its neighbors are laid out: every control character,
@@ -32,7 +32,8 @@ pub fn unseen(c: char) -> bool {
 /// True for one line of text a person can read safely: nothing [`unseen`],
 /// and at most `max` characters. Empty is allowed. The rule for a recipe's
 /// description, a catalog's texts and a run report's field values. The
-/// Terraform display keeps its own rules.
+/// approve page shows Terraform text under a stricter rule, printable ASCII
+/// only.
 pub fn readable(text: &str, max: usize) -> bool {
     text.chars().count() <= max && !text.chars().any(unseen)
 }

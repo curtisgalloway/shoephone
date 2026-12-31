@@ -89,10 +89,51 @@ fn send_ntfy(agent: &ureq::Agent, request: &PushRequest) -> Result<(), String> {
     }
     let resp = req
         .send(&request.body[..])
-        .map_err(|e| format!("shoephoned: push to {}: {e}", request.url))?;
+        .map_err(|e| format!("shoephoned: push: {}", without_url(&e)))?;
     match request.outcome(resp.status().as_u16(), b"") {
         None => Ok(()),
         Some(line) => Err(line),
+    }
+}
+
+/// `e` with no part of the address or of the reply in it. Only what is known
+/// to hold neither is passed on: a redirect ureq cannot read is printed with
+/// its whole `Location`, and a TLS or I/O error can name the host.
+fn without_url(e: &ureq::Error) -> String {
+    match e {
+        ureq::Error::StatusCode(status) => format!("HTTP {status}"),
+        ureq::Error::Io(e) => match e.get_ref().and_then(|e| e.downcast_ref()) {
+            Some(tls) => tls_failure(tls).into(),
+            // What the standard library calls a failed lookup. It has no
+            // stable name to match on.
+            None if e.kind().to_string() == "uncategorized error" => {
+                "name lookup failed or no connection".into()
+            }
+            None => format!("io: {}", e.kind()),
+        },
+        ureq::Error::Rustls(e) => tls_failure(e).into(),
+        // A fixed string of ureq's own.
+        ureq::Error::Tls(why) => format!("TLS: {why}"),
+        ureq::Error::Timeout(which) => format!("timeout: {which}"),
+        ureq::Error::HostNotFound => "host not found".into(),
+        ureq::Error::ConnectionFailed => "connection failed".into(),
+        ureq::Error::TooManyRedirects => "too many redirects".into(),
+        ureq::Error::Protocol(_) => "protocol error".into(),
+        ureq::Error::BadUri(_) => "bad uri".into(),
+        ureq::Error::RequireHttpsOnly(_) => "configured for https only".into(),
+        ureq::Error::ConnectProxyFailed(_) => "CONNECT proxy failed".into(),
+        _ => "could not be sent".into(),
+    }
+}
+
+/// What kind of TLS failure, in fixed words: the error itself can name the
+/// host.
+fn tls_failure(e: &rustls::Error) -> &'static str {
+    match e {
+        rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented => {
+            "TLS: the server's certificate was refused"
+        }
+        _ => "TLS handshake failed",
     }
 }
 
@@ -110,7 +151,7 @@ async fn send_apns(client: &reqwest::Client, request: PushRequest) -> Result<(),
         .body(request.body.clone())
         .send()
         .await
-        .map_err(|e| failed(&e))?;
+        .map_err(|e| failed(&e.without_url()))?;
     let status = resp.status().as_u16();
     let body = resp.text().await.unwrap_or_default();
     match request.outcome(status, body.as_bytes()) {
@@ -123,12 +164,80 @@ async fn send_apns(client: &reqwest::Client, request: PushRequest) -> Result<(),
 mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::sync::Arc;
     use std::time::SystemTime;
 
     use super::*;
     use crate::notify::{Apns, ApnsConfig, Notifier, NotifyConfig, Push};
 
     const TEST_P8: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg+oKoPfDu7DflZp9l\nfOKPyvzrLjlwKeVXUXXgQCY5nr2hRANCAAS5mnKOiUa2BySN8XGctQKpHZYocfQ/\nWsawjDiBH7HeZz2NDpnF/f3x2j2+VT0soQ250J0rZngMDhnfYg2YrC2H\n-----END PRIVATE KEY-----\n";
+
+    /// Self-signed, for `localhost`, trusted by nobody and used only here.
+    const TEST_CERT: &str = "-----BEGIN CERTIFICATE-----\nMIIBSzCB86ADAgECAgkA7BR85G3nT38wCgYIKoZIzj0EAwIwFzEVMBMGA1UEAwwM\ndGVzdC5pbnZhbGlkMCAXDTI2MTIzMTAzMDAyNFoYDzIxMjYxMjA3MDMwMDI0WjAX\nMRUwEwYDVQQDDAx0ZXN0LmludmFsaWQwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNC\nAARbPerMV7qdQY47FRQ0BKvcQfo/qFlzAXy4j7hRzCw7n1MmJJL89qr0++Glltrt\ncQulGaVKnSdJOvqxzp1Wd9rqoyYwJDAUBgNVHREEDTALgglsb2NhbGhvc3QwDAYD\nVR0TAQH/BAIwADAKBggqhkjOPQQDAgNHADBEAiBX8Cm/I6SnmEsVJqPDO+ZhP8Ow\nzjKuARrEO35HYocOqgIgDWXwmzpuhmA+HtVbB3lYmIYMkMHR/zlt1B9hhWbVmo4=\n-----END CERTIFICATE-----\n";
+    const TEST_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgn8r3lsk0C9LztSqR\n+TCLn1xgu207Mt+4OinUc2Jx3fihRANCAARbPerMV7qdQY47FRQ0BKvcQfo/qFlz\nAXy4j7hRzCw7n1MmJJL89qr0++GlltrtcQulGaVKnSdJOvqxzp1Wd9rq\n-----END PRIVATE KEY-----\n";
+
+    /// A TLS server with that certificate, for one connection.
+    fn untrusted_tls(listener: TcpListener) -> std::thread::JoinHandle<()> {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from_pem_slice(TEST_CERT.as_bytes()).unwrap()],
+                PrivateKeyDer::from_pem_slice(TEST_KEY.as_bytes()).unwrap(),
+            )
+            .unwrap();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut tls = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            // Ends when the client gives up on the certificate.
+            while tls.complete_io(&mut sock).is_ok() && tls.is_handshaking() {}
+        })
+    }
+
+    /// An operator can tell these apart from the line alone, and neither
+    /// line names the host or the path.
+    #[test]
+    fn a_failed_certificate_and_a_failed_lookup_are_told_apart() {
+        let sender = Sender::new(false).unwrap();
+        let line = |url: String| {
+            let request = Notifier::new(NotifyConfig {
+                url,
+                token: None,
+                click: None,
+            })
+            .request(Push::RequestWaiting);
+            send_ntfy(&sender.agent, &request).unwrap_err()
+        };
+        let (listener, port) = listen();
+        let server = untrusted_tls(listener);
+        assert_eq!(
+            line(format!("https://localhost:{port}/s3cret-topic")),
+            "shoephoned: push: TLS: the server's certificate was refused"
+        );
+        server.join().unwrap();
+
+        // A machine whose resolver answers `.invalid` fails here.
+        assert_eq!(
+            line("https://s3cret-host.invalid/s3cret-topic".to_owned()),
+            "shoephoned: push: name lookup failed or no connection"
+        );
+
+        let (listener, port) = listen();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.read(&mut [0; 1024]).unwrap();
+            sock.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").unwrap();
+        });
+        assert_eq!(
+            line(format!("https://localhost:{port}/s3cret-topic")),
+            "shoephoned: push: TLS handshake failed"
+        );
+        server.join().unwrap();
+    }
 
     /// Accept one connection, answer with `status`, and hand back the raw
     /// request.
@@ -220,6 +329,61 @@ mod tests {
         drop(listener);
         let request = topic(port).request(Push::WindowOpened);
         assert!(send_ntfy(&sender.agent, &request).is_err());
+    }
+
+    /// A topic's address can be its password, and APNs' ends in the device
+    /// token: no failure names either (final security review, S5).
+    #[test]
+    fn a_failure_never_names_the_address() {
+        let sender = Sender::new(false).unwrap();
+        let topic = |url: String| {
+            Notifier::new(NotifyConfig {
+                url,
+                token: None,
+                click: None,
+            })
+            .request(Push::RequestWaiting)
+        };
+        let (listener, port) = listen();
+        let receiver = receive_one(listener, "403 Forbidden");
+        let (closed, gone) = listen();
+        drop(closed);
+        // A redirect ureq cannot read is printed with its whole `Location`.
+        let (echoing, echo) = listen();
+        let echoer = receive_one(echoing, "302 Found\r\nLocation: /s3cret-topic-\u{e9}");
+        for url in [
+            format!("http://127.0.0.1:{echo}/s3cret-topic"),
+            format!("http://127.0.0.1:{port}/s3cret-topic"),
+            format!("http://127.0.0.1:{gone}/s3cret-topic"),
+            "s3cret-topic".to_owned(),
+            "http://s3cret-topic .invalid/".to_owned(),
+        ] {
+            let line = send_ntfy(&sender.agent, &topic(url)).unwrap_err();
+            assert!(line.starts_with("shoephoned: push"), "{line}");
+            assert!(!line.contains("s3cret"), "{line}");
+        }
+        receiver.join().unwrap();
+        echoer.join().unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = apns_client().unwrap();
+        for url in [
+            format!("http://127.0.0.1:{gone}/3/device/0badc0ffee"),
+            "0badc0ffee".to_owned(),
+        ] {
+            let request = PushRequest {
+                channel: Channel::Apns,
+                url,
+                headers: Vec::new(),
+                body: Vec::new(),
+            };
+            let line = rt.block_on(send_apns(&client, request)).unwrap_err();
+            assert!(line.starts_with("shoephoned: apns"), "{line}");
+            assert!(!line.contains("0badc0ffee"), "{line}");
+        }
     }
 
     #[test]

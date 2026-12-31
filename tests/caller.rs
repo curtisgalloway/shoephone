@@ -213,6 +213,51 @@ async fn the_cli_signs_once_it_has_a_key_and_a_name() {
     .await;
 }
 
+/// Plain http to another machine (final security review, S1): refused when
+/// there is a key to sign with, since what is signed could be replayed by
+/// whoever reads it; warned about, and done, when there is none. `0.0.0.0`
+/// reaches this machine and is not loopback by name.
+#[tokio::test]
+async fn plain_http_to_another_machine_is_refused_with_a_key_and_warned_about_without() {
+    let m = Machine::new("plain-http");
+    let public = m.keygen("agent");
+    let dir = scratch("caller-plain-http-daemon");
+    let (client, _d) = start_config(config(&dir, None, &runner_key())).await;
+    let here = client.base().to_owned();
+    let port = here.rsplit(':').next().unwrap().to_owned();
+    assert!(!public.is_empty());
+    blocking(move || {
+        let away = format!("http://0.0.0.0:{port}");
+        let warnings = |o: &Output| err(o).matches("not encrypted").count();
+
+        m.configure(&away, None);
+        let status = m.run(&["status"]);
+        assert_eq!(status.status.code(), Some(0), "{}", err(&status));
+        assert_eq!(warnings(&status), 1, "{}", err(&status));
+        assert_eq!(err(&status).lines().count(), 1, "{}", err(&status));
+
+        m.configure(&away, Some("agent"));
+        for args in [&["status"][..], &["request", "web01", "--reason", "x"]] {
+            let refused = m.run(args);
+            assert_eq!(refused.status.code(), Some(3), "{}", err(&refused));
+            assert!(err(&refused).contains("https://"), "{}", err(&refused));
+            assert!(out(&refused).is_empty(), "{}", out(&refused));
+        }
+        let doctor = m.run(&["doctor"]);
+        assert_eq!(doctor.status.code(), Some(3), "{}", err(&doctor));
+        assert!(err(&doctor).contains("https://"), "{}", err(&doctor));
+
+        // This machine by name needs neither.
+        for local in [here.clone(), here.replace("127.0.0.1", "localhost")] {
+            m.configure(&local, Some("agent"));
+            let status = m.run(&["status"]);
+            assert_eq!(status.status.code(), Some(0), "{}", err(&status));
+            assert_eq!(warnings(&status), 0, "{}", err(&status));
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_key_that_cannot_be_read_stops_the_cli_before_it_sends() {
     let m = Machine::new("unreadable");

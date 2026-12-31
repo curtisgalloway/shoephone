@@ -281,7 +281,11 @@ async fn an_alarm_nothing_waits_for_is_taken_down() {
 async fn the_storage_cases_hold_in_the_object() {
     let names = storage_cases::CASES.iter().map(|(name, _)| *name);
     let mut failed = Vec::new();
-    for name in names.chain(["a_nested_transaction_is_undone_with_the_outer_one"]) {
+    let atomic = [
+        "a_nested_transaction_is_undone_with_the_outer_one",
+        "an_id_it_cannot_keep_undoes_the_whole_step",
+    ];
+    for name in names.chain(atomic) {
         let (dir, _client) = started(&format!("case-{name}")).await;
         let status = blocking(move || hook(&dir, "POST", &format!("case/{name}"), None).0).await;
         if status != 200 {

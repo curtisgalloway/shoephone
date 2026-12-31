@@ -287,6 +287,17 @@ pub fn test_config(
     }
 }
 
+/// [`start_config`] for a daemon that has already handed out every id below
+/// 10,000, so that a test can plant in a runner's journal the id of a job the
+/// daemon no longer holds. No other id can be reported to it.
+pub async fn start_with_ids_handed_out(config: Config) -> (Client, Running) {
+    let dir = config.state_dir.clone();
+    // Started first: the Worker's storage is reached through a daemon.
+    let _first = start_config(config.clone()).await;
+    store(&dir).save_next_id(10_000).unwrap();
+    start_config(config).await
+}
+
 /// Start a daemon with exactly `config`, on a port of its own. With
 /// `SHOEPHONE_TEST_RESTART=1` it is [`start_forgetful`] instead.
 pub async fn start_config(config: Config) -> (Client, Running) {

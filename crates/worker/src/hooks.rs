@@ -297,8 +297,28 @@ impl Shoephone {
 }
 
 /// The cases only a storage with transactions can be asked.
-const ATOMIC_CASES: &[(&str, storage_cases::Case)] =
-    &[("a_nested_transaction_is_undone_with_the_outer_one", nested)];
+const ATOMIC_CASES: &[(&str, storage_cases::Case)] = &[
+    ("a_nested_transaction_is_undone_with_the_outer_one", nested),
+    ("an_id_it_cannot_keep_undoes_the_whole_step", unkeepable_id),
+];
+
+/// An id the database would not give back the same is a refused statement:
+/// the step is undone even by a caller that goes on past the error.
+fn unkeepable_id(storage: Box<dyn Storage>) {
+    let line =
+        serde_json::json!({ "at": 1, "kind": "outcome_unknown", "host": "net", "id": 1u64 << 53 });
+    let line: LedgerEntry = serde_json::from_value(line).unwrap();
+    type Refused = fn(&dyn Storage, &LedgerEntry) -> bool;
+    let refused: Refused =
+        |storage, line| storage.append_ledger(std::slice::from_ref(line)).is_err();
+    let done = storage.atomic(&mut || {
+        storage.save_state("inside")?;
+        assert!(refused(storage.as_ref(), &line));
+        Ok(())
+    });
+    assert!(done.is_err());
+    assert!(storage.load_state().is_err());
+}
 
 fn nested(storage: Box<dyn Storage>) {
     storage.save_state("before").unwrap();

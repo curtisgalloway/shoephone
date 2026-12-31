@@ -155,7 +155,15 @@ impl FileStorage {
                 .parse()
                 .map_err(|e| format!("parsing {}: {e}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Ok(self.highest_ledger_id()?.map_or(1, |n| n + 1))
+                let Some(highest) = self.highest_ledger_id()? else {
+                    return Ok(1);
+                };
+                highest.checked_add(1).ok_or_else(|| {
+                    format!(
+                        "{} names id {highest}, the largest there is: no id is left to hand out",
+                        self.ledger_path().display()
+                    )
+                })
             }
             Err(e) => Err(format!("reading {}: {e}", path.display())),
         }

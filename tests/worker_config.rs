@@ -126,7 +126,8 @@ fn an_origin_that_is_not_https_is_refused() {
 fn the_cores_own_checks_run() {
     let text = good().replace("agent-admin:web01", "agent admin");
     refused(&text, &["whitespace"]);
-    refused(&top("surprise = 1"), &["surprise"]);
+    // The key is named by its line: a key can be anything, a secret included.
+    refused(&top("surprise = 1"), &["line 1: unknown field"]);
 }
 
 #[test]
@@ -258,5 +259,199 @@ fn only_the_token_itself_after_bearer_matches() {
         Some(format!("Basic {token}")),
     ] {
         assert!(!bearer_matches(&token, header.as_deref()), "{header:?}");
+    }
+}
+
+/// A configuration that does not parse is reported by line and reason, with
+/// nothing from the file, by all three programs (final security review, S7):
+/// the line at fault may hold a secret.
+#[test]
+fn a_parse_error_names_the_line_and_quotes_nothing() {
+    let dir = common::scratch("parse-errors");
+    let file = dir.join("config.toml");
+    let check = |who: &str, why: String, line: usize| {
+        assert!(why.contains(&format!("line {line}: ")), "{who}: {why}");
+        for secret in ["hunter2", "424242"] {
+            assert!(!why.contains(secret), "{who}: {why}");
+        }
+    };
+    let at_line_3 = |bad: &str, good: &str| format!("# one\n# two\n{bad}\n{good}");
+    let runner = include_str!("fixtures/runner-terraform-only.toml");
+    // Not TOML, a string for a boolean or a number, one with a quote in it,
+    // and a number for a string.
+    for (daemon_line, runner_line) in [
+        ("rp_name = hunter2", "name = hunter2"),
+        (
+            "allow_synced_credentials = \"hunter2\"",
+            "log_days = \"hunter2\"",
+        ),
+        (
+            "allow_synced_credentials = \"a\\\"hunter2\"",
+            "log_days = \"a\\\"hunter2\"",
+        ),
+        ("rp_name = 424242", "git = 424242"),
+    ] {
+        let text = at_line_3(daemon_line, &good());
+        check("worker", worker_config(&text).unwrap_err(), 3);
+        std::fs::write(&file, &text).unwrap();
+        check(
+            "daemon",
+            shoephone::native::config_from_file(&file).unwrap_err(),
+            3,
+        );
+        let key = runner_line.split(' ').next().unwrap();
+        let rest: String = runner
+            .lines()
+            .filter(|l| !l.starts_with(&format!("{key} =")))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        std::fs::write(&file, at_line_3(runner_line, &rest)).unwrap();
+        let why = shoephone::runner::config::RunnerConfig::from_file(&file).unwrap_err();
+        check("runner", why, 3);
+    }
+    // A word that is none of those allowed.
+    let text = format!("{runner}\n[approval]\nterraform = \"hunter2\"\n");
+    std::fs::write(&file, &text).unwrap();
+    let why = shoephone::runner::config::RunnerConfig::from_file(&file).unwrap_err();
+    check("runner", why, runner.lines().count() + 3);
+}
+
+/// The same of a value or a key made to look like the parser's own words,
+/// wherever either can stand: neither `Display` nor `Debug` holds it.
+#[test]
+fn a_parse_error_holds_nothing_from_the_file_however_it_is_written() {
+    const MARK: &str = "zq9mark";
+    // As TOML writes them inside a basic string.
+    let values = [
+        "zq9mark",
+        "x`zq9mark",
+        "x` zq9mark",
+        "x\\\"zq9mark",
+        "x\\\\zq9mark",
+        "x, expected `zq9mark",
+        "x`, expected `zq9mark`, expected zq9mark",
+    ];
+    // `@` is where the value or key goes.
+    let either = [
+        "rp_name = @zq",
+        "rp_name = \"@",
+        "\"@\" = 1",
+        "\"@\" = 1\n\"@\" = 2",
+        "[\"@\"]\n[\"@\"]",
+        "[table.\"@\"]\n[table.\"@\"]",
+        "a = { \"@\" = 1, \"@\" = 2 }",
+        "\"@\"",
+        "rp_name = \"ok\" \"@\"",
+        "rp_name = [\"@\" \"@\"]",
+        "rp_name = { \"@\" }",
+    ];
+    let daemon = [
+        "allow_synced_credentials = \"@\"",
+        "listen = \"@\"",
+        "rp_name = { \"@\" = 1 }",
+        "principals = \"@\"",
+        "[policy]\nmax_requests = \"@\"",
+    ];
+    let runner = [
+        "[approval]\nterraform = \"@\"",
+        "[approval]\nterraform = { \"@\" = 1 }",
+        "[approval]\nmax_age_minutes = \"@\"",
+        "[projects.zz.variables]\nk = \"@\"",
+        "[projects.zz.variables]\nk = { \"@\" = \"x\" }",
+        "[projects.zz.variables]\nk = { value = \"x\", \"@\" = \"y\" }",
+        "[projects.zz.variables]\nk = { value = [\"@\"] }",
+    ];
+    let dir = common::scratch("parse-errors-marked");
+    let file = dir.join("config.toml");
+    let example = include_str!("fixtures/runner-terraform-only.toml");
+    let clean = |shape: &str, who: &str, said: String| {
+        assert!(!said.contains(MARK), "{who}: {shape:?}: {said}");
+    };
+    let mut refused = 0;
+    for value in values {
+        let numbers = [format!("name = 424242\n# {value}")];
+        for shape in either.iter().chain(&daemon) {
+            let shape = shape.replace('@', value);
+            let text = format!("{shape}\n{}", good());
+            let read = shoephone::config::Config::from_toml(&text);
+            if let Err(e @ shoephone::config::Error::Parse(_)) = read {
+                refused += 1;
+                clean(&shape, "daemon", format!("{e} {e:?}"));
+            }
+            if let Err(why) = worker_config(&text)
+                && why.contains("does not parse")
+            {
+                clean(&shape, "worker", why);
+            }
+        }
+        for shape in either
+            .iter()
+            .chain(&runner)
+            .map(|s| s.to_string())
+            .chain(numbers)
+        {
+            let shape = shape.replace('@', value);
+            // A top-level key goes first and a table last.
+            let text = if shape.starts_with('[') {
+                format!("{example}\n{shape}\n")
+            } else {
+                format!("{shape}\n{example}")
+            };
+            std::fs::write(&file, text).unwrap();
+            // What parsed and was refused by a rule of its own is not a parse
+            // error.
+            if let Err(why) = shoephone::runner::config::RunnerConfig::from_file(&file)
+                && why.contains("line ")
+            {
+                refused += 1;
+                clean(&shape, "runner", why);
+            }
+        }
+    }
+    assert!(refused > 150, "{refused}");
+}
+
+/// The fixed words of the locked `toml`'s less common refusals are kept, one
+/// of each kind: an operator is told what is wrong, not only where.
+#[test]
+fn a_parse_error_keeps_each_fixed_reason() {
+    let daemon = [
+        ("a = {}\n[a.b]", "of type inline table with a dotted key"),
+        ("a = 1\na.b = 2", "of type integer with a dotted key"),
+        ("a = \"\"\na.b = 2", "of type string with a dotted key"),
+        ("a = 1.5\na.b = 2", "of type float with a dotted key"),
+        ("a = true\na.b = 2", "of type boolean with a dotted key"),
+        (
+            "a = 2026-01-01\na.b = 2",
+            "of type datetime with a dotted key",
+        ),
+        ("a = []\na.b = 2", "of type array with a dotted key"),
+        ("a = 2026-13-01", "invalid date"),
+        ("a = 25:00:00", "invalid time"),
+        ("a = 2026-01-01T00:00:00+9:00", "invalid offset"),
+        (&format!("{}b = 1", "a.".repeat(200)), "recursion limit"),
+    ];
+    for (shape, want) in daemon {
+        let why = match shoephone::config::Config::from_toml(&format!("{shape}\n{}", good())) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("{shape} parsed"),
+        };
+        assert!(why.contains(want), "{shape:?}: {why}");
+    }
+    let runner = [
+        ("{ off = 5 }", "expected table, found integer"),
+        ("{ off = \"\" }", "expected table, found string"),
+        ("{ off = { x = 1 } }", "expected empty table"),
+        ("{ off = [1] }", "expected empty array"),
+        ("{}", "wanted exactly 1 element, found 0 elements"),
+    ];
+    let dir = common::scratch("parse-errors-fixed");
+    let file = dir.join("config.toml");
+    let example = include_str!("fixtures/runner-terraform-only.toml");
+    for (value, want) in runner {
+        let text = format!("{example}\n[approval]\nterraform = {value}\n");
+        std::fs::write(&file, text).unwrap();
+        let why = shoephone::runner::config::RunnerConfig::from_file(&file).unwrap_err();
+        assert!(why.contains(want), "{value}: {why}");
     }
 }

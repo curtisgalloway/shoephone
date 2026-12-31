@@ -4,6 +4,7 @@
 //! translation of every failure into the exit-code vocabulary.
 
 use std::fmt;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -11,6 +12,7 @@ use ssh_key::PrivateKey;
 use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig};
 
+use crate::admin::Url;
 use crate::api::*;
 use crate::exit::Status;
 use crate::request_auth::CALLER;
@@ -30,6 +32,9 @@ pub enum Error {
     Daemon { http: u16, reply: ErrorReply },
     /// The daemon answered something this client does not understand.
     Protocol(String),
+    /// The daemon answered with a redirect, which no client of it follows.
+    /// `to` is the scheme and host it named, and no more of the address.
+    Redirected { http: u16, to: Option<String> },
 }
 
 impl fmt::Display for Error {
@@ -51,6 +56,13 @@ impl fmt::Display for Error {
             Error::Protocol(e) => {
                 write!(f, "unexpected reply from daemon: {}", printable(e))
             }
+            Error::Redirected { http, to } => {
+                write!(f, "the daemon answered HTTP {http}, a redirect")?;
+                if let Some(to) = to {
+                    write!(f, " to {}", printable(to))?;
+                }
+                write!(f, ", which is not followed: use the daemon's final address")
+            }
         }
     }
 }
@@ -65,6 +77,7 @@ impl Error {
             Error::Unreachable(_) => Status::Unreachable,
             Error::Ambiguous(_) => Status::RetryUnknown,
             Error::Protocol(_) => Status::RetryUnknown,
+            Error::Redirected { .. } => Status::Precondition,
             Error::Daemon { http, reply } => match reply.code.as_str() {
                 "unknown_host"
                 | "unknown_project"
@@ -146,23 +159,75 @@ impl From<ureq::Error> for Error {
     }
 }
 
-/// rustls with the platform verifier, so a private CA in the machine's trust
-/// store works; the same choice the runner's client makes.
-fn agent_config(timeout: Duration) -> ureq::config::Config {
-    agent_builder(timeout).build()
+/// Whether `host`, as a URL names it, is this machine: the word `localhost`
+/// or a loopback address. Every rule about plain http asks this.
+pub(crate) fn loopback_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+/// `base` as the `url` crate reads it, which is what the rules judge, so that
+/// what is connected to is the same host: `127.1` becomes `127.0.0.1`.
+pub(crate) fn as_parsed(base: &str) -> String {
+    let parsed = Url::parse(base).ok();
+    match parsed.filter(|u| matches!(u.scheme(), "http" | "https")) {
+        Some(url) => url.as_str().trim_end_matches('/').to_owned(),
+        None => base.trim_end_matches('/').to_owned(),
+    }
+}
+
+/// Whether `url` is plain http, and if so whether only to this machine.
+pub fn plain_http(url: &str) -> Option<PlainHttp> {
+    let Ok(parsed) = Url::parse(url) else {
+        // Not readable here, so not to be taken for this machine.
+        let plain = url.get(..7)?.eq_ignore_ascii_case("http://");
+        return plain.then_some(PlainHttp::Elsewhere);
+    };
+    (parsed.scheme() == "http").then(|| {
+        if parsed.host_str().is_some_and(loopback_host) {
+            PlainHttp::ThisMachine
+        } else {
+            PlainHttp::Elsewhere
+        }
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlainHttp {
+    ThisMachine,
+    Elsewhere,
+}
+
+fn agent_config(timeout: Duration, base: &str) -> ureq::config::Config {
+    agent_builder(timeout, base).build()
+}
+
+/// What every client of the daemon at `base` is built from. rustls with the
+/// platform verifier, so a private CA in the machine's trust store works.
 pub(crate) fn agent_builder(
     timeout: Duration,
+    base: &str,
 ) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     let tls = TlsConfig::builder()
         .root_certs(RootCerts::PlatformVerifier)
         .build();
-    Agent::config_builder()
+    // A redirect is an answer, and a refusal ([`decode`]): what is sent goes
+    // where the operator said and nowhere else.
+    let config = Agent::config_builder()
         .http_status_as_error(false)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
         .timeout_global(Some(timeout))
         .tls_config(tls)
-        .user_agent(concat!("shoephone/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("shoephone/", env!("CARGO_PKG_VERSION")));
+    // A proxy from the environment would be sent, in the clear, what was
+    // meant to stay on this machine.
+    if plain_http(base) == Some(PlainHttp::ThisMachine) {
+        config.proxy(None)
+    } else {
+        config
+    }
 }
 
 pub struct Client {
@@ -180,9 +245,10 @@ impl Client {
     /// Like [`Client::new`], but with an explicit global timeout instead of
     /// the default 15 seconds. For tests that need a short one.
     pub fn with_timeout(base: &str, timeout: Duration) -> Self {
+        let base = &as_parsed(base);
         Self {
-            agent: agent_config(timeout).into(),
-            base: base.trim_end_matches('/').to_owned(),
+            agent: agent_config(timeout, base).into(),
+            base: base.to_owned(),
             signer: None,
         }
     }
@@ -332,6 +398,14 @@ pub(crate) fn decode<T: DeserializeOwned>(
     mut resp: ureq::http::Response<ureq::Body>,
 ) -> Result<T, Error> {
     let http = resp.status().as_u16();
+    if resp.status().is_redirection() {
+        let to = resp
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .and_then(scheme_and_host);
+        return Err(Error::Redirected { http, to });
+    }
     let text = resp
         .body_mut()
         .read_to_string()
@@ -357,6 +431,13 @@ pub(crate) fn decode<T: DeserializeOwned>(
     Err(Error::Daemon { http, reply })
 }
 
+/// The scheme and host of an absolute address, without the user, port, path
+/// or query it may carry. `None` for a relative one.
+fn scheme_and_host(location: &str) -> Option<String> {
+    let uri: ureq::http::Uri = location.parse().ok()?;
+    Some(format!("{}://{}", uri.scheme_str()?, uri.host()?))
+}
+
 /// What a person is told when the daemon refuses a request's time.
 fn clock_message(ours: u64, daemons: u64) -> String {
     let way = if ours < daemons { "behind" } else { "ahead of" };
@@ -369,6 +450,7 @@ fn clock_message(ours: u64, daemons: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runner::config::check_daemon_url;
 
     fn daemon(code: &str, http: u16) -> Error {
         Error::Daemon {
@@ -380,6 +462,36 @@ mod tests {
                 now: None,
             },
         }
+    }
+
+    /// The runner, `shoephoned remote` and the CLI say the same of every
+    /// way of writing an address.
+    #[test]
+    fn every_rule_about_plain_http_reads_an_address_alike() {
+        for (host, here) in [
+            ("127.0.0.1", true),
+            ("127.0.0.2", true),
+            ("127.1", true),
+            ("0x7f.0.0.1", true),
+            ("127.0.0.1.", true),
+            ("[::1]", true),
+            ("localhost", true),
+            ("LocalHost", true),
+            ("localhost.", false),
+            ("[::ffff:127.0.0.1]", false),
+            ("127.0.0.1.example.internal", false),
+            ("0.0.0.0", false),
+            ("10.0.0.1", false),
+        ] {
+            let url = format!("http://{host}:7391");
+            let said = plain_http(&url) == Some(PlainHttp::ThisMachine);
+            assert_eq!(said, here, "{url}");
+            assert_eq!(check_daemon_url(&url).is_ok(), here, "{url}");
+            assert_eq!(crate::remote::daemon_url(&url).is_ok(), here, "{url}");
+        }
+        assert_eq!(as_parsed("HTTP://127.1:9/"), "http://127.0.0.1:9");
+        assert_eq!(plain_http("https://approve.example"), None);
+        assert_eq!(plain_http("http://[nonsense"), Some(PlainHttp::Elsewhere));
     }
 
     #[test]
@@ -461,7 +573,7 @@ mod tests {
 
     #[test]
     fn the_agent_verifies_tls_with_the_platform_verifier() {
-        let config = agent_config(Duration::from_secs(1));
+        let config = agent_config(Duration::from_secs(1), "https://approve.example");
         assert!(matches!(
             config.tls_config().root_certs(),
             RootCerts::PlatformVerifier
