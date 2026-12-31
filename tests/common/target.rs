@@ -32,7 +32,11 @@ pub fn skips_on_worker(why: &str) -> bool {
         let test = std::thread::current();
         let name = test.name().unwrap_or("?");
         // Written so that the test harness does not capture it.
-        writeln!(std::io::stderr(), "SKIP {name}: {why}").unwrap();
+        // One write that starts its own line: the script counts these lines, and
+        // another test may be in the middle of one.
+        std::io::stderr()
+            .write_all(format!("\nSKIP {name}: {why}\n").as_bytes())
+            .unwrap();
     }
     on_worker()
 }
