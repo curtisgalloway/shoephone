@@ -3650,18 +3650,27 @@ async fn enroll_finish(
         check_code(&d, &body.code, now)?;
     }
     let reply = d.with(|inner| {
-        check_code(&d, &body.code, now)?;
+        let code = check_code(&d, &body.code, now)?;
+        let none = || {
+            Fail::new(
+                StatusCode::CONFLICT,
+                "no_ceremony",
+                "no enrollment in progress; start again",
+            )
+        };
+        // Another code's ceremony is left for its own code.
+        if inner
+            .enroll
+            .as_ref()
+            .is_some_and(|c| c.code_sha256 != code.sha256)
+        {
+            return Err(none());
+        }
         let ceremony = inner
             .enroll
             .take()
             .filter(|c| c.started + CEREMONY_TTL > now)
-            .ok_or_else(|| {
-                Fail::new(
-                    StatusCode::CONFLICT,
-                    "no_ceremony",
-                    "no enrollment in progress; start again",
-                )
-            })?;
+            .ok_or_else(none)?;
         let key = d
             .webauthn
             .finish_securitykey_registration(&body.credential, &ceremony.reg)

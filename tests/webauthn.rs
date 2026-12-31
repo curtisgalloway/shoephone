@@ -1850,3 +1850,54 @@ async fn the_rows_an_approval_and_an_hour_of_polls_write() {
     })
     .await;
 }
+
+/// A code opens the ceremony it was started with and no other (final security
+/// review, S6): finishing under a code issued since would enroll the earlier
+/// name and use up the later code.
+#[tokio::test]
+async fn an_enrollment_finishes_only_under_the_code_it_started_with() {
+    let dir = scratch("enroll-code");
+    let (client, _daemon) = start(&dir).await;
+    let base = client.base().to_owned();
+    tokio::task::spawn_blocking(move || {
+        let agent = test_agent();
+        let (key, ccr) = enroll_start(&dir, &base, &agent, "first");
+        let challenge = b64url(ccr.public_key.challenge.as_slice());
+        let credential = key.register(&challenge, 0x45);
+        let open = |code: &str, name: &str| {
+            common::store(&dir)
+                .save_enroll_code(&EnrollCode {
+                    sha256: sha256_hex(code),
+                    device_name: name.to_owned(),
+                    expires_at: now_unix() + 600,
+                    failures: 0,
+                })
+                .unwrap()
+        };
+        let finish = |code: &str| {
+            agent
+                .post(format!("{base}/api/enroll/finish"))
+                .send_json(json!({ "code": code, "credential": &credential }))
+                .unwrap()
+        };
+        open("LATERONE", "second");
+        expect_error(finish("LATERONE"), 409, "no_ceremony");
+        let store = common::store(&dir);
+        assert_eq!(
+            store.load_enroll_code().unwrap().unwrap().device_name,
+            "second"
+        );
+        assert!(store.load_devices().unwrap().is_empty());
+        // The ceremony was not taken: its own code still finishes it. A
+        // daemon that restarts in between drops it, by its own rule, since
+        // another code was open.
+        if std::env::var_os("SHOEPHONE_TEST_RESTART").is_none() {
+            open(ENROLL_CODE, "first");
+            let _: serde_json::Value = expect_ok(finish(ENROLL_CODE));
+            let devices = common::store(&dir).load_devices().unwrap();
+            assert_eq!(devices[0].name, "first");
+        }
+    })
+    .await
+    .unwrap();
+}
