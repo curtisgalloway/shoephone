@@ -112,7 +112,7 @@ pub fn forgotten(program: &str, target: &str, reply: &Forgotten) -> Status {
                 // rather than refusing: one removing a lost phone may have no
                 // other device to keep.
                 eprintln!(
-                    "shoephoned: NO APPROVERS REMAIN. Nothing can be approved until you run `{program} enroll --name <device>`."
+                    "shoephoned: NO APPROVERS REMAIN. Nothing can be approved until you run `{program} enroll --name <device>` here."
                 );
             }
             Status::Ok

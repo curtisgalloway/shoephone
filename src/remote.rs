@@ -14,7 +14,11 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use shoephone_approver::admin::Url;
+use shoephone_approver::admin::{
+    self, DeviceLine, Devices, Enrollment, Exported, Forgotten, Untrusted, Url,
+};
+use shoephone_approver::store::TrustRecord;
+use shoephone_approver::text::printable;
 use ureq::Agent;
 
 use crate::client::{Error, agent_builder, decode};
@@ -102,6 +106,155 @@ pub fn read_token(file: Option<&Path>) -> Result<String, Refused> {
     token_from(file)
 }
 
+/// Makes a string from a server fit to print.
+type Clean<'a> = &'a dyn Fn(&str) -> String;
+
+/// A reply as the rest of the program may have it. Every string in it is
+/// made clean here, or the reply is refused: the daemon that was asked may be
+/// one under someone else's control, and the console's printing, which is
+/// shared, trusts what it is given.
+pub trait TakenIn: Sized {
+    fn taken_in(self, clean: Clean) -> Result<Self, &'static str>;
+}
+
+impl TakenIn for Enrollment {
+    fn taken_in(self, clean: Clean) -> Result<Self, &'static str> {
+        Ok(match self {
+            Enrollment::Taken { handle } => Enrollment::Taken {
+                handle: clean(&handle),
+            },
+            // Both go into the text of the QR code, where a character
+            // replaced would be a different code or address: refused.
+            Enrollment::Opened {
+                code,
+                rp_origin,
+                minutes,
+            } => {
+                if !admin::is_long_code(&code) {
+                    return Err("that is not an enrollment code");
+                }
+                if clean(&rp_origin) != rp_origin || !is_plain_origin(&rp_origin) {
+                    return Err("its rp_origin is not a web address alone");
+                }
+                Enrollment::Opened {
+                    code,
+                    rp_origin,
+                    minutes,
+                }
+            }
+        })
+    }
+}
+
+/// An http or https address with nothing that could add to the QR code's
+/// text.
+fn is_plain_origin(text: &str) -> bool {
+    text.bytes()
+        .all(|b| b.is_ascii_graphic() && !b"&?#@".contains(&b))
+        && Url::parse(text).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.path() == "/")
+}
+
+fn cleaned(line: DeviceLine, clean: Clean) -> DeviceLine {
+    DeviceLine {
+        handle: clean(&line.handle),
+        name: clean(&line.name),
+        ..line
+    }
+}
+
+fn all_cleaned(lines: Vec<DeviceLine>, clean: Clean) -> Vec<DeviceLine> {
+    lines.into_iter().map(|l| cleaned(l, clean)).collect()
+}
+
+impl TakenIn for Devices {
+    fn taken_in(self, clean: Clean) -> Result<Self, &'static str> {
+        let exported = match self.exported {
+            None => None,
+            Some(Exported { tables, skipped }) => {
+                // These are piped into a runner's configuration.
+                if clean(&tables.replace('\n', " ")) != tables.replace('\n', " ")
+                    || !are_approver_tables(&tables)
+                {
+                    return Err("its export is not [approvers] tables and nothing else");
+                }
+                let skipped = skipped.iter().map(|h| clean(h)).collect();
+                Some(Exported { tables, skipped })
+            }
+        };
+        Ok(Devices {
+            devices: all_cleaned(self.devices, clean),
+            exported,
+        })
+    }
+}
+
+/// Whether `text` is `[approvers.<handle>]` tables, each with a
+/// `credential_id` and a `public_key`, comments, and nothing else. Line by
+/// line, so that no other way of writing TOML can mean something different
+/// once the text is added to a file.
+fn are_approver_tables(text: &str) -> bool {
+    let word = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    let line = |line: &str| {
+        let header = line
+            .strip_prefix("[approvers.")
+            .and_then(|rest| rest.strip_suffix(']'));
+        let value = ["credential_id = \"", "public_key = \""]
+            .iter()
+            .find_map(|key| line.strip_prefix(key)?.strip_suffix('"'));
+        line.is_empty()
+            || (line.starts_with('#') && line.bytes().all(|b| (b' '..=b'~').contains(&b)))
+            || header.or(value).is_some_and(word)
+    };
+    let Ok(table) = toml::from_str::<toml::Table>(text) else {
+        return false;
+    };
+    text.split('\n').all(line)
+        && table.iter().all(|(name, approvers)| {
+            name == "approvers"
+                && approvers.as_table().is_some_and(|all| {
+                    all.values().all(|one| {
+                        one.as_table().is_some_and(|one| {
+                            one.contains_key("credential_id") && one.contains_key("public_key")
+                        })
+                    })
+                })
+        })
+}
+
+impl TakenIn for Forgotten {
+    fn taken_in(self, clean: Clean) -> Result<Self, &'static str> {
+        Ok(match self {
+            Forgotten::Removed { name, remaining } => Forgotten::Removed {
+                name: clean(&name),
+                remaining,
+            },
+            Forgotten::Ambiguous { matches } => Forgotten::Ambiguous {
+                matches: all_cleaned(matches, clean),
+            },
+            Forgotten::NoMatch { devices } => Forgotten::NoMatch {
+                devices: all_cleaned(devices, clean),
+            },
+            Forgotten::Vanished => Forgotten::Vanished,
+        })
+    }
+}
+
+impl TakenIn for Untrusted {
+    fn taken_in(self, clean: Clean) -> Result<Self, &'static str> {
+        let record = self.record.map(|r| TrustRecord {
+            project: clean(&r.project),
+            digest: clean(&r.digest),
+            schema: clean(&r.schema),
+            ..r
+        });
+        Ok(Untrusted { record })
+    }
+}
+
 pub struct Remote {
     agent: Agent,
     url: Url,
@@ -134,7 +287,11 @@ impl Remote {
     }
 
     /// `POST /api/admin/<verb>`.
-    pub fn call<T: DeserializeOwned>(&self, verb: &str, body: &impl Serialize) -> Result<T, Error> {
+    pub fn call<T: DeserializeOwned + TakenIn>(
+        &self,
+        verb: &str,
+        body: &impl Serialize,
+    ) -> Result<T, Error> {
         let reply = self
             .agent
             .post(format!("{}/api/admin/{verb}", self.base()))
@@ -142,12 +299,25 @@ impl Remote {
             .send_json(body)
             .map_err(Error::from)
             .and_then(decode);
-        reply.map_err(|e| self.without_token(e))
+        reply
+            .and_then(|reply: T| {
+                reply.taken_in(&|text| self.clean(text)).map_err(|why| {
+                    Error::Protocol(format!("the daemon's reply was refused: {why}"))
+                })
+            })
+            .map_err(|e| self.without_token(e))
     }
 
-    /// `error` with the token taken out of anything a server sent back.
+    /// `text` from a server as it may go on the operator's terminal: without
+    /// the token, and without anything that moves the cursor or hides what
+    /// is beside it.
+    fn clean(&self, text: &str) -> String {
+        printable(&text.replace(&self.token, "***"))
+    }
+
+    /// `error` with anything a server sent back in it made [`Self::clean`].
     fn without_token(&self, error: Error) -> Error {
-        let clean = |text: String| text.replace(&self.token, "***");
+        let clean = |text: String| self.clean(&text);
         match error {
             Error::Unreachable(e) => Error::Unreachable(clean(e)),
             Error::Ambiguous(e) => Error::Ambiguous(clean(e)),

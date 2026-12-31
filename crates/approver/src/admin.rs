@@ -228,14 +228,26 @@ pub fn untrust(storage: &dyn Storage, project: &str, now: SystemTime) -> Result<
     Ok(Untrusted { record })
 }
 
+/// What a code is made of: no letter or digit that reads as another.
+const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+/// The length of a code with sign-in on.
+const LONG_CODE: usize = 26;
+
+/// Whether `code` is one [`enroll`] could have answered with sign-in on.
+pub fn is_long_code(code: &str) -> bool {
+    let plain = code.replace('-', "");
+    plain.len() == LONG_CODE
+        && plain.bytes().all(|b| ALPHABET.contains(&b))
+        && grouped(&plain) == code
+}
+
 /// A new enrollment code. With sign-in on it is 130 random bits, too long to
 /// guess, so that wrong guesses need not be counted and a stranger's cannot
 /// cancel it; without, it is the 40 bits that five guesses are allowed at.
-/// No letter or digit that reads as another is used, and the daemon takes
-/// either case.
+/// The daemon takes either case.
 fn enroll_code(sign_in: bool) -> String {
-    const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    let mut buf = vec![0u8; if sign_in { 26 } else { 8 }];
+    let mut buf = vec![0u8; if sign_in { LONG_CODE } else { 8 }];
     OsEntropy.fill(&mut buf);
     buf.iter()
         .map(|b| ALPHABET[(b & 31) as usize] as char)

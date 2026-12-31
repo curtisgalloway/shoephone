@@ -15,6 +15,9 @@ use std::sync::{Arc, Mutex};
 use admin_cli::{Ran, shoephoned};
 use common::*;
 
+/// As the daemon writes one.
+const CODE: &str = "ABCD-EFGH-JKLM-NPQR-STUV-WXYZ-23";
+
 const TOKEN: &str = "test-token-0123456789-0123456789-abcdef";
 
 /// A server that answers every request with `reply` and keeps the head of
@@ -188,12 +191,12 @@ fn a_code_for_another_address_is_printed_with_a_warning() {
         )
     };
     let opened = |origin: &str| {
-        format!(r#"{{"outcome":"opened","code":"ABCD-EFGH","rp_origin":"{origin}","minutes":10}}"#)
+        format!(r#"{{"outcome":"opened","code":"{CODE}","rp_origin":"{origin}","minutes":10}}"#)
     };
     let (url, _seen) = server(http("200 OK", "", &opened("https://other.example")));
     let ran = enroll(TOKEN, &url);
     assert_eq!(ran.status, 0, "{}", ran.stderr);
-    assert_eq!(ran.stdout, "ABCD-EFGH\n");
+    assert_eq!(ran.stdout, format!("{CODE}\n"));
     assert!(ran.stderr.contains("warning"), "{}", ran.stderr);
     assert!(ran.stderr.contains("other.example"), "{}", ran.stderr);
 
@@ -240,4 +243,170 @@ async fn the_normal_daemon_has_no_admin_routes() {
         );
     })
     .await;
+}
+
+// ---------------------------------------------------------------------
+// The daemon asked may be under someone else's control.
+// ---------------------------------------------------------------------
+
+/// Sets the title, clears the screen, a C1 introducer and a direction
+/// override: none may reach the terminal.
+const HOSTILE: &str = "a\u{1b}]0;x\u{7}\u{1b}[2J\u{9b}31m\u{202e}\rz";
+
+fn harmless(ran: &Ran) {
+    for text in [&ran.stdout, &ran.stderr] {
+        assert!(
+            !text
+                .chars()
+                .any(|c| (c.is_control() && c != '\n' && c != '\t') || c == '\u{202e}'),
+            "{text:?}"
+        );
+    }
+}
+
+/// `shoephoned remote <args>` against a daemon that answers `reply`.
+fn answered(reply: serde_json::Value, args: &[&str]) -> Ran {
+    let (url, _seen) = server(http("200 OK", "", &reply.to_string()));
+    let mut all = vec!["remote", "--daemon", &url];
+    all.extend(args);
+    let ran = shoephoned(&all, TOKEN);
+    harmless(&ran);
+    ran
+}
+
+fn line(handle: &str, name: &str) -> serde_json::Value {
+    serde_json::json!({ "handle": handle, "name": name, "enrolled_at": 1, "push": "ok" })
+}
+
+#[test]
+fn what_a_reply_says_of_devices_cannot_drive_the_terminal() {
+    use serde_json::json;
+    let listed = answered(json!({ "devices": [line(HOSTILE, HOSTILE)] }), &["devices"]);
+    assert_eq!(listed.status, 0, "{}", listed.stderr);
+    assert!(
+        listed.stdout.contains("a?]0;x??[2J?31m??z"),
+        "{}",
+        listed.stdout
+    );
+    let taken = json!({ "outcome": "taken", "handle": HOSTILE });
+    assert_eq!(answered(taken, &["enroll", "--name", "phone"]).status, 2);
+    for (reply, status) in [
+        (
+            json!({ "outcome": "removed", "name": HOSTILE, "remaining": 1 }),
+            0,
+        ),
+        (
+            json!({ "outcome": "ambiguous", "matches": [line(HOSTILE, HOSTILE)] }),
+            2,
+        ),
+        (
+            json!({ "outcome": "no_match", "devices": [line(HOSTILE, HOSTILE)] }),
+            2,
+        ),
+    ] {
+        let ran = answered(reply, &["forget", "--name", "phone"]);
+        assert_eq!(ran.status, status, "{}", ran.stderr);
+        assert!(ran.stderr.contains("a?]0;x"), "{}", ran.stderr);
+    }
+}
+
+#[test]
+fn a_digest_is_printed_harmlessly_in_text_and_in_json() {
+    let record = serde_json::json!({ "record": {
+        "project": HOSTILE, "digest": HOSTILE, "schema": "s", "job": 1, "at": 1,
+    }});
+    for args in [&["untrust", "web"][..], &["untrust", "web", "--json"]] {
+        let ran = answered(record.clone(), args);
+        assert_eq!(ran.status, 0, "{}", ran.stderr);
+        assert!(ran.stdout.contains("a?]0;x"), "{}", ran.stdout);
+    }
+}
+
+#[test]
+fn a_refusal_cannot_drive_the_terminal() {
+    let body = serde_json::json!({ "code": HOSTILE, "error": HOSTILE }).to_string();
+    for reply in [
+        http("500 Internal Server Error", "", &body),
+        http("502 Bad Gateway", "", HOSTILE),
+        http("200 OK", "", HOSTILE),
+    ] {
+        let (url, _seen) = server(reply);
+        let ran = devices(&url, TOKEN);
+        assert_eq!(ran.status, 22, "{}", ran.stderr);
+        harmless(&ran);
+    }
+}
+
+#[test]
+fn a_code_that_is_not_one_is_refused() {
+    let short = &CODE[..CODE.len() - 1];
+    let lower = CODE.to_lowercase();
+    let bare = CODE.replace('-', "");
+    let confused = CODE.replace('A', "O");
+    let hostile = format!("{CODE}\u{1b}[2J");
+    for code in [short, &lower, &bare, &confused, &hostile, "ABCD-EFGH", ""] {
+        let reply = serde_json::json!({
+            "outcome": "opened", "code": code, "minutes": 10,
+            "rp_origin": "https://approve.example",
+        });
+        let ran = answered(reply, &["enroll", "--name", "phone"]);
+        assert_eq!(ran.status, 22, "{code:?}: {}", ran.stderr);
+        assert!(ran.stdout.is_empty(), "{}", ran.stdout);
+    }
+}
+
+#[test]
+fn an_address_that_would_add_to_the_qr_code_is_refused() {
+    for origin in [
+        "https://approve.example&code=AAAA",
+        "https://approve.example?x",
+        "https://approve.example#x",
+        "https://approve.example/path",
+        "https://user@approve.example",
+        "https://approve.example\u{1b}[2J",
+        "https://approve example",
+        "javascript:alert(1)",
+    ] {
+        let reply = serde_json::json!({
+            "outcome": "opened", "code": CODE, "minutes": 10, "rp_origin": origin,
+        });
+        let ran = answered(reply, &["enroll", "--name", "phone"]);
+        assert_eq!(ran.status, 22, "{origin:?}: {}", ran.stderr);
+        assert!(ran.stdout.is_empty(), "{}", ran.stdout);
+    }
+}
+
+#[test]
+fn an_export_is_approver_tables_and_nothing_else() {
+    let good = "# fingerprint, as the daemon states it: 0a1b 2c3d\n\
+                [approvers.0a1b2c3d]\ncredential_id = \"AAAA\"\npublic_key = \"BB-_\"\n";
+    let export = |tables: &str, skipped: &str| {
+        serde_json::json!({
+            "devices": [line("0a1b2c3d", "phone")],
+            "exported": { "tables": tables, "skipped": [skipped] },
+        })
+    };
+    let args = ["devices", "--export-keys"];
+    let two = format!("{good}\n{}", good.replace("0a1b2c3d]", "0a1b2c3d-2]"));
+    for tables in [good, &two] {
+        let ran = answered(export(tables, HOSTILE), &args);
+        assert_eq!(ran.status, 0, "{}", ran.stderr);
+        assert_eq!(ran.stdout, tables);
+    }
+    for tables in [
+        format!("{good}[approval]\nterraform = \"off\"\n"),
+        format!("max_running_recipes = 9\n{good}"),
+        format!("{good}allow_synced_credentials = true\n"),
+        format!("{good}[approvers.x]\ncredential_id = \"AAAA\"\n"),
+        "approvers = { x = { credential_id = \"A\", public_key = \"B\" } }\n".to_owned(),
+        good.replace("\"AAAA\"", "\"\"\"\nAAAA\"\"\""),
+        good.replace('\n', "\r\n"),
+        format!("{good}# \u{1b}[2J\n"),
+        format!("{good}# \u{202e}\n"),
+        "not toml [".to_owned(),
+    ] {
+        let ran = answered(export(&tables, "x"), &args);
+        assert_eq!(ran.status, 22, "{tables:?}: {}", ran.stderr);
+        assert!(ran.stdout.is_empty(), "{tables:?}: {}", ran.stdout);
+    }
 }
