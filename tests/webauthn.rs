@@ -1770,8 +1770,8 @@ async fn forgetting_another_device_keeps_an_approval() {
 }
 
 /// Rows the Worker writes for one SSH approval, from the request to the
-/// certificate, and for an hour of a runner polling every 5 s, counted in the
-/// local runtime.
+/// certificate, for an hour of a runner polling every 5 s, and for an
+/// administrator's enrollment and removal, counted in the local runtime.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "a measurement, on the Worker"]
 async fn the_rows_an_approval_and_an_hour_of_polls_write() {
@@ -1826,6 +1826,25 @@ async fn the_rows_an_approval_and_an_hour_of_polls_write() {
             assert_eq!(reply.http, 200);
         }
         eprintln!("ROWS an hour of polls (720): {}", rows() - before);
+
+        let token = std::env::var("SHOEPHONE_TEST_ADMIN_TOKEN").unwrap();
+        for (verb, body, what) in [
+            ("enroll", json!({ "name": "second" }), "an admin enroll"),
+            (
+                "forget",
+                json!({ "target": "test-phone" }),
+                "an admin forget",
+            ),
+        ] {
+            let before = rows();
+            let resp = agent
+                .post(format!("{base}/api/admin/{verb}"))
+                .header("authorization", format!("Bearer {token}"))
+                .send_json(body)
+                .unwrap();
+            let _: serde_json::Value = expect_ok(resp);
+            eprintln!("ROWS {what}: {}", rows() - before);
+        }
     })
     .await;
 }
