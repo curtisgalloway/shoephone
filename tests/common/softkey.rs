@@ -17,7 +17,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair};
 use serde_json::{Value, json};
-use shoephone::store::{EnrollCode, Store, sha256_hex};
+use shoephone::store::{EnrollCode, sha256_hex};
 use ssh_key::sha2::{Digest, Sha256};
 
 // ---------------------------------------------------------------------
@@ -307,6 +307,8 @@ pub struct Enrolled {
     pub key: SoftKey,
     /// The user handle the daemon gave the device, base64url.
     pub user_handle: String,
+    /// The device's own secret, as the app keeps it.
+    pub secret: String,
 }
 
 /// Enrolls a fresh software key with the daemon at `base`, whose state
@@ -319,7 +321,7 @@ pub fn enroll(dir: &Path, base: &str, device_name: &str) -> Enrolled {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs();
-    Store::new(dir)
+    super::store(dir)
         .save_enroll_code(&EnrollCode {
             sha256: sha256_hex(ENROLL_CODE),
             device_name: device_name.to_owned(),
@@ -327,10 +329,12 @@ pub fn enroll(dir: &Path, base: &str, device_name: &str) -> Enrolled {
             failures: 0,
         })
         .unwrap();
-    let (http, ccr) = post(
-        &format!("{base}/api/enroll/start"),
-        json!({ "code": ENROLL_CODE }),
-    );
+    finish_enroll(base, ENROLL_CODE)
+}
+
+/// Enroll with a code that was opened some other way.
+pub fn finish_enroll(base: &str, code: &str) -> Enrolled {
+    let (http, ccr) = post(&format!("{base}/api/enroll/start"), json!({ "code": code }));
     assert_eq!(http, 200, "{ccr}");
     let key = SoftKey::new("localhost", "http://localhost");
     let challenge = ccr["publicKey"]["challenge"].as_str().unwrap().to_owned();
@@ -339,10 +343,15 @@ pub fn enroll(dir: &Path, base: &str, device_name: &str) -> Enrolled {
     let credential = key.register(&challenge, 0x45);
     let (http, done) = post(
         &format!("{base}/api/enroll/finish"),
-        json!({ "code": ENROLL_CODE, "credential": credential }),
+        json!({ "code": code, "credential": credential }),
     );
     assert_eq!(http, 200, "{done}");
-    Enrolled { key, user_handle }
+    let secret = done["push_secret"].as_str().unwrap().to_owned();
+    Enrolled {
+        key,
+        user_handle,
+        secret,
+    }
 }
 
 impl Enrolled {

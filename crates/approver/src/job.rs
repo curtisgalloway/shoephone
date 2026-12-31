@@ -1526,6 +1526,23 @@ impl Jobs {
         Ok(())
     }
 
+    /// When [`Jobs::tick`] next has a job to end, as its `lapse_` functions
+    /// count: none for one that is over.
+    pub fn next_deadline(&self) -> Option<SystemTime> {
+        self.entries
+            .iter()
+            .filter_map(|e| match &e.job.state {
+                JobState::Queued | JobState::Working { .. } => Some(e.job.created + e.plan_timeout),
+                JobState::Waiting { since, .. } => Some(*since + e.approval_ttl),
+                JobState::Approved { .. } => {
+                    Some(e.plan_at.unwrap_or(e.job.created) + e.max_plan_age)
+                }
+                JobState::Claimed => Some(e.claimed_at.unwrap_or(e.job.created) + e.claim_ttl),
+                JobState::Done(_) => None,
+            })
+            .min()
+    }
+
     /// Advance time. Each timeout is dated to when it actually lapsed, not
     /// to `now`, so a cooldown counts from the moment the person's chance to
     /// answer closed.
@@ -2526,6 +2543,56 @@ mod tests {
             Err(Refusal::NoSuchRequest)
         );
         assert_eq!(r.jobs.take_events().len(), 1);
+    }
+
+    #[test]
+    fn the_next_deadline_follows_a_job_through_its_states() {
+        let mut r = Rig::new();
+        assert_eq!(r.jobs.next_deadline(), None);
+        r.request(t(0), 1, apply_kind()).unwrap();
+        let planning = t(0) + r.policy.plan_timeout;
+        assert_eq!(r.jobs.next_deadline(), Some(planning));
+        r.jobs.poll(t(1), &mut r.gate, "runner-a").unwrap();
+        assert_eq!(r.jobs.next_deadline(), Some(planning));
+        r.submit(t(2), 1, apply_scope()).unwrap();
+        assert_eq!(r.jobs.next_deadline(), Some(t(2) + r.policy.approval_ttl));
+        let nonce = r.nonce(1);
+        r.approve(t(3), 1, &nonce, &apply_scope()).unwrap();
+        assert_eq!(r.jobs.next_deadline(), Some(t(2) + r.policy.max_plan_age));
+        r.jobs.claim(t(4), "runner-a", 1).unwrap();
+        assert_eq!(r.jobs.next_deadline(), Some(t(4) + r.policy.claim_ttl));
+        r.jobs
+            .finish(t(5), "runner-a", "web", 1, JobResult::Applied)
+            .unwrap();
+        assert_eq!(r.jobs.next_deadline(), None);
+    }
+
+    /// What a host that sleeps until the deadline relies on: a tick at that
+    /// very moment leaves none that is due.
+    #[test]
+    fn a_tick_at_the_deadline_leaves_no_deadline_due() {
+        for stage in 0..5 {
+            let mut r = Rig::new();
+            r.request(t(0), 1, apply_kind()).unwrap();
+            if stage > 0 {
+                r.jobs.poll(t(1), &mut r.gate, "runner-a").unwrap();
+            }
+            if stage > 1 {
+                r.submit(t(2), 1, apply_scope()).unwrap();
+            }
+            if stage > 2 {
+                let nonce = r.nonce(1);
+                r.approve(t(3), 1, &nonce, &apply_scope()).unwrap();
+            }
+            if stage > 3 {
+                r.jobs.claim(t(4), "runner-a", 1).unwrap();
+            }
+            let due = r.jobs.next_deadline().expect("a job in progress");
+            let policy = r.policy.clone();
+            r.jobs.tick(due, &mut r.gate, &policy);
+            let next = r.jobs.next_deadline();
+            assert!(next.is_none_or(|n| n > due), "stage {stage}: {next:?}");
+        }
     }
 
     #[test]

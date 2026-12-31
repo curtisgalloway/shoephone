@@ -537,6 +537,15 @@ impl Attests {
             .is_some_and(|a| matches!(a.state, AttestState::Approved { .. }))
     }
 
+    /// When [`Attests::tick`] next has a request to time out.
+    pub fn next_deadline(&self, policy: &Policy) -> Option<SystemTime> {
+        self.all
+            .values()
+            .filter(|a| a.state == AttestState::Waiting)
+            .map(|a| a.created + policy.pending_ttl)
+            .min()
+    }
+
     /// Time out a waiting request past `pending_ttl` (counted as a decline,
     /// as of the moment it expired) and forget finished ones past
     /// [`RESULT_TTL`] or beyond [`MAX_FINISHED`].
@@ -613,6 +622,16 @@ mod tests {
 
     fn services() -> BTreeSet<String> {
         ["board".to_owned()].into()
+    }
+
+    /// As for jobs: a tick at the deadline leaves none that is due.
+    #[test]
+    fn a_tick_at_the_deadline_leaves_no_deadline_due() {
+        let (mut a, mut gate, p) = (Attests::new(), Gate::new(), Policy::default());
+        file(&mut a, &mut gate, &p, 1, t(0)).unwrap();
+        let due = a.next_deadline(&p).expect("one waiting");
+        a.tick(due, &mut gate, &p);
+        assert_eq!(a.next_deadline(&p), None);
     }
 
     fn file(

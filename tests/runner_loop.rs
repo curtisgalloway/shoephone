@@ -45,7 +45,7 @@ struct Fx {
     client: Arc<Client>,
     cfg: RunnerConfig,
     key: ssh_key::PrivateKey,
-    _daemon: Arc<shoephone::server::Daemon>,
+    _daemon: Running,
 }
 
 impl Fx {
@@ -97,6 +97,7 @@ impl Fx {
             secret_env: Vec::new(),
             terraform_timeout_minutes: 1,
             max_running_recipes: 4,
+            poll_seconds: 2,
             projects,
             recipes: BTreeMap::new(),
             approval: None,
@@ -802,8 +803,7 @@ async fn untrust_between_approve_and_claim_refuses_the_claim() {
     fx.approve(id).await;
     assert_eq!(fx.status(id).await.state, "approved");
     // The operator untrusts the project while the approval waits.
-    let store = shoephone::store::Store::new(&fx.root.join("daemon"));
-    assert!(store.untrust("web").unwrap().is_some());
+    assert!(common::untrust(&fx.root.join("daemon"), "web").is_some());
     let _runner = step(runner).await;
     let st = fx.status(id).await;
     assert_eq!(st.result.as_deref(), Some("refused"), "{st:?}");
@@ -851,7 +851,7 @@ async fn result_for_a_job_the_restarted_daemon_forgot_is_ledgered_outcome_unknow
     assert!(r.is_err());
     assert_eq!(count(&fx.record(), "arg:apply"), 1);
     drop(runner);
-    std::fs::remove_file(fx.root.join("daemon/state.json")).unwrap();
+    remove_saved_state(&fx.root.join("daemon"));
     fx.restart_daemon().await;
 
     let _runner = fx.runner().await;

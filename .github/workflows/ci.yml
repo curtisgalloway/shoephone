@@ -29,6 +29,28 @@ jobs:
       - run: cargo test --test restart the_previous_release_starts_on_this_state -- --exact
         env:
           SHOEPHONE_UPGRADE_TEST: "1"
+  # The same suite against the Cloudflare Worker in the local runtime, which
+  # needs no account and no login: once with one daemon for a test, once with
+  # a daemon started afresh for every request.
+  worker:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        restart: ["0", "1"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1 (stable)
+        with:
+          toolchain: stable
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "22"
+      - run: scripts/test-worker.sh
+        env:
+          SHOEPHONE_TEST_RESTART: ${{ matrix.restart }}
   # The recipe and Terraform paths as a deployed runner takes them: as root,
   # through the real bwrap, dropping to unprivileged users.
   root:

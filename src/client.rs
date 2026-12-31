@@ -100,6 +100,8 @@ impl Error {
                     Status::AuthNeedsHuman
                 }
                 "key_mismatch" | "nonce_mismatch" | "scope_mismatch" => Status::AuthDenied,
+                // `shoephoned remote`: the operator has to find the token.
+                "bad_admin_token" => Status::AuthNeedsHuman,
                 _ if *http >= 500 => Status::RetryUnknown,
                 _ => Status::Permanent,
             },
@@ -147,6 +149,12 @@ impl From<ureq::Error> for Error {
 /// rustls with the platform verifier, so a private CA in the machine's trust
 /// store works; the same choice the runner's client makes.
 fn agent_config(timeout: Duration) -> ureq::config::Config {
+    agent_builder(timeout).build()
+}
+
+pub(crate) fn agent_builder(
+    timeout: Duration,
+) -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
     let tls = TlsConfig::builder()
         .root_certs(RootCerts::PlatformVerifier)
         .build();
@@ -155,7 +163,6 @@ fn agent_config(timeout: Duration) -> ureq::config::Config {
         .timeout_global(Some(timeout))
         .tls_config(tls)
         .user_agent(concat!("shoephone/", env!("CARGO_PKG_VERSION")))
-        .build()
 }
 
 pub struct Client {
@@ -469,8 +476,17 @@ mod tests {
         assert_eq!(daemon("unknown_host", 404).status(), Status::Permanent);
         assert_eq!(daemon("no_window", 404).status(), Status::AuthNeedsHuman);
         assert_eq!(daemon("key_mismatch", 403).status(), Status::AuthDenied);
+        assert_eq!(
+            daemon("bad_admin_token", 401).status(),
+            Status::AuthNeedsHuman
+        );
         assert_eq!(daemon("internal", 500).status(), Status::RetryUnknown);
         assert_eq!(daemon("http_502", 502).status(), Status::RetryUnknown);
+        // The Worker's two: a call it did not answer may have changed things,
+        // and a failed commit is not proof that the call did nothing.
+        for code in ["call_unanswered", "storage_failed"] {
+            assert_eq!(daemon(code, 503).status(), Status::RetryUnknown);
+        }
         assert_eq!(Error::Unreachable("x".into()).status(), Status::Unreachable);
     }
 }

@@ -5,6 +5,8 @@
 //! release wrote still load.
 
 mod common;
+#[path = "common/storage_cases.rs"]
+mod storage_cases;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
@@ -26,145 +28,10 @@ mod storage_suite {
     use super::*;
 
     pub fn run(make: impl Fn() -> Box<dyn Storage>) {
-        ledger_pages_backward(make());
-        facts_cover_only_the_asked_ids(make());
-        a_failed_update_leaves_trusted_unchanged(make());
+        for (_, case) in storage_cases::CASES {
+            case(make());
+        }
         a_kill_with_a_failing_disk_still_closes_the_window(make());
-        a_blob_of_16_mib_round_trips(make());
-        a_blob_name_with_a_slash_is_refused(make());
-        the_seal_key_is_made_once(make());
-        announcements_wait_until_they_are_dropped(make());
-    }
-
-    fn the_seal_key_is_made_once(storage: Box<dyn Storage>) {
-        let key = storage.load_or_create_seal_key().unwrap();
-        assert_eq!(storage.load_or_create_seal_key().unwrap(), key);
-        assert_ne!(key, [0; 32]);
-    }
-
-    fn announcements_wait_until_they_are_dropped(storage: Box<dyn Storage>) {
-        use Announcement::{DeviceAdded, DeviceRemoved};
-        let changes = || {
-            let waiting = storage.load_announcements().unwrap();
-            waiting.iter().map(|q| q.change).collect::<Vec<_>>()
-        };
-        assert_eq!(changes(), []);
-        storage.queue_announcement(DeviceRemoved).unwrap();
-        let sent: Vec<u64> = vec![storage.load_announcements().unwrap()[0].id];
-        // Queued while the first was being sent.
-        storage.queue_announcement(DeviceAdded).unwrap();
-        assert_eq!(changes(), [DeviceRemoved, DeviceAdded]);
-        // Twice, as two senders of the same one would.
-        storage.drop_announcements(&sent).unwrap();
-        storage.drop_announcements(&sent).unwrap();
-        assert_eq!(changes(), [DeviceAdded]);
-    }
-
-    fn a_blob_of_16_mib_round_trips(storage: Box<dyn Storage>) {
-        let bytes: Vec<u8> = (0..16 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
-        assert_eq!(storage.load_blob("archive-7").unwrap(), None);
-        storage.save_blob("archive-7", &bytes).unwrap();
-        storage.save_blob("display-7", b"short").unwrap();
-        assert!(storage.load_blob("archive-7").unwrap() == Some(bytes));
-        storage.save_blob("display-7", b"replaced").unwrap();
-        assert_eq!(
-            storage.load_blob("display-7").unwrap().as_deref(),
-            Some(&b"replaced"[..])
-        );
-        let mut names = storage.blob_names().unwrap();
-        names.sort();
-        assert_eq!(names, ["archive-7", "display-7"]);
-        storage.remove_blob("archive-7").unwrap();
-        storage.remove_blob("archive-7").unwrap();
-        assert_eq!(storage.load_blob("archive-7").unwrap(), None);
-        assert_eq!(storage.blob_names().unwrap(), ["display-7"]);
-    }
-
-    fn a_blob_name_with_a_slash_is_refused(storage: Box<dyn Storage>) {
-        for name in ["a/b", "../state", "/etc", "..", "", "a.b"] {
-            assert!(storage.save_blob(name, b"x").is_err(), "{name:?}");
-            assert!(storage.load_blob(name).is_err(), "{name:?}");
-            assert!(storage.remove_blob(name).is_err(), "{name:?}");
-        }
-        assert!(storage.blob_names().unwrap().is_empty());
-    }
-
-    fn line(kind: &str, id: u64) -> LedgerEntry {
-        LedgerEntry {
-            seq: None,
-            at: 1_800_000_000 + id,
-            kind: kind.into(),
-            host: "web01".into(),
-            id: Some(id),
-            serial: None,
-            until: None,
-            reason: None,
-            context: None,
-            category: None,
-            caller: None,
-        }
-    }
-
-    fn ledger_pages_backward(storage: Box<dyn Storage>) {
-        assert!(storage.read_ledger(None, 2).unwrap().is_empty());
-        let lines: Vec<LedgerEntry> = (1..=5).map(|id| line("requested", id)).collect();
-        storage.append_ledger(&lines).unwrap();
-        let seqs = |before| -> Vec<u64> {
-            let page = storage.read_ledger(before, 2).unwrap();
-            page.iter().map(|e| e.seq.unwrap()).collect()
-        };
-        assert_eq!(seqs(None), [4, 5]);
-        assert_eq!(seqs(Some(4)), [2, 3]);
-        assert_eq!(seqs(Some(2)), [1]);
-        assert!(seqs(Some(1)).is_empty());
-    }
-
-    fn facts_cover_only_the_asked_ids(storage: Box<dyn Storage>) {
-        let kinds = ["requested", "approved", "declined", "timed_out", "killed"];
-        let lines: Vec<LedgerEntry> = kinds
-            .iter()
-            .flat_map(|kind| [line(kind, 1), line(kind, 2)])
-            .collect();
-        storage.append_ledger(&lines).unwrap();
-        let only_one = BTreeSet::from([1]);
-        assert_eq!(
-            storage.ledger_facts(&BTreeSet::from([1, 7])).unwrap(),
-            LedgerFacts {
-                requested: only_one.clone(),
-                approved: only_one.clone(),
-                ended: only_one.clone(),
-                killed: only_one,
-                ..LedgerFacts::default()
-            }
-        );
-        assert_eq!(
-            storage.ledger_facts(&BTreeSet::new()).unwrap(),
-            LedgerFacts::default()
-        );
-    }
-
-    fn a_failed_update_leaves_trusted_unchanged(storage: Box<dyn Storage>) {
-        let record = TrustRecord {
-            project: "net".into(),
-            digest: "a".repeat(64),
-            schema: "b".repeat(64),
-            job: 3,
-            at: 1_800_000_000,
-        };
-        storage
-            .update_trusted(&mut |records| {
-                records.push(record.clone());
-                Ok(())
-            })
-            .unwrap();
-        let err = storage
-            .update_trusted(&mut |records| {
-                records.clear();
-                Err("no".into())
-            })
-            .unwrap_err();
-        assert_eq!(err, "no");
-        assert_eq!(storage.load_trusted().unwrap(), [record]);
     }
 
     /// The files' rule: a kill takes effect in memory whatever the disk does.
@@ -184,7 +51,16 @@ mod storage_suite {
             failing: failing.clone(),
         });
         let host = Arc::new(NativeHost::new(&config).unwrap());
-        let daemon = Arc::new(Daemon::new(config, secrets, storage, host).unwrap());
+        let daemon = Arc::new(
+            Daemon::new(
+                config,
+                secrets,
+                storage,
+                host,
+                shoephone::access::Limits::default(),
+            )
+            .unwrap(),
+        );
 
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let base = runtime.block_on(serve(daemon));
@@ -338,7 +214,16 @@ fn faulty_daemon(
         failing: failing.clone(),
     });
     let host = Arc::new(NativeHost::new(&config).unwrap());
-    let daemon = Arc::new(Daemon::new(config, secrets, storage, host).unwrap());
+    let daemon = Arc::new(
+        Daemon::new(
+            config,
+            secrets,
+            storage,
+            host,
+            shoephone::access::Limits::default(),
+        )
+        .unwrap(),
+    );
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let listener = runtime
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
@@ -418,6 +303,7 @@ impl Storage for Faulty {
         self.inner.append_ledger(entries)
     }
     fn read_ledger(&self, before: Option<u64>, limit: usize) -> Result<Vec<LedgerEntry>, String> {
+        self.failing.take("read_ledger")?;
         self.inner.read_ledger(before, limit)
     }
     fn ledger_facts(&self, ids: &BTreeSet<u64>) -> Result<LedgerFacts, String> {
@@ -735,6 +621,7 @@ fn files_written_by_the_last_release_load() {
         secrets,
         Box::new(files.clone()),
         Arc::new(Then(log.clone())),
+        shoephone::access::Limits::default(),
     )
     .unwrap();
     assert_eq!(
@@ -837,7 +724,16 @@ fn enroll_with(name: &str, break_it: impl FnOnce(&Failing)) -> (u16, Found) {
         failing: failing.clone(),
     });
     let host = Arc::new(Recording::default());
-    let daemon = Arc::new(Daemon::new(config, secrets, storage, host.clone()).unwrap());
+    let daemon = Arc::new(
+        Daemon::new(
+            config,
+            secrets,
+            storage,
+            host.clone(),
+            shoephone::access::Limits::default(),
+        )
+        .unwrap(),
+    );
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let listener = runtime
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
@@ -1027,7 +923,14 @@ fn recording_daemon(dir: &Path, storage: Box<dyn Storage>) -> (Daemon, Arc<Recor
         apns_key: None,
     };
     let host = Arc::new(Recording::default());
-    let daemon = Daemon::new(config, secrets, storage, host.clone()).unwrap();
+    let daemon = Daemon::new(
+        config,
+        secrets,
+        storage,
+        host.clone(),
+        shoephone::access::Limits::default(),
+    )
+    .unwrap();
     (daemon, host)
 }
 
@@ -1204,7 +1107,14 @@ fn an_alert_stays_queued_until_the_sender_has_it() {
         sent: Mutex::new(0),
     });
     let storage = Box::new(FileStorage::new(&dir));
-    let daemon = Daemon::new(config, secrets, storage, host.clone()).unwrap();
+    let daemon = Daemon::new(
+        config,
+        secrets,
+        storage,
+        host.clone(),
+        shoephone::access::Limits::default(),
+    )
+    .unwrap();
     FileStorage::new(&dir)
         .queue_announcement(Announcement::DeviceRemoved)
         .unwrap();
@@ -1224,4 +1134,68 @@ fn an_alert_stays_queued_until_the_sender_has_it() {
     assert_eq!(*host.sent.lock().unwrap(), 1);
     let waiting = FileStorage::new(&dir).load_announcements().unwrap();
     assert!(waiting.is_empty());
+}
+
+/// A ledger only grows, and a Worker reads all it reads within one call: a
+/// start asks about the ids it needs and reads none of the rest.
+#[test]
+fn a_start_does_not_read_the_whole_ledger() {
+    let line = |kind: &str, host: &str, id: u64| LedgerEntry {
+        seq: None,
+        at: 1,
+        kind: kind.into(),
+        host: host.into(),
+        id: Some(id),
+        serial: None,
+        until: None,
+        reason: None,
+        context: None,
+        category: None,
+        caller: None,
+    };
+    let record = |project: &str, job: u64| TrustRecord {
+        project: project.into(),
+        digest: "d".repeat(64),
+        schema: "s".repeat(64),
+        job,
+        at: 1,
+    };
+    // With no trust record, and with one the ledger shows beside three it
+    // does not: another project's line, another kind, another job.
+    let shown = record("web", 7);
+    let not_shown = [record("db", 7), record("web", 8), record("web", 9)];
+    for (name, records) in [
+        ("none", vec![]),
+        ("some", [vec![shown.clone()], not_shown.to_vec()].concat()),
+    ] {
+        let dir = common::scratch(&format!("storage-start-{name}"));
+        let ca_key = dir.join("user_ca");
+        UserCa::generate("test CA")
+            .unwrap()
+            .write_openssh_file(&ca_key)
+            .unwrap();
+        let files = FileStorage::new(&dir);
+        let mut lines: Vec<_> = (100..1100).map(|id| line("killed", "web01", id)).collect();
+        lines.push(line("trusted", "web", 7));
+        lines.push(line("trust_requested", "web", 8));
+        files.append_ledger(&lines).unwrap();
+        files.save_trusted(&records).unwrap();
+        let failing = Failing::default();
+        failing.fail_next("read_ledger");
+        let config = common::test_config(&dir, &ca_key, None, &[], &[]);
+        let secrets = Secrets {
+            ca_key: std::fs::read_to_string(&ca_key).unwrap(),
+            apns_key: None,
+        };
+        let storage = Box::new(Faulty {
+            inner: Box::new(FileStorage::new(&dir)),
+            failing: failing.clone(),
+        });
+        let host = Arc::new(Recording::default());
+        let limits = shoephone::access::Limits::default();
+        Daemon::new(config, secrets, storage, host, limits).unwrap();
+        assert_eq!(failing.pending(), ["read_ledger"], "{name}");
+        let kept: Vec<_> = records.into_iter().filter(|r| *r == shown).collect();
+        assert_eq!(files.load_trusted().unwrap(), kept, "{name}");
+    }
 }

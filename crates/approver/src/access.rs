@@ -81,8 +81,69 @@ impl Identity {
 /// What axum allows a body that says nothing else.
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
 
+/// Request body limit for the routes that are anyone's: enrollment and
+/// sign-in. What they take is a code, or one key's answer, whose largest
+/// part is an attestation of a few KiB with its certificates.
+const OPEN_BODY_LIMIT: usize = 64 * 1024;
+
 /// Request body limit for `trust`: the archive's base64 form plus JSON.
-const TRUST_BODY_LIMIT: usize = MAX_ARCHIVE_BYTES / 3 * 4 + 4 * 1024 + 4;
+const fn trust_body_limit(archive: usize) -> usize {
+    archive / 3 * 4 + 4 * 1024 + 4
+}
+
+const TRUST_BODY_LIMIT: usize = trust_body_limit(MAX_ARCHIVE_BYTES);
+
+/// What a host can take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// The largest trust archive, after base64 decoding.
+    pub max_archive_bytes: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            max_archive_bytes: MAX_ARCHIVE_BYTES,
+        }
+    }
+}
+
+impl Route {
+    /// How much of a body this route takes on a host with `limits`: the
+    /// table's `body_limit`, except where it carries an archive.
+    pub fn body_limit_under(&self, limits: &Limits) -> usize {
+        if self.path == ARCHIVE_PATH {
+            trust_body_limit(limits.max_archive_bytes)
+        } else {
+            self.body_limit
+        }
+    }
+}
+
+/// The one route that is sent an archive.
+const ARCHIVE_PATH: &str = "/api/trust";
+
+/// The refusal of an archive over the host's limit, which it names.
+pub(crate) fn archive_too_large(limits: &Limits) -> Fail {
+    let bytes = limits.max_archive_bytes;
+    let limit = if bytes.is_multiple_of(1 << 20) {
+        format!("{} MiB", bytes >> 20)
+    } else {
+        format!("{bytes} bytes")
+    };
+    Fail::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "archive_too_large",
+        format!("the archive is too large: the limit is {limit}"),
+    )
+}
+
+/// What stands for the server's plain reply to a body over its limit, where
+/// the host's limit is one a repository may well be over.
+fn over_body_limit(route: &Route, limits: &Limits) -> Option<Response> {
+    (route.path == ARCHIVE_PATH && *limits != Limits::default())
+        .then(|| archive_too_large(limits).into_response())
+}
 
 /// Request body limit for `apply`: a manifest of 64 KiB can double in size
 /// once JSON-escaped, so leave room for that and the other fields.
@@ -155,11 +216,11 @@ pub const ROUTES: &[Route] = &[
     post("/api/approve/start", Who::Device, BODY_LIMIT),
     post("/api/approve/finish", Who::Device, BODY_LIMIT),
     post("/api/decline", Who::CallerOrDevice, BODY_LIMIT),
-    post("/api/enroll/start", Who::Open, BODY_LIMIT),
-    post("/api/enroll/finish", Who::Open, BODY_LIMIT),
+    post("/api/enroll/start", Who::Open, OPEN_BODY_LIMIT),
+    post("/api/enroll/finish", Who::Open, OPEN_BODY_LIMIT),
     // Registered only with sign-in on, and held to the page's own origin.
-    post("/api/signin/start", Who::Open, BODY_LIMIT),
-    post("/api/signin/finish", Who::Open, BODY_LIMIT),
+    post("/api/signin/start", Who::Open, OPEN_BODY_LIMIT),
+    post("/api/signin/finish", Who::Open, OPEN_BODY_LIMIT),
     post("/api/push/register", Who::Device, BODY_LIMIT),
     post("/api/push/activity", Who::Device, BODY_LIMIT),
     get("/api/ledger", Who::Device),
@@ -294,14 +355,116 @@ fn device(daemon: &Daemon, route: &Route, headers: &HeaderMap) -> Result<Identit
             daemon.same_site(&route.method, headers)?;
             daemon.device_by_cookie(cookie).map(Identity::Device)
         }
-        // What a caller's route says to a request with nothing on it.
-        None if route.who == Who::CallerOrDevice => Err(unsigned(Signs::Caller)),
-        None => Err(Fail::new(
+        None => Err(nothing_sent(route.who)),
+    }
+}
+
+/// What a route says, with sign-in on, to a request that carries no name,
+/// device or cookie at all.
+fn nothing_sent(who: Who) -> Fail {
+    match who {
+        Who::Device => Fail::new(
             StatusCode::UNAUTHORIZED,
             "signin_required",
             "sign in to use this",
-        )),
+        ),
+        Who::Runner => unsigned(Signs::Runner),
+        _ => unsigned(Signs::Caller),
     }
+}
+
+/// Whether `path` is one the table's `route` serves.
+fn serves(route: &str, path: &str) -> bool {
+    let (mut route, mut path) = (route.split('/'), path.split('/'));
+    loop {
+        match (route.next(), path.next()) {
+            (None, None) => return true,
+            (Some(r), Some(p)) if r.starts_with('{') && !p.is_empty() => {}
+            (Some(r), Some(p)) if r == p => {}
+            _ => return false,
+        }
+    }
+}
+
+/// Whether any header a signer or a signed-in approver sends is there.
+fn sends_credentials(headers: &HeaderMap) -> bool {
+    let runner = &crate::request_auth::RUNNER;
+    carries_caller_headers(headers)
+        || [
+            runner.name_header,
+            runner.signature_header,
+            runner.nonce_header,
+            runner.timestamp_header,
+            DEVICE_HEADER,
+            DEVICE_SECRET_HEADER,
+            header::COOKIE.as_str(),
+        ]
+        .iter()
+        .any(|name| headers.contains_key(*name))
+}
+
+/// The reply to a request that can be turned away from the table alone, for
+/// a server that has to pay to wake the daemon (the Worker): no such path,
+/// no such method on it, a route that asks who is there and a request that
+/// says nothing, or a body declared larger than its route takes. It is the
+/// reply the router gives with sign-in on, and this must only be used with
+/// sign-in on. The one exception: the 413 for a declared length comes here
+/// before any credential is checked, where the router says 401 to one that
+/// does not hold. `None` passes the request on; nothing is verified here and
+/// nothing is added to the request.
+pub fn turned_away(
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    limits: &Limits,
+) -> Option<Response> {
+    let mut routes = ROUTES.iter().filter(|r| serves(r.path, path)).peekable();
+    if routes.peek().is_none() {
+        return Some(StatusCode::NOT_FOUND.into_response());
+    }
+    let asked = if *method == Method::HEAD {
+        &Method::GET
+    } else {
+        method
+    };
+    let allow = |r: &Route| {
+        if r.method == Method::GET {
+            "GET,HEAD"
+        } else {
+            "POST"
+        }
+    };
+    let allowed: Vec<&str> = routes.clone().map(allow).collect();
+    let Some(route) = routes.find(|r| r.method == *asked) else {
+        let allow = [(header::ALLOW, allowed.join(","))];
+        return Some((StatusCode::METHOD_NOT_ALLOWED, allow).into_response());
+    };
+    if route.who != Who::Open && !sends_credentials(headers) {
+        return Some(nothing_sent(route.who).into_response());
+    }
+    // The sign-in paths judge where a request came from first, which takes
+    // the daemon.
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if route.method == Method::POST
+        && !route.path.starts_with(SIGNIN_PATHS)
+        && declared.is_some_and(|n| n > route.body_limit_under(limits) as u64)
+    {
+        if let Some(reply) = over_body_limit(route, limits) {
+            return Some(reply);
+        }
+        // As axum words it when the limit is met while reading.
+        return Some(
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Failed to buffer the request body: length limit exceeded",
+            )
+                .into_response(),
+        );
+    }
+    None
 }
 
 /// `request` with its [`Identity`], or the reply that refuses it.
@@ -380,7 +543,12 @@ async fn identify(
     let (body, signed) = if route.method == Method::POST {
         let bytes = Bytes::from_request(Request::from_parts(parts.clone(), body), &())
             .await
-            .map_err(IntoResponse::into_response)?;
+            .map_err(|rejected| {
+                let ours = (rejected.status() == StatusCode::PAYLOAD_TOO_LARGE)
+                    .then(|| over_body_limit(route, daemon.limits()))
+                    .flatten();
+                ours.unwrap_or_else(|| rejected.into_response())
+            })?;
         (Body::from(bytes.clone()), bytes)
     } else {
         (body, Bytes::new())

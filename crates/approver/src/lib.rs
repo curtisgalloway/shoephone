@@ -7,6 +7,7 @@
 //! copy of them.
 
 pub mod access;
+pub mod admin;
 pub mod api;
 pub mod approver_key;
 pub mod attest;

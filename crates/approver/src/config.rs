@@ -16,6 +16,8 @@ use ssh_key::{Algorithm, PublicKey};
 use crate::grant::Policy;
 use crate::notify::{ApnsConfig, NotifyConfig};
 
+// The Worker's test harness writes one back out as TOML.
+#[cfg_attr(feature = "test-hooks", derive(serde::Serialize))]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -114,6 +116,7 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 /// One recipe, as the daemon knows it.
+#[cfg_attr(feature = "test-hooks", derive(serde::Serialize))]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecipeConfig {
@@ -127,6 +130,7 @@ pub struct RecipeConfig {
 }
 
 /// One service that may file attest requests.
+#[cfg_attr(feature = "test-hooks", derive(serde::Serialize))]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttestServiceConfig {
@@ -136,6 +140,7 @@ pub struct AttestServiceConfig {
 }
 
 /// One runner's identity.
+#[cfg_attr(feature = "test-hooks", derive(serde::Serialize))]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunnerConfig {
@@ -144,6 +149,7 @@ pub struct RunnerConfig {
 }
 
 /// One caller's identity.
+#[cfg_attr(feature = "test-hooks", derive(serde::Serialize))]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CallerConfig {
@@ -152,6 +158,7 @@ pub struct CallerConfig {
 }
 
 /// One Terraform project.
+#[cfg_attr(feature = "test-hooks", derive(serde::Serialize))]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectConfig {
@@ -161,6 +168,7 @@ pub struct ProjectConfig {
 
 /// The two headers Cloudflare Access expects from a service token:
 /// `CF-Access-Client-Id` and `CF-Access-Client-Secret`.
+#[cfg_attr(feature = "test-hooks", derive(serde::Serialize))]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccessConfig {
@@ -174,6 +182,7 @@ pub struct AccessConfig {
 }
 
 /// Overrides for [`Policy`], in minutes. Anything omitted keeps the default.
+#[cfg_attr(feature = "test-hooks", derive(serde::Serialize))]
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyConfig {

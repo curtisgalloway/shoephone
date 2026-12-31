@@ -1,5 +1,5 @@
 {
-  "note": "The second trust text, with the runner's nonce. Written by scripts/portable_vectors.py, independently of the Swift. The daemon has no v2 vectors yet.",
+  "note": "The second trust text, with the runner's nonce. Written by scripts/portable_vectors.py in the app's repository, independently of the Swift and of the daemon's Rust.",
   "derivation": "challenge = base64url(sha256(bytes_to_sign)), no padding.",
   "address_texts": {},
   "vectors": [

@@ -15,8 +15,9 @@ use ssh_key::rand_core::{OsRng, RngCore};
 use crate::grant::LedgerFacts;
 use crate::storage::{Storage, blob_name};
 use crate::store::{
-    self, Announcement, Device, EnrollCode, LedgerEntry, Queued, TrustRecord, parse_devices, unix,
+    self, Announcement, Device, EnrollCode, LedgerEntry, Queued, TrustRecord, parse_devices,
 };
+use shoephone_approver::admin;
 
 /// Why [`FileStorage::lock`] did not return a lock.
 #[derive(Debug)]
@@ -351,41 +352,7 @@ impl FileStorage {
     /// the running daemon appends at the same moment. If that append fails
     /// the record is already gone and the error says so.
     pub fn untrust(&self, project: &str) -> Result<Option<TrustRecord>, String> {
-        let removed = self.untrust_record(project)?;
-        if let Some(record) = &removed {
-            let entry = LedgerEntry {
-                seq: None,
-                at: unix(SystemTime::now()),
-                kind: "untrusted".to_owned(),
-                host: record.project.clone(),
-                id: Some(record.job),
-                serial: None,
-                until: None,
-                reason: None,
-                context: None,
-                category: None,
-                caller: None,
-            };
-            self.append_ledger(&[entry]).map_err(|e| {
-                format!(
-                    "the trust record was removed but the ledger line could not be written: {e}"
-                )
-            })?;
-        }
-        Ok(removed)
-    }
-
-    fn untrust_record(&self, project: &str) -> Result<Option<TrustRecord>, String> {
-        self.update_trusted(|records| {
-            let Some(found) = records.iter().find(|r| r.project == project).cloned() else {
-                return (None, None);
-            };
-            let kept: Vec<TrustRecord> = records
-                .into_iter()
-                .filter(|r| r.project != project)
-                .collect();
-            (Some(kept), Some(found))
-        })
+        Ok(admin::untrust(self, project, SystemTime::now())?.record)
     }
 
     /// 32 random bytes in `seal.key`, mode 0600. It is written beside and

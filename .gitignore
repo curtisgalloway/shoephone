@@ -4,3 +4,8 @@
 logs/
 .oxbox-review/
 .ox-review/
+
+# The Worker build, its local state and the tools it is run with
+/crates/worker/build/
+/crates/worker/node_modules/
+/crates/worker/.wrangler/

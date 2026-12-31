@@ -436,6 +436,8 @@ pub struct LedgerFacts {
     pub job_approved: BTreeSet<u64>,
     /// Ids with a line that ends a job.
     pub job_ended: BTreeSet<u64>,
+    /// Each id with a `trusted` line, and the project it names.
+    pub trusted: BTreeSet<(u64, String)>,
     /// For each id with an `attest_requested` line, the service it names.
     pub attest_requested: BTreeMap<u64, String>,
     /// Ids with an `attest_approved` line.
@@ -474,6 +476,9 @@ impl LedgerFacts {
             | "recipe_failed" | "outcome_unknown" | "job_declined" | "job_timed_out"
             | "job_killed" => {
                 self.job_ended.insert(id);
+                if entry.kind == "trusted" {
+                    self.trusted.insert((id, entry.host.clone()));
+                }
             }
             "attest_requested" => {
                 self.attest_requested.insert(id, entry.host.clone());

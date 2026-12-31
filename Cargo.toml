@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 [workspace]
-members = ["crates/approver"]
+members = ["crates/approver", "crates/worker"]
 # Both, so plain `cargo test`, `clippy` and `build` cover the core too.
 default-members = [".", "crates/approver"]
 # Upstream source carried with a patch: not ours to lint or format.

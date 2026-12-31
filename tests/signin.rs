@@ -71,7 +71,16 @@ fn daemon(config: &Config, host: &Arc<TestHost>) -> Arc<Daemon> {
         apns_key: config.apns.is_some().then(|| P8.to_owned()),
     };
     let storage = Box::new(FileStorage::new(&config.state_dir));
-    Arc::new(Daemon::new(config.clone(), secrets, storage, host.clone()).unwrap())
+    Arc::new(
+        Daemon::new(
+            config.clone(),
+            secrets,
+            storage,
+            host.clone(),
+            shoephone::access::Limits::default(),
+        )
+        .unwrap(),
+    )
 }
 
 fn build(config: &Config, host: &Arc<TestHost>) -> axum::Router {
@@ -85,6 +94,12 @@ fn restarting() -> bool {
 
 /// A daemon over `config` on a port of its own.
 async fn serve(config: &Config, host: &Arc<TestHost>) -> String {
+    if on_worker() {
+        // The object stands for the state directory; `start_config` follows
+        // `SHOEPHONE_TEST_RESTART` as this does.
+        let (client, _daemon) = start_config(config.clone()).await;
+        return client.base().to_owned();
+    }
     let app = if restarting() {
         // As a first start would, so that what a start makes is there.
         drop(daemon(config, host));
@@ -243,7 +258,7 @@ const CODE: &str = "TESTCODE";
 
 /// Write the code the console would have written.
 fn open_enrollment(dir: &Path, name: &str) {
-    Store::new(dir)
+    common::store(dir)
         .save_enroll_code(&EnrollCode {
             sha256: sha256_hex(CODE),
             device_name: name.to_owned(),
@@ -372,15 +387,33 @@ impl Setup {
     }
 
     fn ledger(&self) -> Vec<Value> {
-        std::fs::read_to_string(self.dir.join("ledger.jsonl"))
-            .unwrap_or_default()
+        ledger_text(&self.dir)
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
     }
 
     fn state(&self) -> Vec<u8> {
-        std::fs::read(self.dir.join("state.json")).unwrap_or_default()
+        saved_state(&self.dir).unwrap_or_default().into_bytes()
+    }
+
+    /// Set the daemon's clock `seconds` ahead, never back.
+    fn set_ahead(&self, seconds: u64) {
+        let before = self.host.ahead.swap(seconds, Ordering::SeqCst);
+        if on_worker() {
+            let by = (seconds - before).to_string();
+            let (status, _) = hook(&self.dir, "POST", "advance", Some(by.as_bytes()));
+            assert_eq!(status, 200);
+        }
+    }
+
+    fn log_lines(&self) -> usize {
+        if !on_worker() {
+            return self.host.lines.lock().unwrap().len();
+        }
+        let (status, body) = hook(&self.dir, "GET", "log", None);
+        assert_eq!(status, 200);
+        serde_json::from_slice::<Vec<String>>(&body).unwrap().len()
     }
 
     fn saved(&self) -> Value {
@@ -400,12 +433,8 @@ impl Setup {
             } else {
                 self.state()
             },
-            if restarting() {
-                0
-            } else {
-                self.host.lines.lock().unwrap().len()
-            },
-            std::fs::read(self.dir.join("enroll.json")).ok(),
+            if restarting() { 0 } else { self.log_lines() },
+            enroll_code(&self.dir),
         )
     }
 }
@@ -444,7 +473,12 @@ async fn with_daemon(s: Setup, test: impl FnOnce(Setup, String) + Send + 'static
 /// that breaks the disk under it, which a daemon that starts then would
 /// refuse to start on.
 async fn with_one_daemon(s: Setup, test: impl FnOnce(Setup, String) + Send + 'static) {
-    let base = listen(build(&s.config, &s.host)).await;
+    let base = if on_worker() {
+        let (client, _daemon) = start_remembering(s.config.clone()).await;
+        client.base().to_owned()
+    } else {
+        listen(build(&s.config, &s.host)).await
+    };
     blocking(move || test(s, base)).await;
 }
 
@@ -543,7 +577,7 @@ async fn an_edited_seal_is_refused() {
         }
         assert_eq!(s.everything(), before);
         // Past its two minutes, the unedited one is over too.
-        s.host.ahead.store(121, Ordering::SeqCst);
+        s.set_ahead(121);
         let late = post(&base, "/api/signin/finish", &Vec::new(), body);
         assert_eq!(late.refusal(), refusal(410, "signin_expired"));
     })
@@ -573,9 +607,9 @@ async fn the_cookie_is_kept_from_scripts_and_other_sites_and_lasts_twelve_hours(
         let cookie = with_cookie(pair);
         get(&base, "/api/pending", &cookie).ok();
         get(&base, "/api/ledger", &cookie).ok();
-        s.host.ahead.store(43_200 - 30, Ordering::SeqCst);
+        s.set_ahead(43_200 - 30);
         get(&base, "/api/pending", &cookie).ok();
-        s.host.ahead.store(43_200 + 1, Ordering::SeqCst);
+        s.set_ahead(43_200 + 1);
         let late = get(&base, "/api/pending", &cookie);
         assert_eq!(late.refusal(), refusal(401, "session_ended"));
     })
@@ -755,11 +789,10 @@ async fn a_device_with_no_stored_secret_has_to_enroll_again() {
     })
     .await;
     // As a device enrolled before secrets were.
-    let path = s.dir.join("devices.json");
-    let mut devices: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut devices: Value = serde_json::from_str(&devices_text(&s.dir)).unwrap();
     let held = &mut devices.as_array_mut().unwrap()[0];
     held.as_object_mut().unwrap().remove("push_secret_sha256");
-    std::fs::write(&path, serde_json::to_vec(&devices).unwrap()).unwrap();
+    write_devices_text(&s.dir, &devices.to_string());
     s.host = Arc::default();
     with_daemon(s, move |_, base| {
         let got = get(&base, "/api/pending", &phone.headers());
@@ -783,10 +816,7 @@ async fn forgetting_a_device_ends_its_sessions() {
     })
     .await;
     // At the console, with the daemon stopped.
-    let store = Store::new(&s.dir);
-    let devices = store.load_devices().unwrap();
-    let handle = devices.iter().find(|d| d.name == "lost").unwrap().handle();
-    store.forget_device(&handle).unwrap().unwrap();
+    forget_device_named(&s.dir, "lost");
     with_daemon(s, move |s, base| {
         let got = get(&base, "/api/pending", &with_cookie(&cookies.1));
         assert_eq!(got.refusal(), refusal(401, "session_ended"));
@@ -826,6 +856,9 @@ async fn a_session_survives_a_restart_and_a_used_sign_in_stays_used() {
 
 #[tokio::test]
 async fn a_sign_in_that_cannot_be_saved_opens_no_session() {
+    if skips_on_worker("plants a directory among the state files") {
+        return;
+    }
     with_one_daemon(setup("unsaved", true), |s, base| {
         let mut phone = enroll(&s.dir, &base, "phone");
         let body = phone.signing_in(&base);
@@ -850,6 +883,7 @@ async fn a_thousand_strangers_do_not_block_a_sign_in_or_an_enrollment() {
         let signing_in = phone.signing_in(&base);
         open_enrollment(&s.dir, "second");
         let before = s.everything();
+        assert!(before.3.is_some(), "the open code is read");
 
         let none = Headers::new();
         let mut forged = signing_in.clone();
@@ -962,7 +996,7 @@ fn trust_net(dir: &Path) {
         job: SEEDED_JOB,
         at: 1,
     };
-    Store::new(dir).save_trusted(&[record]).unwrap();
+    common::store(dir).save_trusted(&[record]).unwrap();
     ledger_trust(dir, "net", SEEDED_JOB);
 }
 
@@ -1060,13 +1094,16 @@ async fn without_a_callers_table_there_is_no_sign_in_and_headers_are_ignored() {
         get(&base, "/api/pending", &junk).ok();
         let got = post(&base, "/api/kill", &junk, json!({ "host": "web01" }));
         assert_eq!(got.refusal(), refusal(404, "no_window"));
-        assert!(!s.dir.join("seal.key").exists());
+        assert_eq!(seal_key(&s.dir), None);
     })
     .await;
 }
 
 #[tokio::test]
 async fn the_seal_key_is_private() {
+    if skips_on_worker("reads the mode of a state file") {
+        return;
+    }
     use std::os::unix::fs::PermissionsExt;
     with_daemon(setup("key", true), |s, _| {
         let file = std::fs::metadata(s.dir.join("seal.key")).unwrap();
@@ -1118,6 +1155,9 @@ fn push(token: &str, text: &str) -> (String, String) {
 
 #[tokio::test]
 async fn enrolling_tells_every_other_device() {
+    if skips_on_worker("reads the pushes handed to the host") {
+        return;
+    }
     with_daemon(pushing("added"), |s, base| {
         let first = enroll(&s.dir, &base, "first");
         register(&base, &first, "aa");
@@ -1144,6 +1184,9 @@ async fn enrolling_tells_every_other_device() {
 
 #[tokio::test]
 async fn forgetting_at_the_console_is_announced_at_the_next_start() {
+    if skips_on_worker("a console verb on the files") {
+        return;
+    }
     let s = pushing("removed");
     let base = serve(&s.config, &s.host).await;
     let s = blocking(move || {
@@ -1182,6 +1225,9 @@ async fn forgetting_at_the_console_is_announced_at_the_next_start() {
 
 #[tokio::test]
 async fn a_device_the_ledger_cannot_show_is_not_enrolled() {
+    if skips_on_worker("the ledger file cannot fail alone: one transaction") {
+        return;
+    }
     with_one_daemon(setup("no-ledger", false), |s, base| {
         open_enrollment(&s.dir, "phone");
         let none = Headers::new();
@@ -1194,7 +1240,7 @@ async fn a_device_the_ledger_cannot_show_is_not_enrolled() {
         std::fs::create_dir(&ledger).unwrap();
         let got = post(&base, "/api/enroll/finish", &none, body);
         assert_eq!(got.refusal(), refusal(503, "ledger_unavailable"));
-        assert!(Store::new(&s.dir).load_devices().unwrap().is_empty());
+        assert!(common::store(&s.dir).load_devices().unwrap().is_empty());
         std::fs::remove_dir(&ledger).unwrap();
     })
     .await;
@@ -1202,10 +1248,9 @@ async fn a_device_the_ledger_cannot_show_is_not_enrolled() {
 
 /// Add `entry` to the saved list `list`, as a damaged file would hold it.
 fn damage(dir: &Path, list: &str, entry: Value) {
-    let path = dir.join("state.json");
-    let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut saved: Value = serde_json::from_str(&saved_state(dir).unwrap()).unwrap();
     saved[list].as_array_mut().unwrap().push(entry);
-    std::fs::write(path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    write_saved_state(dir, &saved.to_string());
 }
 
 #[tokio::test]
@@ -1233,7 +1278,7 @@ async fn a_saved_sign_in_that_cannot_be_read_costs_itself_and_every_older_seal()
     .await;
     let before = s.saved();
     assert!(!before["grants"].is_null());
-    let key = std::fs::read(s.dir.join("seal.key")).unwrap();
+    let key = seal_key(&s.dir).unwrap();
 
     // A session that cannot be read is dropped, and nothing else.
     damage(&s.dir, "sessions", json!({ "cookie_sha256": 1 }));
@@ -1244,7 +1289,7 @@ async fn a_saved_sign_in_that_cannot_be_read_costs_itself_and_every_older_seal()
         (s, cookie, unused)
     })
     .await;
-    assert_eq!(std::fs::read(s.dir.join("seal.key")).unwrap(), key);
+    assert_eq!(seal_key(&s.dir).unwrap(), key);
 
     // A used sign-in that cannot be read: no seal made before is taken.
     damage(&s.dir, "signins", json!({ "nonce": 5 }));
@@ -1265,7 +1310,7 @@ async fn a_saved_sign_in_that_cannot_be_read_costs_itself_and_every_older_seal()
         s
     })
     .await;
-    assert_ne!(std::fs::read(s.dir.join("seal.key")).unwrap(), key);
+    assert_ne!(seal_key(&s.dir).unwrap(), key);
     let after = s.saved();
     assert_eq!(
         after["grants"]["gate"]["cooldown_until"],
@@ -1275,7 +1320,12 @@ async fn a_saved_sign_in_that_cannot_be_read_costs_itself_and_every_older_seal()
         !after["grants"]["gate"]["cooldown_until"].is_null(),
         "{after}"
     );
-    let lines = s.host.lines.lock().unwrap();
+    let lines = if on_worker() {
+        let (_, body) = blocking(move || hook(&s.dir, "GET", "log", None)).await;
+        serde_json::from_slice(&body).unwrap()
+    } else {
+        s.host.lines.lock().unwrap().clone()
+    };
     for what in ["a saved session", "a saved used sign-in"] {
         assert!(lines.iter().any(|l| l.contains(what)), "{what}: {lines:?}");
     }
@@ -1344,11 +1394,14 @@ async fn the_page_cannot_be_framed() {
 
 #[tokio::test]
 async fn enrollment_needs_no_lock_for_the_announcement_queue() {
+    if skips_on_worker("plants a directory among the state files") {
+        return;
+    }
     with_daemon(setup("no-lock", false), |s, base| {
         // A lock file that cannot be opened, as where there is no lock.
         std::fs::create_dir(s.dir.join("announcements.lock")).unwrap();
         enroll(&s.dir, &base, "phone");
-        assert_eq!(Store::new(&s.dir).load_devices().unwrap().len(), 1);
+        assert_eq!(common::store(&s.dir).load_devices().unwrap().len(), 1);
     })
     .await;
 }
@@ -1364,7 +1417,8 @@ async fn finished_after(name: &str, to_state: fn(&Path)) -> (u16, String) {
         (s, unused)
     })
     .await;
-    to_state(&s.dir.join("state.json"));
+    let dir = s.dir.clone();
+    blocking(move || to_state(&dir)).await;
     let base = serve(&s.config, &s.host).await;
     blocking(move || post(&base, "/api/signin/finish", &Vec::new(), unused).refusal()).await
 }
@@ -1373,18 +1427,18 @@ async fn finished_after(name: &str, to_state: fn(&Path)) -> (u16, String) {
 async fn a_seal_holds_over_a_restart_only_with_the_whole_saved_state() {
     let intact = finished_after("state-intact", |_| {}).await;
     assert_eq!(intact.0, 200, "{intact:?}");
-    let missing = finished_after("state-missing", |path| {
-        std::fs::remove_file(path).unwrap();
+    let missing = finished_after("state-missing", |dir| {
+        remove_saved_state(dir);
     })
     .await;
-    let unparsable = finished_after("state-unparsable", |path| {
-        std::fs::write(path, b"{\"version\": 1,").unwrap();
+    let unparsable = finished_after("state-unparsable", |dir| {
+        write_saved_state(dir, "{\"version\": 1,");
     })
     .await;
-    let version = finished_after("state-version", |path| {
-        let mut saved: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let version = finished_after("state-version", |dir| {
+        let mut saved: Value = serde_json::from_str(&saved_state(dir).unwrap()).unwrap();
         saved["version"] = json!(999);
-        std::fs::write(path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        write_saved_state(dir, &saved.to_string());
     })
     .await;
     for got in [missing, unparsable, version] {
@@ -1392,17 +1446,25 @@ async fn a_seal_holds_over_a_restart_only_with_the_whole_saved_state() {
     }
 }
 
-#[test]
-fn a_first_start_leaves_what_the_next_one_keeps_the_seal_key_by() {
+#[tokio::test]
+async fn a_first_start_leaves_what_the_next_one_keeps_the_seal_key_by() {
     let s = setup("first-start", true);
-    drop(daemon(&s.config, &s.host));
-    let key = std::fs::read(s.dir.join("seal.key")).unwrap();
-    drop(daemon(&s.config, &s.host));
-    assert_eq!(std::fs::read(s.dir.join("seal.key")).unwrap(), key);
+    let dir = s.dir.clone();
+    let read = move || {
+        let dir = dir.clone();
+        blocking(move || seal_key(&dir).unwrap())
+    };
+    serve(&s.config, &s.host).await;
+    let key = read().await;
+    serve(&s.config, &s.host).await;
+    assert_eq!(read().await, key);
 }
 
 #[test]
 fn a_seal_key_that_cannot_be_replaced_stops_the_start() {
+    if skips_on_worker("plants a directory among the state files") {
+        return;
+    }
     let s = setup("key-stuck", true);
     // No saved state, so the key is to be replaced, and cannot be.
     std::fs::create_dir(s.dir.join("seal.key")).unwrap();
@@ -1411,8 +1473,14 @@ fn a_seal_key_that_cannot_be_replaced_stops_the_start() {
         apns_key: None,
     };
     let storage = Box::new(FileStorage::new(&s.dir));
-    let why = Daemon::new(s.config.clone(), secrets, storage, s.host.clone())
-        .err()
-        .expect("no start");
+    let why = Daemon::new(
+        s.config.clone(),
+        secrets,
+        storage,
+        s.host.clone(),
+        shoephone::access::Limits::default(),
+    )
+    .err()
+    .expect("no start");
     assert!(why.contains("does not start"), "{why}");
 }

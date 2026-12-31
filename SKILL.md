@@ -115,6 +115,8 @@ runner holding the credentials does the work. You never hold a credential.
   checkout. It refuses (exit 3, naming `git status`) when tracked files have
   uncommitted changes, because only committed code can be trusted. Untracked
   files are ignored. An archive over 16 MiB compressed is refused (exit 30).
+  A daemon may take less (the one that runs as a Worker takes 4 MiB); its
+  refusal names the limit.
 - `shoephone apply <project> --manifest FILE --reason "..."` sends FILE (JSON,
   at most 64 KiB) as is. The manifest holds variable values and nothing else:
   no code, no secrets. The runner validates it and may refuse it (exit 30,

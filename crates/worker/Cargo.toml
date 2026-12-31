@@ -1,0 +1,43 @@
+# SPDX-FileCopyrightText: 2026 Curtis Galloway
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "shoephone-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The shoephone daemon as a Cloudflare Worker with one Durable Object"
+repository = "https://github.com/curtisgalloway/shoephone"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# The routes and setup that the test script drives, on top of the core's test
+# hooks. Only scripts/test-worker.sh builds with it; never deploy such a build.
+test-hooks = ["shoephone-approver/test-hooks"]
+
+[build-dependencies]
+shoephone-approver = { path = "../approver" }
+toml = "1.1.5"
+
+# Everything else is for WebAssembly alone: elsewhere the crate is empty.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+shoephone-approver = { path = "../approver" }
+axum = { version = "0.8.9", default-features = false, features = ["json"] }
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+h2 = "0.4"
+http = "1"
+js-sys = "0.3"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.151"
+toml = "1.1.5"
+tower = { version = "0.5.3", default-features = false, features = ["util"] }
+wasm-bindgen-futures = "0.4"
+# The `worker-build` in scripts/test-worker.sh is the same release.
+worker = { version = "=0.10.0", features = ["http"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(wasm_bindgen_unstable_test_coverage)"] }

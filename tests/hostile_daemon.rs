@@ -159,7 +159,7 @@ struct Fx {
     between: Between,
     cfg: RunnerConfig,
     device: Arc<Mutex<softkey::Enrolled>>,
-    daemon: Arc<shoephone::server::Daemon>,
+    daemon: Running,
 }
 
 fn daemon_config(root: &std::path::Path, key: &PrivateKey) -> Config {
@@ -252,6 +252,7 @@ impl Fx {
             secret_env: Vec::new(),
             terraform_timeout_minutes: 1,
             max_running_recipes: 4,
+            poll_seconds: 2,
             projects: BTreeMap::from([
                 ("web".to_string(), project.clone()),
                 ("api".to_string(), project),

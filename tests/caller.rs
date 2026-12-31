@@ -243,6 +243,9 @@ impl Host for Slow {
 
 #[tokio::test]
 async fn a_wrong_clock_is_named() {
+    if skips_on_worker("gives a daemon in process a clock of its own") {
+        return;
+    }
     let m = Machine::new("clock");
     let public = m.keygen("agent");
     let dir = scratch("caller-clock-daemon");
@@ -252,7 +255,14 @@ async fn a_wrong_clock_is_named() {
         apns_key: None,
     };
     let storage = Box::new(FileStorage::new(&config.state_dir));
-    let daemon = Daemon::new(config, secrets, storage, Arc::new(Slow)).unwrap();
+    let daemon = Daemon::new(
+        config,
+        secrets,
+        storage,
+        Arc::new(Slow),
+        shoephone::access::Limits::default(),
+    )
+    .unwrap();
     let app = Arc::new(daemon).router();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -404,8 +414,7 @@ impl Restarts {
 
     /// The ledger's lines of `kind`.
     fn lines(&self, kind: &str) -> Vec<Value> {
-        std::fs::read_to_string(self.dir.join("ledger.jsonl"))
-            .unwrap()
+        ledger_text(&self.dir)
             .lines()
             .map(|l| serde_json::from_str::<Value>(l).unwrap())
             .filter(|l| l["kind"] == kind)

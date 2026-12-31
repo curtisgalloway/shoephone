@@ -30,6 +30,19 @@ use common::*;
 #[derive(Default)]
 struct TestHost {
     lines: Mutex<Vec<String>>,
+    /// On the Worker the object logs, and this is asked of it.
+    object: Option<PathBuf>,
+}
+
+impl TestHost {
+    fn logged_lines(&self) -> usize {
+        let Some(dir) = &self.object else {
+            return self.lines.lock().unwrap().len();
+        };
+        let (status, body) = hook(dir, "GET", "log", None);
+        assert_eq!(status, 200);
+        serde_json::from_slice::<Vec<String>>(&body).unwrap().len()
+    }
 }
 
 impl Host for TestHost {
@@ -91,13 +104,28 @@ fn setup(name: &str, callers: bool) -> Setup {
 
 /// A daemon over `config` on a port of its own, and its host.
 async fn run(config: &Config) -> (String, Arc<TestHost>) {
+    if on_worker() {
+        let (client, _daemon) = start_remembering(config.clone()).await;
+        let host = TestHost {
+            object: Some(config.state_dir.clone()),
+            ..TestHost::default()
+        };
+        return (client.base().to_owned(), Arc::new(host));
+    }
     let host = Arc::new(TestHost::default());
     let secrets = Secrets {
         ca_key: std::fs::read_to_string(&config.ca_key).unwrap(),
         apns_key: None,
     };
     let storage = Box::new(FileStorage::new(&config.state_dir));
-    let daemon = Daemon::new(config.clone(), secrets, storage, host.clone()).unwrap();
+    let daemon = Daemon::new(
+        config.clone(),
+        secrets,
+        storage,
+        host.clone(),
+        shoephone::access::Limits::default(),
+    )
+    .unwrap();
     let app = Arc::new(daemon).router();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -169,11 +197,11 @@ impl Setup {
     }
 
     fn ledger(&self) -> Vec<u8> {
-        std::fs::read(self.dir.join("ledger.jsonl")).unwrap_or_default()
+        ledger_text(&self.dir).into_bytes()
     }
 
     fn state(&self) -> Vec<u8> {
-        std::fs::read(self.dir.join("state.json")).unwrap_or_default()
+        saved_state(&self.dir).unwrap_or_default().into_bytes()
     }
 }
 
@@ -321,7 +349,7 @@ async fn every_route_refuses_nobody_the_wrong_kind_a_replay_and_a_stale_time() {
         assert!(replays.len() > 10);
 
         let (ledger, state) = (s.ledger(), s.state());
-        let lines = host.lines.lock().unwrap().len();
+        let lines = host.logged_lines();
         let saved: Value = serde_json::from_slice(&state).unwrap();
         assert!(!saved["grants"]["pending"].is_null());
 
@@ -425,7 +453,7 @@ async fn every_route_refuses_nobody_the_wrong_kind_a_replay_and_a_stale_time() {
 
         assert_eq!(s.ledger(), ledger, "no ledger line");
         assert_eq!(s.state(), state, "no state write, no nonce, nothing lost");
-        assert_eq!(host.lines.lock().unwrap().len(), lines, "no log line");
+        assert_eq!(host.logged_lines(), lines, "no log line");
     })
     .await;
 }
@@ -433,12 +461,14 @@ async fn every_route_refuses_nobody_the_wrong_kind_a_replay_and_a_stale_time() {
 /// Send a `POST`'s headers and none of its body, and read the status line.
 fn headers_only(base: &str, path: &str, headers: &Headers, length: u64) -> String {
     let address = base.strip_prefix("http://").unwrap();
+    // A Worker's instance is named in the path.
+    let (address, prefix) = address.split_at(address.find('/').unwrap_or(address.len()));
     let mut socket = std::net::TcpStream::connect(address).unwrap();
     socket
         .set_read_timeout(Some(StdDuration::from_secs(5)))
         .unwrap();
     let mut head = format!(
-        "POST {path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n"
+        "POST {prefix}{path} HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n"
     );
     for (k, v) in headers {
         head.push_str(&format!("{k}: {v}\r\n"));

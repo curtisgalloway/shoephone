@@ -105,7 +105,7 @@ struct Fx {
     /// The remote: a repository with a work tree, on branch `main`.
     remote: PathBuf,
     device: Arc<Mutex<softkey::Enrolled>>,
-    _daemon: Arc<shoephone::server::Daemon>,
+    _daemon: Running,
 }
 
 fn write_executable(path: &Path, text: &str) {
@@ -228,6 +228,7 @@ impl Fx {
             secret_env: Vec::new(),
             terraform_timeout_minutes: 1,
             max_running_recipes: 4,
+            poll_seconds: 2,
             projects: BTreeMap::new(),
             recipes,
             approval: Some(ApprovalConfig {
