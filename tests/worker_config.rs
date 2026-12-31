@@ -260,3 +260,57 @@ fn only_the_token_itself_after_bearer_matches() {
         assert!(!bearer_matches(&token, header.as_deref()), "{header:?}");
     }
 }
+
+/// A configuration that does not parse is reported by line and reason, with
+/// nothing from the file, by all three programs (final security review, S7):
+/// the line at fault may hold a secret.
+#[test]
+fn a_parse_error_names_the_line_and_quotes_nothing() {
+    let dir = common::scratch("parse-errors");
+    let file = dir.join("config.toml");
+    let check = |who: &str, why: String, line: usize| {
+        assert!(why.contains(&format!("line {line}: ")), "{who}: {why}");
+        for secret in ["hunter2", "424242"] {
+            assert!(!why.contains(secret), "{who}: {why}");
+        }
+    };
+    let at_line_3 = |bad: &str, good: &str| format!("# one\n# two\n{bad}\n{good}");
+    let runner = include_str!("fixtures/runner-terraform-only.toml");
+    // Not TOML, a string for a boolean or a number, one with a quote in it,
+    // and a number for a string.
+    for (daemon_line, runner_line) in [
+        ("rp_name = hunter2", "name = hunter2"),
+        (
+            "allow_synced_credentials = \"hunter2\"",
+            "log_days = \"hunter2\"",
+        ),
+        (
+            "allow_synced_credentials = \"a\\\"hunter2\"",
+            "log_days = \"a\\\"hunter2\"",
+        ),
+        ("rp_name = 424242", "git = 424242"),
+    ] {
+        let text = at_line_3(daemon_line, &good());
+        check("worker", worker_config(&text).unwrap_err(), 3);
+        std::fs::write(&file, &text).unwrap();
+        check(
+            "daemon",
+            shoephone::native::config_from_file(&file).unwrap_err(),
+            3,
+        );
+        let key = runner_line.split(' ').next().unwrap();
+        let rest: String = runner
+            .lines()
+            .filter(|l| !l.starts_with(&format!("{key} =")))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        std::fs::write(&file, at_line_3(runner_line, &rest)).unwrap();
+        let why = shoephone::runner::config::RunnerConfig::from_file(&file).unwrap_err();
+        check("runner", why, 3);
+    }
+    // A word that is none of those allowed.
+    let text = format!("{runner}\n[approval]\nterraform = \"hunter2\"\n");
+    std::fs::write(&file, &text).unwrap();
+    let why = shoephone::runner::config::RunnerConfig::from_file(&file).unwrap_err();
+    check("runner", why, runner.lines().count() + 3);
+}

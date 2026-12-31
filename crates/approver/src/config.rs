@@ -99,7 +99,7 @@ pub struct Config {
 #[derive(Debug)]
 pub enum Error {
     /// It is not the TOML this expects.
-    Parse(toml::de::Error),
+    Parse(ParseError),
     /// It parses and says something the daemon will not do.
     Invalid(String),
 }
@@ -114,6 +114,71 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// What may be said of a configuration that does not parse: the line, and
+/// the parser's reason with every value it quotes taken out. `toml`'s own
+/// `Display` shows the line itself, and a configuration can hold a secret.
+#[derive(Debug)]
+pub struct ParseError {
+    pub line: Option<usize>,
+    pub what: String,
+}
+
+impl ParseError {
+    /// `error`, from parsing `text`.
+    pub fn new(text: &str, error: &toml::de::Error) -> Self {
+        let line = error
+            .span()
+            .and_then(|span| text.get(..span.start))
+            .map(|before| 1 + before.matches('\n').count());
+        Self {
+            line,
+            what: unquoted(error.message()),
+        }
+    }
+}
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(line) = self.line {
+            write!(f, "line {line}: ")?;
+        }
+        f.write_str(&self.what)
+    }
+}
+
+/// `message` without the values it quotes: every string in double quotes, and
+/// what stands in backticks after a word that names a kind of value. The other
+/// backticks name keys and what was expected.
+fn unquoted(message: &str) -> String {
+    const VALUES: [&str; 5] = [
+        "integer ",
+        "floating point ",
+        "boolean ",
+        "character ",
+        "unknown variant ",
+    ];
+    let mut out = String::new();
+    let mut chars = message.chars();
+    while let Some(c) = chars.next() {
+        let value = c == '"' || (c == '`' && VALUES.iter().any(|word| out.ends_with(word)));
+        out.push(c);
+        if !value {
+            continue;
+        }
+        out.push_str("...");
+        // To the closing quote, over any that is escaped.
+        while let Some(inside) = chars.next() {
+            if inside == '\\' {
+                chars.next();
+            } else if inside == c {
+                out.push(c);
+                break;
+            }
+        }
+    }
+    out
+}
 
 /// One recipe, as the daemon knows it.
 #[cfg_attr(feature = "test-hooks", derive(serde::Serialize))]
@@ -214,7 +279,8 @@ fn default_rp_name() -> String {
 impl Config {
     /// The configuration in `text`, checked.
     pub fn from_toml(text: &str) -> Result<Self, Error> {
-        let config: Config = toml::from_str(text).map_err(Error::Parse)?;
+        let config: Config =
+            toml::from_str(text).map_err(|e| Error::Parse(ParseError::new(text, &e)))?;
         config.validate().map_err(Error::Invalid)?;
         Ok(config)
     }

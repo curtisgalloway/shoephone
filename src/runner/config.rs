@@ -9,6 +9,7 @@ use serde::Deserialize;
 
 use crate::admin::Url;
 use crate::client::loopback_host;
+use crate::config::ParseError;
 use crate::runner::approval::Approvers;
 use crate::runner::recipe::Recipe;
 
@@ -336,8 +337,8 @@ impl RunnerConfig {
     pub fn from_file(path: &Path) -> Result<RunnerConfig, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let cfg: RunnerConfig =
-            toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let cfg: RunnerConfig = toml::from_str(&text)
+            .map_err(|e| format!("{}: {}", path.display(), ParseError::new(&text, &e)))?;
         cfg.validate()?;
         Ok(cfg)
     }
