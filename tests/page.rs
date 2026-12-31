@@ -1189,6 +1189,10 @@ const assert = require('node:assert/strict');
   assert.equal(hidden.caller, true);
   assert.equal(at('caller').textContent, '');
   assert.ok(!history[0].made[1].textContent.includes('signed by'));
+  delete entry.id;
+  entry.kind = 'outcome_unknown';
+  await refresh();
+  assert.equal(history[0].made[1].textContent, 'outcome unknown web01');
 
   showJob({id: 3, kind: 'future', reason: 'r', match_code: 'M', expires: 0, requester: 'box',
     caller: HOSTILE, scope: {kind: 'future'}});

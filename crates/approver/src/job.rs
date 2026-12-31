@@ -256,6 +256,10 @@ pub enum JobEvent {
         project: String,
         at: SystemTime,
     },
+    /// A runner reported `outcome_unknown` for an id this daemon never handed
+    /// out. No id is kept: it could be one to come, or one the storage
+    /// cannot hold.
+    Unissued { project: String, at: SystemTime },
     Declined {
         id: u64,
         project: String,
@@ -1450,6 +1454,23 @@ impl Jobs {
         };
         entry.settle(result, now);
         self.events.push(event);
+        Ok(())
+    }
+
+    /// Record a lost result whose id was never handed out, for `project`,
+    /// which the runner must serve. Nothing but the event comes of it.
+    pub fn finish_unissued(
+        &mut self,
+        now: SystemTime,
+        runner: &str,
+        project: &str,
+    ) -> Result<(), Refusal> {
+        let at = self.clamp(now);
+        if !self.serves(runner, project) {
+            return Err(Refusal::WrongRunner);
+        }
+        let project = project.to_owned();
+        self.events.push(JobEvent::Unissued { project, at });
         Ok(())
     }
 

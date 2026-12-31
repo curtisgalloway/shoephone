@@ -510,6 +510,28 @@ async fn an_over_line_naming_another_project_ends_no_saved_job() {
     assert_eq!(reply.code(), "no_such_request", "{}", reply.http);
 }
 
+/// What a runner reports from beyond the id counter ends no job filed later,
+/// and leaves the counter where it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_report_from_beyond_the_counter_does_not_touch_the_next_job() {
+    let mut rig = Rig::new("beyond-counter").await;
+    for id in [1, u64::MAX] {
+        let body = json!({ "id": id, "result": "outcome_unknown", "project": "net" });
+        let reply = rig.runner("/api/runner/finish", body, Some(id)).await;
+        assert_eq!(reply.http, 200, "{id}");
+    }
+    rig.restart().await;
+    let id = approved_trust(&rig).await;
+    assert_eq!(id, 1);
+    rig.restart().await;
+    assert_eq!(rig.job_state(id).await, "approved");
+    assert_eq!(rig.claim(id).await.http, 200);
+    let body = json!({ "id": id, "result": "trusted" });
+    let reply = rig.runner("/api/runner/finish", body, Some(id)).await;
+    assert_eq!(reply.http, 200, "{}", String::from_utf8_lossy(&reply.body));
+    rig.restart().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_claimed_job_is_never_handed_out_after_a_restart() {
     let mut rig = Rig::new("claim-restart").await;
@@ -1627,12 +1649,15 @@ fn the_previous_release_starts_on_this_state() {
         "{\"at\":1,\"kind\":\"killed\",\"host\":\"web09\",\"id\":999,\"caller\":\"agent\"}\n",
     );
     lines.push_str("{\"at\":1,\"kind\":\"device_added\",\"host\":\"phone\"}\n");
+    // A result for an id the daemon never handed out: a job's line with no id.
+    lines.push_str("{\"at\":1,\"kind\":\"outcome_unknown\",\"host\":\"net\"}\n");
     std::fs::write(&ledger, lines).unwrap();
     {
         let daemon = Program::start(&old, &dir, &base);
         let (status, read) = daemon.call("/api/ledger", None);
         assert_eq!(status, 200, "{read}");
         assert!(read.to_string().contains("web09"), "{read}");
+        assert!(read.to_string().contains("outcome_unknown"), "{read}");
         assert_eq!(daemon.call(&format!("/api/job/{job}"), None).0, 404);
         let (status, reply) = daemon.request("web02");
         assert_eq!(status, 200, "{reply}");

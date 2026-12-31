@@ -1947,7 +1947,7 @@ fn push_for_job(event: &JobEvent) -> Push {
         JobEvent::ApplyFailed { .. } => Push::ApplyFailed,
         JobEvent::Ran { .. } => Push::RecipeRan,
         JobEvent::RecipeFailed { .. } => Push::RecipeFailed,
-        JobEvent::OutcomeUnknown { .. } => Push::OutcomeUnknown,
+        JobEvent::OutcomeUnknown { .. } | JobEvent::Unissued { .. } => Push::OutcomeUnknown,
         JobEvent::Declined { .. } => Push::RequestDeclined,
         JobEvent::TimedOut { .. } => Push::RequestTimedOut,
         JobEvent::Killed { .. } => Push::JobKilled,
@@ -4951,7 +4951,7 @@ async fn runner_finish(
             },
         )
     } else {
-        d.with(|inner| finish_other(inner, now, &runner, &req, result))?
+        d.with(|inner| finish_other(&d, inner, now, &runner, &req, result))?
     }
 }
 
@@ -5023,6 +5023,7 @@ fn finish_project(inner: &mut Inner, now: SystemTime, req: &FinishBody) -> Resul
 }
 
 fn finish_other(
+    d: &Daemon,
     inner: &mut Inner,
     now: SystemTime,
     runner: &str,
@@ -5030,11 +5031,24 @@ fn finish_other(
     result: JobResult,
 ) -> Reply<serde_json::Value> {
     let project = finish_project(inner, now, req)?;
-    // A job this daemon does not hold is taken as one it lost only if its id
-    // was ever handed out. Without this a runner could end ids to come, or
-    // name one the storage cannot keep.
+    // An id at or above the counter was never handed out here: the daemon was
+    // restored from before the job was filed, or the runner made it up. A
+    // lost result is still written down and announced, without the id, so
+    // that it ends no job to come and names nothing the storage cannot keep.
+    // Anything else is refused, and the runner sends it again as unknown.
     if inner.jobs.job(now, req.id).is_none() && req.id >= inner.grants.next_id() {
-        return Err(Refusal::NoSuchRequest.into());
+        if result != JobResult::OutcomeUnknown {
+            return Err(Refusal::NoSuchRequest.into());
+        }
+        inner
+            .jobs
+            .finish_unissued(now, runner, &project)
+            .map_err(finish_failure)?;
+        d.host.log(&format!(
+            "shoephoned: {runner} reported job {} of {project}, an id never handed out here",
+            req.id
+        ));
+        return Ok(Json(serde_json::json!({})));
     }
     inner
         .jobs
@@ -5536,6 +5550,13 @@ mod tests {
             (
                 E::OutcomeUnknown {
                     id,
+                    project: project.clone(),
+                    at,
+                },
+                Push::OutcomeUnknown,
+            ),
+            (
+                E::Unissued {
                     project: project.clone(),
                     at,
                 },

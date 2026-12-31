@@ -888,6 +888,38 @@ async fn result_for_a_job_the_restarted_daemon_forgot_is_ledgered_outcome_unknow
     );
 }
 
+/// The same, of a daemon restored from a backup older than the job: its id
+/// is one the daemon has not handed out yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn result_for_a_job_newer_than_the_daemons_state_is_still_ledgered() {
+    let mut fx = Fx::new("older-state", CREATE_ONLY).await;
+    let runner = fx.runner().await;
+    let runner = fx.trusted(runner).await;
+    let id = fx.apply(r#"{"region":"west"}"#).await;
+    let runner = step(runner).await;
+    fx.approve(id).await;
+    runner.test_hooks_fault("/api/runner/finish", Fault::Unreachable);
+    let (runner, r) = try_step(runner).await;
+    assert!(r.is_err());
+    drop(runner);
+    let daemon_dir = fx.root.join("daemon");
+    remove_saved_state(&daemon_dir);
+    common::store(&daemon_dir).save_next_id(1).unwrap();
+    fx.restart_daemon().await;
+
+    let _runner = fx.runner().await;
+    let paths = ProjectPaths::new(&fx.cfg.state_dir, "web").unwrap();
+    assert_eq!(Journal::new(&paths).unfinished().unwrap(), None);
+    let ledger: Vec<serde_json::Value> = serde_json::from_str(&fx.ledger().await).unwrap();
+    assert!(
+        ledger
+            .iter()
+            .any(|e| e["kind"] == "outcome_unknown" && e["host"] == "web" && e.get("id").is_none()),
+        "{ledger:?}"
+    );
+    assert_eq!(count(&fx.record(), "arg:apply"), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daemon_restart_before_the_trust_commit_keeps_the_trust_on_both_sides() {
     let mut fx = Fx::new("trustrestart", CREATE_ONLY).await;

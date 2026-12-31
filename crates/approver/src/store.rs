@@ -426,7 +426,7 @@ impl From<&JobEvent> for LedgerEntry {
                 ),
                 project,
                 at,
-                id,
+                Some(id),
             ),
             JobEvent::Started {
                 id,
@@ -437,7 +437,7 @@ impl From<&JobEvent> for LedgerEntry {
                 job_kind(kind, "review_started", "plan_started", "recipe_started"),
                 project,
                 at,
-                id,
+                Some(id),
             ),
             JobEvent::Waiting {
                 id,
@@ -448,28 +448,31 @@ impl From<&JobEvent> for LedgerEntry {
                 job_kind(kind, "trust_waiting", "apply_waiting", "recipe_waiting"),
                 project,
                 at,
-                id,
+                Some(id),
             ),
             JobEvent::Refused {
                 id, project, at, ..
-            } => ("plan_refused", project, at, id),
-            JobEvent::Approved { id, project, at } => ("job_approved", project, at, id),
-            JobEvent::Trusted { id, project, at } => ("trusted", project, at, id),
-            JobEvent::Applied { id, project, at } => ("applied", project, at, id),
-            JobEvent::ApplyFailed { id, project, at } => ("apply_failed", project, at, id),
-            JobEvent::Ran { id, project, at } => ("recipe_ran", project, at, id),
-            JobEvent::RecipeFailed { id, project, at } => ("recipe_failed", project, at, id),
-            JobEvent::OutcomeUnknown { id, project, at } => ("outcome_unknown", project, at, id),
-            JobEvent::Declined { id, project, at } => ("job_declined", project, at, id),
-            JobEvent::TimedOut { id, project, at } => ("job_timed_out", project, at, id),
-            JobEvent::Killed { id, project, at } => ("job_killed", project, at, id),
+            } => ("plan_refused", project, at, Some(id)),
+            JobEvent::Approved { id, project, at } => ("job_approved", project, at, Some(id)),
+            JobEvent::Trusted { id, project, at } => ("trusted", project, at, Some(id)),
+            JobEvent::Applied { id, project, at } => ("applied", project, at, Some(id)),
+            JobEvent::ApplyFailed { id, project, at } => ("apply_failed", project, at, Some(id)),
+            JobEvent::Ran { id, project, at } => ("recipe_ran", project, at, Some(id)),
+            JobEvent::RecipeFailed { id, project, at } => ("recipe_failed", project, at, Some(id)),
+            JobEvent::OutcomeUnknown { id, project, at } => {
+                ("outcome_unknown", project, at, Some(id))
+            }
+            JobEvent::Unissued { project, at } => ("outcome_unknown", project, at, None),
+            JobEvent::Declined { id, project, at } => ("job_declined", project, at, Some(id)),
+            JobEvent::TimedOut { id, project, at } => ("job_timed_out", project, at, Some(id)),
+            JobEvent::Killed { id, project, at } => ("job_killed", project, at, Some(id)),
         };
         LedgerEntry {
             seq: None,
             at: unix(*at),
             kind: kind.to_owned(),
             host: project.clone(),
-            id: Some(*id),
+            id: id.copied(),
             serial: None,
             until: None,
             reason: match e {
