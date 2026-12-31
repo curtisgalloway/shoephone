@@ -134,8 +134,8 @@ planning limit still counts from the request. Every request is signed with the
 runner key over a fresh nonce and the current time; a `stale_signature`
 refusal is retried with a new signature. The daemon URL must be `https://`
 (rustls with the platform verifier, so a private CA in the system trust
-store works); plain `http://` is refused unless the host is `127.0.0.1`,
-`::1` or `localhost`.
+store works); plain `http://` is refused unless the host is `localhost` or a
+loopback address. No redirect is followed, so give the daemon's own address.
 
 Every claim is journaled before it is sent, and every result before
 `finish` is sent. A `finish` that fails transiently is retried on each pass,
