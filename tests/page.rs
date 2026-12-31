@@ -1197,3 +1197,94 @@ fn the_page_shows_a_caller_as_text() {
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("caller harness ok"));
 }
+
+/// An attest request holds the one slot, so the page says that one is
+/// waiting and can decline it (final security review, S2). It cannot approve
+/// one.
+const ATTEST_HARNESS: &str = r#"
+const assert = require('node:assert/strict');
+(async () => {
+  const at = id => document.getElementById(id);
+  const hidden = {};
+  for (const id of ['signin', 'pending', 'idle', 'windows', 'job', 'attest', 'attestcallerlabel', 'attestcaller']) {
+    at(id).classList = {toggle(name, on) { hidden[id] = on; }, add() {}, remove() {}};
+  }
+  const bs = String.fromCharCode(92), vs = String.fromCharCode(0xfe0f), cyr = String.fromCharCode(0x430);
+  const attest = {id: 12, service: 'b' + cyr + 'rd', description: 'd', fields: [{key: 'k', value: 'v'}], service_nonce: 's',
+    nonce: 'n', match_code: 'M', requester: 'box' + vs, caller: 'agent' + cyr, reason: 'gr' + cyr + 'nt' + bs, created: 0, expires: 0};
+  let state = {pending: null, job: null, attest, windows: [], enrolled: 1};
+  const sent = [];
+  globalThis.fetch = (path, options) => {
+    sent.push([path, options]);
+    return Promise.resolve({ok: true, status: 200, json: () => Promise.resolve(path === '/api/ledger' ? [] : state)});
+  };
+  await refresh();
+  assert.equal(hidden.attest, false);
+  assert.equal(hidden.idle, true, 'not also "No request is waiting"');
+  assert.equal(at('attestservice').textContent, 'Attest request from b' + bs + 'u0430rd');
+  assert.equal(at('attestreason').textContent, 'gr' + bs + 'u0430nt' + bs + bs);
+  assert.equal(at('attestrequester').textContent, 'box' + bs + 'ufe0f');
+  assert.equal(at('attestcaller').textContent, 'agent' + bs + 'u0430');
+  assert.equal(hidden.attestcaller, false);
+
+  sent.length = 0;
+  await at('attestdecline').onclick();
+  assert.equal(sent[0][0], '/api/decline');
+  assert.deepEqual(JSON.parse(sent[0][1].body), {id: 12});
+  assert.equal(at('atteststatus').textContent, 'Declined.');
+  assert.ok(sent.every(([path]) => !path.startsWith('/api/approve')));
+
+  state = {pending: null, job: null, windows: [], enrolled: 1};
+  await refresh();
+  assert.equal(hidden.attest, true);
+  assert.equal(hidden.idle, false);
+  sent.length = 0;
+  await at('attestdecline').onclick();
+  assert.equal(sent.length, 0, 'nothing that left the screen can be declined');
+
+  state = {pending: null, job: null, attest, windows: [], enrolled: 1};
+  await refresh();
+  signedOut();
+  assert.equal(hidden.attest, true);
+  sent.length = 0;
+  await at('attestdecline').onclick();
+  assert.equal(sent.length, 0);
+  console.log('attest harness ok');
+})().catch(e => { console.error(e); process.exit(1); });
+"#;
+
+#[test]
+fn the_page_shows_a_waiting_attest_request_and_can_only_decline_it() {
+    let script = inline_script(PAGE);
+    assert!(PAGE.contains("Approve it in the phone app"));
+    for id in ["attest", "attestservice", "attestreason", "attestdecline"] {
+        assert!(PAGE.contains(&format!("id=\"{id}\"")), "{id}");
+    }
+    assert!(!PAGE.contains("id=\"attestapprove\""));
+    let program = format!("{NODE_PRELUDE}\n{script}\n{ATTEST_HARNESS}\n");
+    let mut child = match Command::new("node")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!(
+                "skipping: node is not runnable ({e}); the page's attest card was not checked"
+            );
+            return;
+        }
+    };
+    let mut stdin = child.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || stdin.write_all(program.as_bytes()).unwrap());
+    let out = child.wait_with_output().unwrap();
+    writer.join().unwrap();
+    assert!(
+        out.status.success(),
+        "the page's attest card failed under node:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("attest harness ok"));
+}

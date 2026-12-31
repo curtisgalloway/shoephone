@@ -95,6 +95,19 @@
   <p class="status" id="jobstatus"></p>
 </div>
 
+<div id="attest" class="card job hidden">
+  <h2 id="attestservice"></h2>
+  <p class="reason"><span class="muted">the agent says:</span> <span id="attestreason"></span></p>
+  <dl class="kv">
+    <dt>from</dt><dd id="attestrequester"></dd>
+    <dt id="attestcallerlabel" class="hidden">signed by</dt><dd id="attestcaller" class="hidden"></dd>
+    <dt>expires</dt><dd id="attestexpires"></dd>
+  </dl>
+  <p>This page cannot approve it. Approve it in the phone app, or decline it here.</p>
+  <div class="row"><button class="no" id="attestdecline">Decline</button></div>
+  <p class="status" id="atteststatus"></p>
+</div>
+
 <div id="idle" class="card">
   <p class="muted" id="idletext">No request is waiting.</p>
 </div>
@@ -150,6 +163,7 @@ function signedOut() {
   current = null;
   currentJob = null;
   showJob(null);
+  showAttest(null);
   $('pending').classList.toggle('hidden', true);
   $('idle').classList.toggle('hidden', true);
   $('windows').classList.toggle('hidden', true);
@@ -160,7 +174,22 @@ function signedOut() {
 
 let current = null;
 let currentJob = null;
+let currentAttest = null;
 let busy = false;
+
+// A waiting attest request holds the one slot every request shares, so it is
+// shown, to be declined. Its text is under the printable ASCII rule.
+function showAttest(a) {
+  if (a?.id !== currentAttest?.id) $('atteststatus').textContent = '';
+  currentAttest = a;
+  $('attest').classList.toggle('hidden', !a);
+  if (!a) return;
+  $('attestservice').textContent = ascii('Attest request from ' + a.service);
+  $('attestreason').textContent = ascii(a.reason);
+  $('attestrequester').textContent = ascii(a.requester || '(unnamed)');
+  setCaller('attest', a.caller, ascii);
+  $('attestexpires').textContent = `request expires ${when(a.expires)}`;
+}
 
 async function refresh() {
   if (busy) return;
@@ -172,8 +201,9 @@ async function refresh() {
   $('signinstatus').textContent = '';
   current = s.pending;
   currentJob = s.job || null;
+  showAttest(s.attest || null);
   $('pending').classList.toggle('hidden', !s.pending);
-  $('idle').classList.toggle('hidden', !!s.pending || !!currentJob);
+  $('idle').classList.toggle('hidden', !!s.pending || !!currentJob || !!currentAttest);
   showJob(currentJob);
   if (s.pending) {
     const p = s.pending;
@@ -249,6 +279,15 @@ $('decline').onclick = async () => {
   try { await api('/api/decline', {id: current.id}); $('status').textContent = 'Declined.'; }
   catch (e) { $('status').textContent = e.message; }
   finally { busy = false; setTimeout(refresh, 300); }
+};
+
+$('attestdecline').onclick = async () => {
+  const a = currentAttest;
+  if (!a) return;
+  busy = true; $('attestdecline').disabled = true;
+  try { await api('/api/decline', {id: a.id}); $('atteststatus').textContent = 'Declined.'; }
+  catch (e) { $('atteststatus').textContent = e.message; }
+  finally { busy = false; $('attestdecline').disabled = false; setTimeout(refresh, 300); }
 };
 
 $('signinbtn').onclick = async () => {
@@ -618,9 +657,9 @@ async function verifyJob(job) {
 
 // The caller's name, which the daemon verified, apart from what the request
 // says of its sender. Hidden when nothing signed it.
-function setCaller(card, name) {
+function setCaller(card, name, escape = visible) {
   for (const id of [card + 'callerlabel', card + 'caller']) $(id).classList.toggle('hidden', !name);
-  $(card + 'caller').textContent = name ? visible(name) : '';
+  $(card + 'caller').textContent = name ? escape(name) : '';
 }
 
 // Only https links are offered; anything else would be agent-chosen script
