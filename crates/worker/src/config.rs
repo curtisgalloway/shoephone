@@ -16,7 +16,11 @@ use shoephone_approver::store::sha256_hex;
 const NO_FILE: &str = "/nonexistent";
 
 /// The configuration in `text`, held to the core's checks and to what a
-/// Worker cannot have. No refusal quotes a line or a value of the text.
+/// Worker cannot have. A parse error has what it quotes in double quotes
+/// taken out. The core's own refusals name hosts, principals, runners and
+/// callers, because the operator needs them to find what is wrong. Neither
+/// ever holds a secret: the secrets have no place in this text, and one put
+/// there is refused by its key's name alone.
 pub fn worker_config(text: &str) -> Result<Config, String> {
     let mut table: toml::Table = toml::from_str(text).map_err(|e| {
         let at = e.span().map_or(0, |span| span.start);

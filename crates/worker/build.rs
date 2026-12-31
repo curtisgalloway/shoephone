@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Curtis Galloway
 // SPDX-License-Identifier: Apache-2.0
-//! Check the configuration named by `SHOEPHONE_CONFIG` and embed it. Nothing
-//! of it is printed. A test build takes its configuration from the test.
+//! Check the configuration named by `SHOEPHONE_CONFIG` and embed it. A
+//! refusal may name a host, a principal, a runner or a caller, and never a
+//! secret (see `config::worker_config`). A test build takes its
+//! configuration from the test.
 
 #[path = "src/config.rs"]
 #[allow(dead_code)]
