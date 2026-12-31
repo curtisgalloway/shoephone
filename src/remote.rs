@@ -7,7 +7,6 @@
 
 use std::fs;
 use std::io::{IsTerminal as _, Read as _};
-use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::time::Duration;
@@ -21,7 +20,7 @@ use shoephone_approver::store::TrustRecord;
 use shoephone_approver::text::printable;
 use ureq::Agent;
 
-use crate::client::{Error, agent_builder, decode};
+use crate::client::{Error, agent_builder, decode, loopback_host};
 use crate::exit::Status;
 
 /// As the CLI's client has it.
@@ -41,13 +40,7 @@ pub fn daemon_url(daemon: &str) -> Result<Url, Refused> {
     let Ok(url) = Url::parse(daemon) else {
         return refuse("is not a URL");
     };
-    let local = url.host_str().is_some_and(|host| {
-        host == "localhost"
-            || host
-                .trim_matches(['[', ']'])
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    });
+    let local = url.host_str().is_some_and(loopback_host);
     if !(url.scheme() == "https" || (url.scheme() == "http" && local)) {
         return refuse("must be an https:// URL (plain http:// only to this machine)");
     }
@@ -298,10 +291,15 @@ pub struct Remote {
 
 impl Remote {
     pub fn new(url: Url, token: String) -> Self {
-        // No redirect is followed, and plain http, only ever this machine,
-        // takes no proxy: the token goes where the operator said.
+        // No redirect is followed: the token goes where the operator said.
+        let mut config = agent_builder(TIMEOUT, url.as_str());
+        // Plain http is only ever this machine, and a proxy from the
+        // environment would be sent the token in the clear.
+        if url.scheme() == "http" {
+            config = config.proxy(None);
+        }
         Self {
-            agent: agent_builder(TIMEOUT, url.as_str()).build().into(),
+            agent: config.build().into(),
             url,
             token,
         }

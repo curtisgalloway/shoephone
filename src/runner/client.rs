@@ -22,7 +22,7 @@ use crate::api::{
     ById, CATALOG_HEADER, CATALOG_WANTED, CatalogBody, CatalogReply, ClaimReply, FinishBody,
     JobStatus, MAX_ARCHIVE_BYTES, RefuseBody, RunnerJob, SubmitBody,
 };
-use crate::client::{Error, agent_builder, decode};
+use crate::client::{Error, agent_builder, as_parsed, decode};
 use crate::runner_auth;
 
 /// Header carrying the request's Unix time in seconds.
@@ -82,12 +82,13 @@ impl RunnerClient {
     /// private CA in the machine's trust store works.
     pub fn new(base: &str, name: &str, key: PrivateKey) -> Result<RunnerClient, String> {
         crate::runner::config::check_daemon_url(base)?;
+        let base = &as_parsed(base);
         let config = agent_builder(Duration::from_secs(60), base)
             .user_agent(concat!("shoephone-runner/", env!("CARGO_PKG_VERSION")))
             .build();
         Ok(RunnerClient {
             agent: config.into(),
-            base: base.trim_end_matches('/').to_owned(),
+            base: base.to_owned(),
             name: name.to_owned(),
             key,
             catalog_wanted: AtomicBool::new(false),

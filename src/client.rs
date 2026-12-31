@@ -4,6 +4,7 @@
 //! translation of every failure into the exit-code vocabulary.
 
 use std::fmt;
+use std::net::IpAddr;
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -11,11 +12,11 @@ use ssh_key::PrivateKey;
 use ureq::Agent;
 use ureq::tls::{RootCerts, TlsConfig};
 
+use crate::admin::Url;
 use crate::api::*;
 use crate::exit::Status;
 use crate::request_auth::CALLER;
 use crate::runner::client::{fresh_nonce, unix_now};
-use crate::runner::config::check_daemon_url;
 use crate::text::printable;
 
 #[derive(Debug)]
@@ -158,15 +159,38 @@ impl From<ureq::Error> for Error {
     }
 }
 
-/// Whether `url` is plain http, and if so whether only to this machine, by
-/// the rule [`check_daemon_url`] holds the runner to.
+/// Whether `host`, as a URL names it, is this machine: the word `localhost`
+/// or a loopback address. Every rule about plain http asks this.
+pub(crate) fn loopback_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// `base` as the `url` crate reads it, which is what the rules judge, so that
+/// what is connected to is the same host: `127.1` becomes `127.0.0.1`.
+pub(crate) fn as_parsed(base: &str) -> String {
+    let parsed = Url::parse(base).ok();
+    match parsed.filter(|u| matches!(u.scheme(), "http" | "https")) {
+        Some(url) => url.as_str().trim_end_matches('/').to_owned(),
+        None => base.trim_end_matches('/').to_owned(),
+    }
+}
+
+/// Whether `url` is plain http, and if so whether only to this machine.
 pub fn plain_http(url: &str) -> Option<PlainHttp> {
-    let url = url.to_ascii_lowercase();
-    url.starts_with("http://")
-        .then(|| match check_daemon_url(&url) {
-            Ok(()) => PlainHttp::ThisMachine,
-            Err(_) => PlainHttp::Elsewhere,
-        })
+    let Ok(parsed) = Url::parse(url) else {
+        // Not readable here, so not to be taken for this machine.
+        let plain = url.get(..7)?.eq_ignore_ascii_case("http://");
+        return plain.then_some(PlainHttp::Elsewhere);
+    };
+    (parsed.scheme() == "http").then(|| {
+        if parsed.host_str().is_some_and(loopback_host) {
+            PlainHttp::ThisMachine
+        } else {
+            PlainHttp::Elsewhere
+        }
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,9 +245,10 @@ impl Client {
     /// Like [`Client::new`], but with an explicit global timeout instead of
     /// the default 15 seconds. For tests that need a short one.
     pub fn with_timeout(base: &str, timeout: Duration) -> Self {
+        let base = &as_parsed(base);
         Self {
             agent: agent_config(timeout, base).into(),
-            base: base.trim_end_matches('/').to_owned(),
+            base: base.to_owned(),
             signer: None,
         }
     }
@@ -425,6 +450,7 @@ fn clock_message(ours: u64, daemons: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runner::config::check_daemon_url;
 
     fn daemon(code: &str, http: u16) -> Error {
         Error::Daemon {
@@ -436,6 +462,36 @@ mod tests {
                 now: None,
             },
         }
+    }
+
+    /// The runner, `shoephoned remote` and the CLI say the same of every
+    /// way of writing an address.
+    #[test]
+    fn every_rule_about_plain_http_reads_an_address_alike() {
+        for (host, here) in [
+            ("127.0.0.1", true),
+            ("127.0.0.2", true),
+            ("127.1", true),
+            ("0x7f.0.0.1", true),
+            ("127.0.0.1.", true),
+            ("[::1]", true),
+            ("localhost", true),
+            ("LocalHost", true),
+            ("localhost.", false),
+            ("[::ffff:127.0.0.1]", false),
+            ("127.0.0.1.example.internal", false),
+            ("0.0.0.0", false),
+            ("10.0.0.1", false),
+        ] {
+            let url = format!("http://{host}:7391");
+            let said = plain_http(&url) == Some(PlainHttp::ThisMachine);
+            assert_eq!(said, here, "{url}");
+            assert_eq!(check_daemon_url(&url).is_ok(), here, "{url}");
+            assert_eq!(crate::remote::daemon_url(&url).is_ok(), here, "{url}");
+        }
+        assert_eq!(as_parsed("HTTP://127.1:9/"), "http://127.0.0.1:9");
+        assert_eq!(plain_http("https://approve.example"), None);
+        assert_eq!(plain_http("http://[nonsense"), Some(PlainHttp::Elsewhere));
     }
 
     #[test]
