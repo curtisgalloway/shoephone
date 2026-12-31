@@ -124,6 +124,8 @@ pub struct ParseError {
     pub what: String,
 }
 
+impl std::error::Error for ParseError {}
+
 impl ParseError {
     /// `error`, from parsing `text`.
     pub fn new(text: &str, error: &toml::de::Error) -> Self {
@@ -198,9 +200,10 @@ fn reason(message: &str) -> String {
 }
 
 /// Every description `toml_parser` 1.1 writes, and the fixed messages of
-/// `toml` 1.1 and the standard library that a configuration can draw. One a
+/// `toml` 1.1, `toml_datetime` 1.1 and the standard library that a
+/// configuration can draw. One a
 /// later release words otherwise is reported as "not valid TOML".
-const FIXED: [&str; 70] = [
+const FIXED: [&str; 91] = [
     "`_` may only go between digits",
     "cannot recurse further; max recursion depth met",
     "carriage return must be followed by newline",
@@ -271,6 +274,27 @@ const FIXED: [&str; 70] = [
     "expected empty table",
     "invalid socket address syntax",
     "invalid datetime",
+    "cannot extend value of type array with a dotted key",
+    "cannot extend value of type boolean with a dotted key",
+    "cannot extend value of type datetime with a dotted key",
+    "cannot extend value of type float with a dotted key",
+    "cannot extend value of type inline table with a dotted key",
+    "cannot extend value of type integer with a dotted key",
+    "cannot extend value of type string with a dotted key",
+    "cannot extend value of type table with a dotted key",
+    "expected table, found array",
+    "expected table, found boolean",
+    "expected table, found datetime",
+    "expected table, found float",
+    "expected table, found integer",
+    "expected table, found string",
+    "expected table, found table",
+    "expected table with exactly 1 entry, found empty table",
+    "invalid date",
+    "invalid time",
+    "invalid offset",
+    "recursion limit",
+    "could not allocate for string",
 ];
 
 /// One recipe, as the daemon knows it.

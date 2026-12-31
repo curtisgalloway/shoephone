@@ -410,3 +410,48 @@ fn a_parse_error_holds_nothing_from_the_file_however_it_is_written() {
     }
     assert!(refused > 150, "{refused}");
 }
+
+/// The fixed words of the locked `toml`'s less common refusals are kept, one
+/// of each kind: an operator is told what is wrong, not only where.
+#[test]
+fn a_parse_error_keeps_each_fixed_reason() {
+    let daemon = [
+        ("a = {}\n[a.b]", "of type inline table with a dotted key"),
+        ("a = 1\na.b = 2", "of type integer with a dotted key"),
+        ("a = \"\"\na.b = 2", "of type string with a dotted key"),
+        ("a = 1.5\na.b = 2", "of type float with a dotted key"),
+        ("a = true\na.b = 2", "of type boolean with a dotted key"),
+        (
+            "a = 2026-01-01\na.b = 2",
+            "of type datetime with a dotted key",
+        ),
+        ("a = []\na.b = 2", "of type array with a dotted key"),
+        ("a = 2026-13-01", "invalid date"),
+        ("a = 25:00:00", "invalid time"),
+        ("a = 2026-01-01T00:00:00+9:00", "invalid offset"),
+        (&format!("{}b = 1", "a.".repeat(200)), "recursion limit"),
+    ];
+    for (shape, want) in daemon {
+        let why = match shoephone::config::Config::from_toml(&format!("{shape}\n{}", good())) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("{shape} parsed"),
+        };
+        assert!(why.contains(want), "{shape:?}: {why}");
+    }
+    let runner = [
+        ("{ off = 5 }", "expected table, found integer"),
+        ("{ off = \"\" }", "expected table, found string"),
+        ("{ off = { x = 1 } }", "expected empty table"),
+        ("{ off = [1] }", "expected empty array"),
+        ("{}", "wanted exactly 1 element, found 0 elements"),
+    ];
+    let dir = common::scratch("parse-errors-fixed");
+    let file = dir.join("config.toml");
+    let example = include_str!("fixtures/runner-terraform-only.toml");
+    for (value, want) in runner {
+        let text = format!("{example}\n[approval]\nterraform = {value}\n");
+        std::fs::write(&file, text).unwrap();
+        let why = shoephone::runner::config::RunnerConfig::from_file(&file).unwrap_err();
+        assert!(why.contains(want), "{value}: {why}");
+    }
+}
