@@ -4,7 +4,7 @@
 //! environment, from any of the three clients. The environment is one per
 //! process, so the clients that are libraries run in a child of this test.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt as _;
 use std::process::{Command, Stdio};
@@ -62,12 +62,10 @@ fn a_proxy_from_the_environment_is_never_sent_what_is_for_this_machine() {
     std::thread::spawn(move || {
         for sock in listener.incoming() {
             let mut sock = sock.unwrap();
-            let mut buf = [0u8; 4096];
-            let n = sock.read(&mut buf).unwrap_or(0);
-            let head = String::from_utf8_lossy(&buf[..n]).into_owned();
-            log.lock()
-                .unwrap()
-                .push(head.lines().next().unwrap_or_default().to_owned());
+            // The whole line: it can come in more than one piece.
+            let mut line = String::new();
+            let _ = BufReader::new(&sock).read_line(&mut line);
+            log.lock().unwrap().push(line.trim_end().to_owned());
             let _ =
                 sock.write_all(b"HTTP/1.1 502 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         }
