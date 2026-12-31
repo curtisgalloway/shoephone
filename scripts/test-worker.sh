@@ -11,6 +11,9 @@
 #
 # This is the only thing that builds the Worker with test-hooks. It needs
 # npm, and takes worker-build from WORKER_BUILD, the PATH, or builds it.
+#
+# It removes crates/worker/build on every exit, so that a later deploy can
+# only find a build that was made for it, never one of these.
 
 set -euo pipefail
 
@@ -46,7 +49,7 @@ stop_runtime() {
 }
 cleanup() {
     stop_runtime
-    rm -rf -- "$work"
+    rm -rf -- "$work" "$crate/build"
 }
 trap cleanup EXIT
 trap 'exit 130' INT

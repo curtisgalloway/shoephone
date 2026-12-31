@@ -1820,9 +1820,11 @@ async fn the_rows_an_approval_and_an_hour_of_polls_write() {
         eprintln!("ROWS one SSH approval: {}", rows() - before);
 
         let before = rows();
-        for _ in 0..720 {
+        for n in 1..=720 {
+            assert_eq!(common::hook(&dir, "POST", "advance", Some(b"5")).0, 200);
+            let path = "/api/runner/poll";
             let reply =
-                common::runner_post(&base, &runner, "r1", "/api/runner/poll", &json!({}), None);
+                common::runner_call_ahead(n * 5, &base, &runner, "r1", "POST", path, b"{}", None);
             assert_eq!(reply.http, 200);
         }
         eprintln!("ROWS an hour of polls (720): {}", rows() - before);

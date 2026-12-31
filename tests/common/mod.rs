@@ -155,10 +155,26 @@ pub fn runner_call(
     body: &[u8],
     job: Option<u64>,
 ) -> RunnerReply {
+    runner_call_ahead(0, base, key, runner, method, path, body, job)
+}
+
+/// [`runner_call`] to a daemon whose clock a test has moved `ahead` seconds.
+#[allow(clippy::too_many_arguments)]
+pub fn runner_call_ahead(
+    ahead: u64,
+    base: &str,
+    key: &PrivateKey,
+    runner: &str,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    job: Option<u64>,
+) -> RunnerReply {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
-        .as_secs();
+        .as_secs()
+        + ahead;
     let nonce = format!(
         "n{}-{}",
         std::process::id(),

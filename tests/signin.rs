@@ -434,7 +434,7 @@ impl Setup {
                 self.state()
             },
             if restarting() { 0 } else { self.log_lines() },
-            std::fs::read(self.dir.join("enroll.json")).ok(),
+            enroll_code(&self.dir),
         )
     }
 }
@@ -883,6 +883,7 @@ async fn a_thousand_strangers_do_not_block_a_sign_in_or_an_enrollment() {
         let signing_in = phone.signing_in(&base);
         open_enrollment(&s.dir, "second");
         let before = s.everything();
+        assert!(before.3.is_some(), "the open code is read");
 
         let none = Headers::new();
         let mut forged = signing_in.clone();

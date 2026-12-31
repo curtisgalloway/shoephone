@@ -227,9 +227,10 @@ pub fn blob_files(dir: &Path) -> Vec<String> {
     names
 }
 
-/// A mark that changes whenever anything is saved: each save of a file is a
-/// new file renamed into place, and the object counts the rows it writes. The
-/// alarm's are left out, since a test that moves the clock moves the alarm.
+/// A mark that changes when something is saved. The object counts the rows it
+/// writes, the alarm's left out since a test that moves the clock moves the
+/// alarm. On files it changes only when `state.json` is saved: each save is a
+/// new file renamed into place.
 pub fn write_mark(dir: &Path) -> u64 {
     if on_worker() {
         let meter = expect_hook(dir, "GET", "meter", None);
@@ -255,7 +256,7 @@ pub fn untrust(dir: &Path, project: &str) -> Option<TrustRecord> {
     Some(removed)
 }
 
-/// `shoephoned forget-device` for the device of that name. On the Worker,
+/// `shoephoned forget` for the device of that name. On the Worker,
 /// which has no console, it is only taken off the list.
 pub fn forget_device_named(dir: &Path, name: &str) {
     if !on_worker() {
@@ -298,6 +299,16 @@ pub fn seal_key(dir: &Path) -> Option<Vec<u8>> {
         (status == 200).then_some(body)
     } else {
         std::fs::read(dir.join("seal.key")).ok()
+    }
+}
+
+/// The open enrollment code as it is kept, or `None` when there is none.
+pub fn enroll_code(dir: &Path) -> Option<Vec<u8>> {
+    if on_worker() {
+        let (status, body) = hook(dir, "GET", "doc/enroll-code", None);
+        (status == 200).then_some(body)
+    } else {
+        std::fs::read(dir.join("enroll-code.json")).ok()
     }
 }
 
