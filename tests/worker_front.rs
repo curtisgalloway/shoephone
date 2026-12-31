@@ -12,7 +12,7 @@ use std::sync::{Arc, LazyLock};
 use axum::body::{Body, to_bytes};
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use base64::Engine as _;
-use shoephone::access::{Limits, ROUTES, Route, Who, turned_away};
+use shoephone::access::{Limits, ROUTES, Route, SIGNIN_PATHS, Who, turned_away};
 use shoephone::api::TrustBody;
 use shoephone::ca::UserCaFiles;
 use shoephone::client::{Client, Error};
@@ -345,7 +345,8 @@ async fn an_archive_over_the_hosts_limit_is_refused_before_anyone_is_asked() {
     assert_eq!(front.status, StatusCode::PAYLOAD_TOO_LARGE);
     assert!(front.body.contains(&refusal.1), "{}", front.body);
     let behind = from_daemon(&daemon, &route.method, route.path, &signed, over).await;
-    // The router asks for a whole signature before it reads anything.
+    // The front says 413 by the declared length alone; the router judges the
+    // signature, here half of one, before it looks at any body.
     assert_eq!(behind.status, StatusCode::UNAUTHORIZED);
 }
 
@@ -357,4 +358,41 @@ fn the_normal_limits_are_the_table_s() {
     }
     let trust = ROUTES.iter().find(|r| r.path == "/api/trust").unwrap();
     assert_eq!(trust.body_limit, 16 * 1024 * 1024 / 3 * 4 + 4 * 1024 + 4);
+}
+
+/// Enrollment and sign-in are anyone's, so they are sent no more than they
+/// could use: 64 KiB, several times the largest attestation.
+#[tokio::test]
+async fn an_open_route_takes_64_kib() {
+    let d = daemon("open");
+    let open: Vec<_> = ROUTES.iter().filter(|r| r.who == Who::Open).collect();
+    let open: Vec<_> = open.iter().filter(|r| r.method == Method::POST).collect();
+    assert_eq!(open.len(), 4);
+    for route in open {
+        assert_eq!(route.body_limit, 64 << 10, "{}", route.path);
+        let over = route.body_limit + 1;
+        let headers = HeaderMap::from_iter([
+            (header::CONTENT_TYPE, "application/json".parse().unwrap()),
+            (header::CONTENT_LENGTH, over.into()),
+            (header::ORIGIN, "http://localhost".parse().unwrap()),
+        ]);
+        let behind = from_daemon(&d, &route.method, route.path, &headers, over).await;
+        // The one that takes no body reads none, whatever is declared.
+        if route.path != "/api/signin/start" {
+            assert_eq!(
+                behind.status,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "{}",
+                route.path
+            );
+        }
+        let front = turned_away(&route.method, route.path, &headers, &Limits::default());
+        // The sign-in paths judge where a request came from first, so the
+        // front leaves them to the daemon.
+        if route.path.starts_with(SIGNIN_PATHS) {
+            assert!(front.is_none(), "{}", route.path);
+        } else {
+            assert_eq!(read(front.expect(route.path)).await, behind);
+        }
+    }
 }

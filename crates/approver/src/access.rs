@@ -81,6 +81,11 @@ impl Identity {
 /// What axum allows a body that says nothing else.
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
 
+/// Request body limit for the routes that are anyone's: enrollment and
+/// sign-in. What they take is a code, or one key's answer, whose largest
+/// part is an attestation of a few KiB with its certificates.
+const OPEN_BODY_LIMIT: usize = 64 * 1024;
+
 /// Request body limit for `trust`: the archive's base64 form plus JSON.
 const fn trust_body_limit(archive: usize) -> usize {
     archive / 3 * 4 + 4 * 1024 + 4
@@ -211,11 +216,11 @@ pub const ROUTES: &[Route] = &[
     post("/api/approve/start", Who::Device, BODY_LIMIT),
     post("/api/approve/finish", Who::Device, BODY_LIMIT),
     post("/api/decline", Who::CallerOrDevice, BODY_LIMIT),
-    post("/api/enroll/start", Who::Open, BODY_LIMIT),
-    post("/api/enroll/finish", Who::Open, BODY_LIMIT),
+    post("/api/enroll/start", Who::Open, OPEN_BODY_LIMIT),
+    post("/api/enroll/finish", Who::Open, OPEN_BODY_LIMIT),
     // Registered only with sign-in on, and held to the page's own origin.
-    post("/api/signin/start", Who::Open, BODY_LIMIT),
-    post("/api/signin/finish", Who::Open, BODY_LIMIT),
+    post("/api/signin/start", Who::Open, OPEN_BODY_LIMIT),
+    post("/api/signin/finish", Who::Open, OPEN_BODY_LIMIT),
     post("/api/push/register", Who::Device, BODY_LIMIT),
     post("/api/push/activity", Who::Device, BODY_LIMIT),
     get("/api/ledger", Who::Device),
@@ -403,7 +408,9 @@ fn sends_credentials(headers: &HeaderMap) -> bool {
 /// no such method on it, a route that asks who is there and a request that
 /// says nothing, or a body declared larger than its route takes. It is the
 /// reply the router gives with sign-in on, and this must only be used with
-/// sign-in on. `None` passes the request on; nothing is verified here and
+/// sign-in on. The one exception: the 413 for a declared length comes here
+/// before any credential is checked, where the router says 401 to one that
+/// does not hold. `None` passes the request on; nothing is verified here and
 /// nothing is added to the request.
 pub fn turned_away(
     method: &Method,
