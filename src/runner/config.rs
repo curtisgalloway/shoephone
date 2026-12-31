@@ -38,6 +38,10 @@ fn default_git() -> PathBuf {
     PathBuf::from("/usr/bin/git")
 }
 
+fn default_poll_seconds() -> u32 {
+    2
+}
+
 fn default_max_running_recipes() -> u32 {
     4
 }
@@ -240,6 +244,11 @@ pub struct RunnerConfig {
     /// claimed.
     #[serde(default = "default_max_running_recipes")]
     pub max_running_recipes: u32,
+    /// How often the daemon is polled while all is well, 1 to 30. Default 2.
+    /// It is the longest an approval waits to be noticed; a longer one asks
+    /// less of a daemon that pays for each request.
+    #[serde(default = "default_poll_seconds")]
+    pub poll_seconds: u32,
     #[serde(default)]
     pub projects: BTreeMap<String, ProjectConfig>,
     /// The commands this runner may run by name. With none, the runner
@@ -361,6 +370,9 @@ impl RunnerConfig {
                 "git {:?} must be an absolute path with no empty, '.' or '..' segment",
                 self.git
             ));
+        }
+        if !(1..=30).contains(&self.poll_seconds) {
+            return Err("poll_seconds must be from 1 to 30".to_string());
         }
         if self.max_running_recipes == 0 {
             return Err("max_running_recipes must be at least 1".to_string());
@@ -614,6 +626,19 @@ record_id = { pattern = "^[0-9a-f]{8}$" }
     }
 
     #[test]
+    fn poll_seconds_out_of_range_is_refused() {
+        for seconds in [1, 30] {
+            let set = format!("poll_seconds = {seconds}\n{}", with_approver());
+            assert_eq!(parse(&set).unwrap().poll_seconds, seconds);
+        }
+        for seconds in ["0", "31", "-1", "2.5"] {
+            let set = format!("poll_seconds = {seconds}\n{}", with_approver());
+            let refused = parse(&set).unwrap_err();
+            assert!(refused.contains("poll_seconds"), "{seconds}: {refused}");
+        }
+    }
+
+    #[test]
     fn config_parses_the_approval_and_approver_tables() {
         let cfg = parse(&with_approver()).unwrap();
         let approval = cfg.approval.unwrap();
@@ -630,6 +655,7 @@ record_id = { pattern = "^[0-9a-f]{8}$" }
         // The limit on running recipes is the runner's own, at the top
         // level beside its other limits.
         assert_eq!(cfg.max_running_recipes, 4, "the default");
+        assert_eq!(cfg.poll_seconds, 2, "the default");
         let fewer = format!("max_running_recipes = 2\n{}", with_approver());
         assert_eq!(parse(&fewer).unwrap().max_running_recipes, 2);
         let none = format!("max_running_recipes = 0\n{}", with_approver());

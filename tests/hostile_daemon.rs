@@ -252,6 +252,7 @@ impl Fx {
             secret_env: Vec::new(),
             terraform_timeout_minutes: 1,
             max_running_recipes: 4,
+            poll_seconds: 2,
             projects: BTreeMap::from([
                 ("web".to_string(), project.clone()),
                 ("api".to_string(), project),

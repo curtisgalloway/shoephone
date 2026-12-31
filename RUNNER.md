@@ -120,8 +120,12 @@ none of the recipe steps happens.
 Last, a runner with a `[recipes]` table uploads its **catalog** (see
 [Recipe jobs](#recipe-jobs)). A runner with none sends nothing.
 
-The loop polls every 2 s, backing off to 30 s while the daemon cannot be
-reached. It does a trust or an apply itself, one at a time; a claimed
+The loop polls every `poll_seconds` (a top-level key, 1 to 30, default 2),
+backing off to 30 s while the daemon cannot be reached; the back-off starts
+from 2 s whatever `poll_seconds` is. A longer interval asks less of the
+daemon, which matters where each request is paid for or counted against a
+quota, and each approval, job and result then waits up to that long to be
+noticed. It does a trust or an apply itself, one at a time; a claimed
 recipe runs on a thread of its own while the loop goes on polling (see
 [Recipe jobs](#recipe-jobs)). It never polls while it prepares a job, so when
 it polls with a job still `working`, the daemon knows that the job was lost on

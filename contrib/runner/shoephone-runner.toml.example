@@ -21,6 +21,10 @@ secret_command = ["/usr/local/bin/secret-tool", "read"]
 # Runner environment variables passed through to secret_command, which
 # otherwise gets only PATH=/usr/bin:/bin.
 secret_env = []
+# Seconds between polls of the daemon, 1 to 30 (default 2). Longer asks less
+# of a daemon that pays for each request, and an approval waits up to this long
+# to be noticed.
+# poll_seconds = 2
 # Minutes one Terraform command may run before it is killed.
 terraform_timeout_minutes = 60
 # How many approved recipes this runner runs at once (default 4). Keep the

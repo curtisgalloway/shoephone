@@ -97,6 +97,7 @@ impl Fx {
             secret_env: Vec::new(),
             terraform_timeout_minutes: 1,
             max_running_recipes: 4,
+            poll_seconds: 2,
             projects,
             recipes: BTreeMap::new(),
             approval: None,

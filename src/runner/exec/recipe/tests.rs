@@ -113,6 +113,7 @@ fn fixture() -> Fx {
         secret_env: Vec::new(),
         terraform_timeout_minutes: 60,
         max_running_recipes: 4,
+        poll_seconds: 2,
         projects: BTreeMap::new(),
         recipes: BTreeMap::new(),
         approval: None,

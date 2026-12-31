@@ -129,8 +129,10 @@ use crate::scope::{Action, RecipeScope, TrustScope};
 use crate::store::sha256_hex;
 use crate::text::readable;
 
-/// How often the loop polls when all is well.
-const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// Where the back-off after an error starts from, and the wait between
+/// tries to start. How often the loop polls when all is well is
+/// `poll_seconds`.
+const RETRY_INTERVAL: Duration = Duration::from_secs(2);
 /// The longest wait between polls after repeated errors.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// How long a transient failure fetching an archive or sending a refusal
@@ -3477,6 +3479,17 @@ impl RecipeCtx {
     }
 }
 
+/// How long to wait after a pass: `interval` when it went well, else twice
+/// the wait after the failure before it, up to [`MAX_BACKOFF`].
+fn next_wait(ok: bool, interval: Duration, backoff: &mut Duration) -> Duration {
+    if ok {
+        *backoff = RETRY_INTERVAL;
+        return interval;
+    }
+    *backoff = (*backoff * 2).min(MAX_BACKOFF);
+    *backoff
+}
+
 /// Waits `delay` between passes. The wait ends early when a termination
 /// signal has arrived, or when a recipe's worker has ended, so that its
 /// result is sent without waiting out the interval.
@@ -3530,7 +3543,7 @@ pub fn run(cfg: RunnerConfig) -> ExitCode {
     for (handle, fingerprint) in runner.approvers.fingerprints() {
         eprintln!("shoephone-runner: approver {handle} fingerprint {fingerprint}");
     }
-    let mut delay = POLL_INTERVAL;
+    let mut delay = RETRY_INTERVAL;
     loop {
         match runner.startup() {
             Ok(()) => break,
@@ -3552,14 +3565,13 @@ pub fn run(cfg: RunnerConfig) -> ExitCode {
             }
         }
     }
-    delay = POLL_INTERVAL;
+    let interval = Duration::from_secs(runner.cfg.poll_seconds.into());
+    let mut backoff = RETRY_INTERVAL;
     while !signal::seen() {
-        match runner.step() {
-            Ok(()) => delay = POLL_INTERVAL,
-            Err(e) => {
-                delay = (delay * 2).min(MAX_BACKOFF);
-                eprintln!("shoephone-runner: {e}; next poll in {}s", delay.as_secs());
-            }
+        let stepped = runner.step();
+        let delay = next_wait(stepped.is_ok(), interval, &mut backoff);
+        if let Err(e) = stepped {
+            eprintln!("shoephone-runner: {e}; next poll in {}s", delay.as_secs());
         }
         pause(&runner, delay);
     }
@@ -3576,6 +3588,17 @@ pub fn run(cfg: RunnerConfig) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_longer_poll_interval_leaves_the_back_off_as_it_was() {
+        let (mut backoff, interval) = (super::RETRY_INTERVAL, Duration::from_secs(20));
+        let mut wait = |ok| super::next_wait(ok, interval, &mut backoff).as_secs();
+        assert_eq!(wait(true), 20);
+        assert_eq!([wait(false), wait(false), wait(false)], [4, 8, 16]);
+        assert_eq!([wait(false), wait(false)], [30, 30]);
+        assert_eq!(wait(true), 20);
+        assert_eq!(wait(false), 4);
+    }
+
     use super::*;
 
     fn provisioner(file: &str, line: u32) -> Warning {
@@ -3804,6 +3827,7 @@ mod tests {
             secret_env: Vec::new(),
             terraform_timeout_minutes: 1,
             max_running_recipes: 4,
+            poll_seconds: 2,
             projects: BTreeMap::new(),
             recipes: BTreeMap::new(),
             approval: None,
