@@ -1324,3 +1324,139 @@ fn the_page_shows_a_waiting_attest_request_and_can_only_decline_it() {
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("attest harness ok"));
 }
+
+/// A verdict belongs to the request it was about. It is written on a line of
+/// the page's own, which stays when the card goes, and nothing is left under
+/// the next request's card, however late the daemon answers (seen in a real
+/// browser, 2026-12-30).
+const VERDICT_HARNESS: &str = r#"
+const assert = require('node:assert/strict');
+(async () => {
+  const at = id => document.getElementById(id);
+  const hidden = {};
+  for (const id of ['signin', 'pending', 'idle', 'windows', 'job', 'attest', 'verdict']) {
+    at(id).classList = {toggle(name, on) { hidden[id] = on; }, add() {}, remove() {}};
+  }
+  const ssh = (id, match, host) => ({id, host, principal: 'p', public_key: 'k', ends_at: 0, match_code: match,
+    nonce: 'n', requester: 'box', reason: 'r', fingerprint: 'f', created: 0, expires: 0});
+  const job = (id, match) => ({id, kind: 'future', project: 'net', nonce: 'n', reason: 'r', match_code: match,
+    expires: 0, requester: 'box', scope: {kind: 'future'}});
+  const attest = (id, match) => ({id, service: 'board', match_code: match, requester: 'box', reason: 'r', expires: 0});
+  const idle = {pending: null, windows: [], enrolled: 1};
+  let state = idle;
+  let held = null;
+  let hold = false;
+  const reply = (status, body) => ({ok: status === 200, status, json: () => Promise.resolve(body)});
+  const challenge = async p => {
+    const text = 'shoephone-scope-v1\nhost=' + p.host + '\nprincipal=' + p.principal + '\nkey=' + p.public_key +
+      '\nends_at=' + p.ends_at + '\nnonce=' + p.nonce + '\n';
+    return b64u.enc(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
+  };
+  globalThis.fetch = async path => {
+    if (path === '/api/pending') return reply(200, state);
+    if (path === '/api/ledger') return reply(200, []);
+    if (path === '/api/approve/start') return reply(200, {publicKey: {challenge: await challenge(state.pending)}});
+    if (path === '/api/approve/finish') return reply(200, {host: 'web01', ends_at: 0});
+    if (hold) return new Promise(resolve => { held = resolve; });
+    return reply(200, {});
+  };
+  navigator.credentials = {get: async () => ({id: 'AAAA', rawId: new Uint8Array(3), type: 'public-key',
+    response: {clientDataJSON: new Uint8Array(1), authenticatorData: new Uint8Array(1), signature: new Uint8Array(1)}})};
+  const line = () => hidden.verdict ? '' : at('verdict').textContent;
+  const show = async s => { state = s; await refresh(); };
+  // Press `button`, let the card move on to `next` while the daemon has not
+  // answered, then let it answer.
+  const late = async (button, next, status, body) => {
+    hold = true;
+    const pressed = at(button).onclick();
+    while (!held) await new Promise(r => setImmediate(r));
+    busy = false;
+    await show(next);
+    held(reply(status, body));
+    held = null;
+    hold = false;
+    await pressed;
+  };
+
+  await show({...idle, pending: ssh(1, 'copper-turtle', 'web01')});
+  await at('approve').onclick();
+  assert.equal(line(), 'copper-turtle: approved, admin on web01 until ' + when(0));
+  await show(idle);
+  assert.equal(line(), 'copper-turtle: approved, admin on web01 until ' + when(0), 'it stays when the card goes');
+  await show({...idle, pending: ssh(2, 'amber-fox', 'web02')});
+  assert.equal(at('status').textContent, '', 'nothing of the last request under this one');
+  assert.equal(line(), '');
+
+  await late('decline', {...idle, pending: ssh(3, 'red-owl', 'web03')}, 200, {});
+  assert.equal(at('status').textContent, '');
+  assert.equal(line(), 'amber-fox: declined, admin on web02');
+  await late('decline', {...idle, pending: ssh(4, 'tin-hare', 'web04')}, 409, {error: 'too late' + String.fromCharCode(0x202e)});
+  assert.equal(at('status').textContent, '');
+  assert.equal(line(), 'red-owl: not declined, admin on web03: too late' + String.fromCharCode(92) + 'u202e');
+  await show({...idle, pending: ssh(4, 'tin-hare', 'web04')});
+  assert.notEqual(line(), '', 'no new request has appeared since');
+
+  await show({...idle, job: job(5, 'jade-crow')});
+  assert.equal(line(), '');
+  await at('jobdecline').onclick();
+  assert.equal(line(), 'jade-crow: declined, future net');
+  await show({...idle, job: job(6, 'blue-ant')});
+  assert.equal(at('jobstatus').textContent, '');
+  assert.equal(line(), '');
+  await late('jobdecline', {...idle, job: job(7, 'gray-eel')}, 200, {});
+  assert.equal(at('jobstatus').textContent, '');
+  assert.equal(line(), 'blue-ant: declined, future net');
+
+  await show({...idle, attest: attest(8, 'pink-yak')});
+  await at('attestdecline').onclick();
+  assert.equal(line(), 'pink-yak: declined, attest request from board');
+  await show({...idle, attest: attest(9, 'lime-bat')});
+  assert.equal(at('atteststatus').textContent, '');
+  await late('attestdecline', {...idle, attest: attest(10, 'navy-elk')}, 409, {error: 'gone'});
+  assert.equal(at('atteststatus').textContent, '');
+  assert.equal(line(), 'lime-bat: not declined, attest request from board: gone');
+
+  signedOut();
+  assert.equal(line(), '', 'it goes when the person signs out');
+  assert.equal(at('verdict').textContent, '');
+  await show({...idle, pending: ssh(11, 'cyan-ram', 'web05')});
+  hold = true;
+  const pressed = at('decline').onclick();
+  while (!held) await new Promise(r => setImmediate(r));
+  signedOut();
+  held(reply(200, {}));
+  await pressed;
+  assert.equal(line(), '', 'nor does one that arrives afterwards come back');
+  console.log('verdict harness ok');
+})().catch(e => { console.error(e); process.exit(1); });
+"#;
+
+#[test]
+fn a_verdict_stays_and_is_never_shown_as_the_next_requests() {
+    let script = inline_script(PAGE);
+    assert!(PAGE.contains("id=\"verdict\""));
+    let program = format!("{NODE_PRELUDE}\n{script}\n{VERDICT_HARNESS}\n");
+    let mut child = match Command::new("node")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => {
+            eprintln!("skipping: node is not runnable ({e}); the page's verdicts were not checked");
+            return;
+        }
+    };
+    let mut stdin = child.stdin.take().unwrap();
+    let writer = std::thread::spawn(move || stdin.write_all(program.as_bytes()).unwrap());
+    let out = child.wait_with_output().unwrap();
+    writer.join().unwrap();
+    assert!(
+        out.status.success(),
+        "the page's verdicts failed under node:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("verdict harness ok"));
+}

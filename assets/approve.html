@@ -25,6 +25,7 @@
   button:disabled { opacity: .5; }
   .muted { color: var(--muted); font-size: .92rem; }
   .status { min-height: 1.4em; font-size: .95rem; }
+  #verdict { margin: 0 0 1rem; font-weight: 650; overflow-wrap: anywhere; }
   ul { list-style: none; padding: 0; margin: 0; } li { padding: .35rem 0; border-top: 1px solid rgba(127,127,127,.2); font-size: .9rem; display: flex; gap: .6rem; }
   li time { color: var(--muted); white-space: nowrap; }
   input { font: inherit; padding: .7rem; border-radius: 10px; border: 1px solid rgba(127,127,127,.4); width: 100%; box-sizing: border-box; text-transform: uppercase; letter-spacing: .1em; }
@@ -48,6 +49,8 @@
 </head>
 <body>
 <h1>shoephone</h1>
+
+<p id="verdict" class="hidden" role="status"></p>
 
 <div id="signin" class="card hidden">
   <p id="signintext">Sign in to see what is waiting.</p>
@@ -160,6 +163,9 @@ function signedOut() {
     $('signintext').textContent = signedIn ? 'Your session has ended. Sign in again.' : 'Sign in to see what is waiting.';
   }
   signedIn = false;
+  sayVerdict('');
+  $('status').textContent = '';
+  waiting = [];
   current = null;
   currentJob = null;
   showJob(null);
@@ -176,6 +182,21 @@ let current = null;
 let currentJob = null;
 let currentAttest = null;
 let busy = false;
+
+// What became of the last request acted on, on a line of the page's own,
+// since its card goes a moment later. It names the request, so that it cannot
+// be read as the next one's, and it goes when the next one appears.
+let waiting = [];
+// A card's own status line is written only while the card still shows the
+// request the answer is about.
+function sayOn(line, shows, text) {
+  if (shows) $(line).textContent = text;
+}
+function sayVerdict(text) {
+  if (text && signedIn === false) return;
+  $('verdict').textContent = text;
+  $('verdict').classList.toggle('hidden', !text);
+}
 
 // A waiting attest request holds the one slot every request shares, so it is
 // shown, to be declined. Its text is under the printable ASCII rule.
@@ -199,6 +220,10 @@ async function refresh() {
   signedIn = true;
   $('signin').classList.toggle('hidden', true);
   $('signinstatus').textContent = '';
+  const shown = [['ssh', s.pending], ['job', s.job], ['attest', s.attest]].filter(([, r]) => r).map(([kind, r]) => `${kind} ${r.id}`);
+  if (shown.some(r => !waiting.includes(r))) sayVerdict('');
+  waiting = shown;
+  if (s.pending?.id !== current?.id) $('status').textContent = '';
   current = s.pending;
   currentJob = s.job || null;
   showAttest(s.attest || null);
@@ -250,12 +275,13 @@ function toCredentialJSON(cred) {
 }
 
 $('approve').onclick = async () => {
-  if (!current) return;
+  const p = current;
+  if (!p) return;
+  const what = `admin on ${visible(p.host)}`;
   busy = true; $('approve').disabled = $('decline').disabled = true; $('status').textContent = 'Touch your security key…';
   try {
-    const opts = await api('/api/approve/start', {id: current.id});
+    const opts = await api('/api/approve/start', {id: p.id});
     const pk = opts.publicKey;
-    const p = current;
     const bytes = "shoephone-scope-v1\nhost=" + p.host + "\nprincipal=" + p.principal + "\nkey=" + p.public_key + "\nends_at=" + p.ends_at + "\nnonce=" + p.nonce + "\n";
     const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(bytes));
     if (b64u.enc(digest) !== pk.challenge) {
@@ -264,30 +290,45 @@ $('approve').onclick = async () => {
     pk.challenge = b64u.dec(pk.challenge);
     (pk.allowCredentials || []).forEach(c => c.id = b64u.dec(c.id));
     const cred = await navigator.credentials.get({publicKey: pk});
-    const r = await api('/api/approve/finish', {id: current.id, credential: toCredentialJSON(cred)});
-    $('status').textContent = `Approved: admin on ${r.host} until ${when(r.ends_at)}.`;
+    const r = await api('/api/approve/finish', {id: p.id, credential: toCredentialJSON(cred)});
+    sayOn('status', current?.id === p.id, `Approved: admin on ${r.host} until ${when(r.ends_at)}.`);
+    sayVerdict(`${visible(p.match_code)}: approved, admin on ${visible(r.host)} until ${when(r.ends_at)}`);
   } catch (e) {
-    $('status').textContent = 'Not approved: ' + e.message;
+    sayOn('status', current?.id === p.id, 'Not approved: ' + e.message);
+    sayVerdict(`${visible(p.match_code)}: not approved, ${what}: ${visible(e.message)}`);
   } finally {
     busy = false; $('approve').disabled = $('decline').disabled = false; setTimeout(refresh, 800);
   }
 };
 
 $('decline').onclick = async () => {
-  if (!current) return;
+  const p = current;
+  if (!p) return;
+  const named = `${visible(p.match_code)}: `, what = `, admin on ${visible(p.host)}`;
   busy = true;
-  try { await api('/api/decline', {id: current.id}); $('status').textContent = 'Declined.'; }
-  catch (e) { $('status').textContent = e.message; }
-  finally { busy = false; setTimeout(refresh, 300); }
+  try {
+    await api('/api/decline', {id: p.id});
+    sayOn('status', current?.id === p.id, 'Declined.');
+    sayVerdict(named + 'declined' + what);
+  } catch (e) {
+    sayOn('status', current?.id === p.id, e.message);
+    sayVerdict(named + 'not declined' + what + ': ' + visible(e.message));
+  } finally { busy = false; setTimeout(refresh, 300); }
 };
 
 $('attestdecline').onclick = async () => {
   const a = currentAttest;
   if (!a) return;
   busy = true; $('attestdecline').disabled = true;
-  try { await api('/api/decline', {id: a.id}); $('atteststatus').textContent = 'Declined.'; }
-  catch (e) { $('atteststatus').textContent = e.message; }
-  finally { busy = false; $('attestdecline').disabled = false; setTimeout(refresh, 300); }
+  const named = `${ascii(a.match_code)}: `, what = `, attest request from ${ascii(a.service)}`;
+  try {
+    await api('/api/decline', {id: a.id});
+    sayOn('atteststatus', currentAttest?.id === a.id, 'Declined.');
+    sayVerdict(named + 'declined' + what);
+  } catch (e) {
+    sayOn('atteststatus', currentAttest?.id === a.id, e.message);
+    sayVerdict(named + 'not declined' + what + ': ' + visible(e.message));
+  } finally { busy = false; $('attestdecline').disabled = false; setTimeout(refresh, 300); }
 };
 
 $('signinbtn').onclick = async () => {
@@ -968,6 +1009,7 @@ function showJob(j) {
 $('jobapprove').onclick = async () => {
   const j = jobToSign();
   if (!j || shownJob.unknown) return;
+  const named = `${visible(j.match_code)}: `, what = `, ${visible(j.kind)} ${ascii(j.project)}`;
   busy = true; $('jobapprove').disabled = $('jobdecline').disabled = true; $('jobstatus').textContent = 'Touch your security key…';
   try {
     const opts = await api('/api/approve/start', {id: j.id});
@@ -977,9 +1019,11 @@ $('jobapprove').onclick = async () => {
     (pk.allowCredentials || []).forEach(c => c.id = b64u.dec(c.id));
     const cred = await navigator.credentials.get({publicKey: pk});
     await api('/api/approve/finish', {id: j.id, credential: toCredentialJSON(cred)});
-    $('jobstatus').textContent = 'Approved.';
+    sayOn('jobstatus', jobToSign()?.id === j.id, 'Approved.');
+    sayVerdict(named + 'approved' + what);
   } catch (e) {
-    $('jobstatus').textContent = 'Not approved: ' + e.message;
+    sayOn('jobstatus', jobToSign()?.id === j.id, 'Not approved: ' + e.message);
+    sayVerdict(named + 'not approved' + what + ': ' + visible(e.message));
   } finally {
     busy = false; releaseJobButtons(); setTimeout(refresh, 800);
   }
@@ -988,10 +1032,16 @@ $('jobapprove').onclick = async () => {
 $('jobdecline').onclick = async () => {
   const j = jobToSign();
   if (!j) return;
+  const named = `${visible(j.match_code)}: `, what = `, ${visible(j.kind)} ${ascii(j.project)}`;
   busy = true; $('jobapprove').disabled = $('jobdecline').disabled = true;
-  try { await api('/api/decline', {id: j.id}); $('jobstatus').textContent = 'Declined.'; }
-  catch (e) { $('jobstatus').textContent = e.message; }
-  finally { busy = false; releaseJobButtons(); setTimeout(refresh, 300); }
+  try {
+    await api('/api/decline', {id: j.id});
+    sayOn('jobstatus', jobToSign()?.id === j.id, 'Declined.');
+    sayVerdict(named + 'declined' + what);
+  } catch (e) {
+    sayOn('jobstatus', jobToSign()?.id === j.id, e.message);
+    sayVerdict(named + 'not declined' + what + ': ' + visible(e.message));
+  } finally { busy = false; releaseJobButtons(); setTimeout(refresh, 300); }
 };
 
 $('enrollbtn').onclick = async () => {
