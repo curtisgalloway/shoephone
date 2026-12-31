@@ -298,18 +298,10 @@ pub struct Remote {
 
 impl Remote {
     pub fn new(url: Url, token: String) -> Self {
-        // A redirect is an answer, and a refusal: the token goes where the
-        // operator said and nowhere else.
-        let mut config = agent_builder(TIMEOUT)
-            .max_redirects(0)
-            .max_redirects_will_error(false);
-        // Plain http is only ever this machine, and a proxy from the
-        // environment would be sent the token in the clear.
-        if url.scheme() == "http" {
-            config = config.proxy(None);
-        }
+        // No redirect is followed, and plain http, only ever this machine,
+        // takes no proxy: the token goes where the operator said.
         Self {
-            agent: config.build().into(),
+            agent: agent_builder(TIMEOUT, url.as_str()).build().into(),
             url,
             token,
         }
@@ -371,6 +363,10 @@ impl Remote {
             Error::Unreachable(e) => Error::Unreachable(clean(e)),
             Error::Ambiguous(e) => Error::Ambiguous(clean(e)),
             Error::Protocol(e) => Error::Protocol(clean(e)),
+            Error::Redirected { http, to } => Error::Redirected {
+                http,
+                to: to.map(clean),
+            },
             Error::Daemon { http, mut reply } => {
                 reply.code = clean(reply.code);
                 reply.error = clean(reply.error);

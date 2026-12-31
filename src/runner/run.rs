@@ -4236,6 +4236,11 @@ mod tests {
         );
         assert!(!is_permanent(&daemon(500, "x")));
         assert!(!is_permanent(&Error::Unreachable("down".into())));
+        let moved = Error::Redirected {
+            http: 302,
+            to: None,
+        };
+        assert!(!is_permanent(&moved), "a result is kept, not dropped");
     }
 
     #[test]

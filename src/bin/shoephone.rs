@@ -18,7 +18,7 @@ use shoephone::api::{
     ApplyBody, AttestBody, AttestField, AttestStatus, JobReply, JobStatus, MAX_ARCHIVE_BYTES,
     MAX_MANIFEST_BYTES, MAX_PARAMS_BYTES, ParamView, RequestBody, RequestState, RunBody, TrustBody,
 };
-use shoephone::client::{Client, Error};
+use shoephone::client::{Client, Error, PlainHttp, plain_http};
 use shoephone::exit::{SKILL, Status, VERSION};
 use shoephone::scope::slug;
 use shoephone::session::Session;
@@ -256,9 +256,25 @@ fn caller_key() -> Result<Option<(String, PrivateKey)>, String> {
 }
 
 /// A client for `url` that signs when this machine has a key to sign with.
+///
+/// Plain http to another machine is refused to a signer: whoever reads a
+/// signed request can send it again. Without a key it is warned about and
+/// done, since deployments on a private network are set up that way.
 fn client_for(url: &str) -> Result<Client, String> {
     let client = Client::new(url);
-    Ok(match caller_key()? {
+    let key = caller_key()?;
+    if plain_http(url) == Some(PlainHttp::Elsewhere) {
+        if key.is_some() {
+            return Err(
+                "signed requests are not sent over plain http:// to another machine; give the daemon's https:// address"
+                    .to_owned(),
+            );
+        }
+        eprintln!(
+            "shoephone: warning: the connection to the daemon is not encrypted (plain http:// to another machine)"
+        );
+    }
+    Ok(match key {
         Some((name, key)) => client.signed_by(&name, key),
         None => client,
     })
@@ -494,7 +510,16 @@ fn doctor(opts: &Opts) -> Status {
         Err(e) => problems.push(e.clone()),
     }
     let mut hosts = Vec::new();
-    let client = daemon.as_deref().and_then(|url| client_for(url).ok());
+    let client = daemon.as_deref().and_then(|url| match client_for(url) {
+        Ok(client) => Some(client),
+        Err(e) => {
+            // A key that cannot be used was listed above.
+            if signer.is_ok() {
+                problems.push(e);
+            }
+            None
+        }
+    });
     if let Some(client) = client {
         match client.status() {
             Ok(s) => {
