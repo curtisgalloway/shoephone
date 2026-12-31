@@ -126,7 +126,8 @@ fn an_origin_that_is_not_https_is_refused() {
 fn the_cores_own_checks_run() {
     let text = good().replace("agent-admin:web01", "agent admin");
     refused(&text, &["whitespace"]);
-    refused(&top("surprise = 1"), &["surprise"]);
+    // The key is named by its line: a key can be anything, a secret included.
+    refused(&top("surprise = 1"), &["line 1: unknown field"]);
 }
 
 #[test]
@@ -313,4 +314,99 @@ fn a_parse_error_names_the_line_and_quotes_nothing() {
     std::fs::write(&file, &text).unwrap();
     let why = shoephone::runner::config::RunnerConfig::from_file(&file).unwrap_err();
     check("runner", why, runner.lines().count() + 3);
+}
+
+/// The same of a value or a key made to look like the parser's own words,
+/// wherever either can stand: neither `Display` nor `Debug` holds it.
+#[test]
+fn a_parse_error_holds_nothing_from_the_file_however_it_is_written() {
+    const MARK: &str = "zq9mark";
+    // As TOML writes them inside a basic string.
+    let values = [
+        "zq9mark",
+        "x`zq9mark",
+        "x` zq9mark",
+        "x\\\"zq9mark",
+        "x\\\\zq9mark",
+        "x, expected `zq9mark",
+        "x`, expected `zq9mark`, expected zq9mark",
+    ];
+    // `@` is where the value or key goes.
+    let either = [
+        "rp_name = @zq",
+        "rp_name = \"@",
+        "\"@\" = 1",
+        "\"@\" = 1\n\"@\" = 2",
+        "[\"@\"]\n[\"@\"]",
+        "[table.\"@\"]\n[table.\"@\"]",
+        "a = { \"@\" = 1, \"@\" = 2 }",
+        "\"@\"",
+        "rp_name = \"ok\" \"@\"",
+        "rp_name = [\"@\" \"@\"]",
+        "rp_name = { \"@\" }",
+    ];
+    let daemon = [
+        "allow_synced_credentials = \"@\"",
+        "listen = \"@\"",
+        "rp_name = { \"@\" = 1 }",
+        "principals = \"@\"",
+        "[policy]\nmax_requests = \"@\"",
+    ];
+    let runner = [
+        "[approval]\nterraform = \"@\"",
+        "[approval]\nterraform = { \"@\" = 1 }",
+        "[approval]\nmax_age_minutes = \"@\"",
+        "[projects.zz.variables]\nk = \"@\"",
+        "[projects.zz.variables]\nk = { \"@\" = \"x\" }",
+        "[projects.zz.variables]\nk = { value = \"x\", \"@\" = \"y\" }",
+        "[projects.zz.variables]\nk = { value = [\"@\"] }",
+    ];
+    let dir = common::scratch("parse-errors-marked");
+    let file = dir.join("config.toml");
+    let example = include_str!("fixtures/runner-terraform-only.toml");
+    let clean = |shape: &str, who: &str, said: String| {
+        assert!(!said.contains(MARK), "{who}: {shape:?}: {said}");
+    };
+    let mut refused = 0;
+    for value in values {
+        let numbers = [format!("name = 424242\n# {value}")];
+        for shape in either.iter().chain(&daemon) {
+            let shape = shape.replace('@', value);
+            let text = format!("{shape}\n{}", good());
+            let read = shoephone::config::Config::from_toml(&text);
+            if let Err(e @ shoephone::config::Error::Parse(_)) = read {
+                refused += 1;
+                clean(&shape, "daemon", format!("{e} {e:?}"));
+            }
+            if let Err(why) = worker_config(&text)
+                && why.contains("does not parse")
+            {
+                clean(&shape, "worker", why);
+            }
+        }
+        for shape in either
+            .iter()
+            .chain(&runner)
+            .map(|s| s.to_string())
+            .chain(numbers)
+        {
+            let shape = shape.replace('@', value);
+            // A top-level key goes first and a table last.
+            let text = if shape.starts_with('[') {
+                format!("{example}\n{shape}\n")
+            } else {
+                format!("{shape}\n{example}")
+            };
+            std::fs::write(&file, text).unwrap();
+            // What parsed and was refused by a rule of its own is not a parse
+            // error.
+            if let Err(why) = shoephone::runner::config::RunnerConfig::from_file(&file)
+                && why.contains("line ")
+            {
+                refused += 1;
+                clean(&shape, "runner", why);
+            }
+        }
+    }
+    assert!(refused > 150, "{refused}");
 }

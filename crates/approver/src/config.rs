@@ -115,8 +115,8 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// What may be said of a configuration that does not parse: the line, and
-/// the parser's reason with every value it quotes taken out. `toml`'s own
+/// What may be said of a configuration that does not parse: the line, and a
+/// reason made only of text that cannot come from the file. `toml`'s own
 /// `Display` shows the line itself, and a configuration can hold a secret.
 #[derive(Debug)]
 pub struct ParseError {
@@ -133,7 +133,7 @@ impl ParseError {
             .map(|before| 1 + before.matches('\n').count());
         Self {
             line,
-            what: unquoted(error.message()),
+            what: reason(error.message()),
         }
     }
 }
@@ -147,38 +147,131 @@ impl std::fmt::Display for ParseError {
     }
 }
 
-/// `message` without the values it quotes: every string in double quotes, and
-/// what stands in backticks after a word that names a kind of value. The other
-/// backticks name keys and what was expected.
-fn unquoted(message: &str) -> String {
-    const VALUES: [&str; 5] = [
-        "integer ",
-        "floating point ",
-        "boolean ",
-        "character ",
-        "unknown variant ",
+/// What `message`, from `toml` or `serde`, can be trusted to say. A value or
+/// a key in it can hold anything, the words and quotes of the message itself
+/// included, so none is searched for: what is kept is only what is fixed.
+/// The line says which key is meant.
+fn reason(message: &str) -> String {
+    // serde's kinds, which quote what the file holds and then, after the
+    // last ", expected ", say what our own types would take.
+    const KINDS: [(&str, &str); 5] = [
+        ("invalid type: ", "invalid type"),
+        ("invalid value: ", "invalid value"),
+        ("invalid length ", "invalid length"),
+        ("unknown variant `", "unknown variant"),
+        ("unknown field `", "unknown field"),
     ];
-    let mut out = String::new();
-    let mut chars = message.chars();
-    while let Some(c) = chars.next() {
-        let value = c == '"' || (c == '`' && VALUES.iter().any(|word| out.ends_with(word)));
-        out.push(c);
-        if !value {
-            continue;
-        }
-        out.push_str("...");
-        // To the closing quote, over any that is escaped.
-        while let Some(inside) = chars.next() {
-            if inside == '\\' {
-                chars.next();
-            } else if inside == c {
-                out.push(c);
-                break;
-            }
+    if let Some((_, kind)) = KINDS.iter().find(|(start, _)| message.starts_with(start)) {
+        let none_to_expect = message.ends_with(", there are no variants")
+            || message.ends_with(", there are no fields");
+        return match message.rsplit_once(", expected ") {
+            Some((_, expected)) if !none_to_expect => format!("{kind}, expected {expected}"),
+            _ => (*kind).to_owned(),
+        };
+    }
+    // Our own field's name.
+    let name = message
+        .strip_prefix("missing field `")
+        .and_then(|rest| rest.strip_suffix('`'));
+    if name.is_some_and(|name| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    }) {
+        return message.to_owned();
+    }
+    for kind in ["duplicate key", "duplicate field"] {
+        if message.starts_with(kind) {
+            return kind.to_owned();
         }
     }
-    out
+    // A syntax error of `toml_parser`: a fixed description, then perhaps what
+    // it expected, which is fixed too (its `Expected` holds `&'static str`).
+    let description = message
+        .split_once(", expected ")
+        .map_or(message, |(description, _)| description);
+    if FIXED.contains(&description) {
+        return message.to_owned();
+    }
+    "not valid TOML".to_owned()
 }
+
+/// Every description `toml_parser` 1.1 writes, and the fixed messages of
+/// `toml` 1.1 and the standard library that a configuration can draw. One a
+/// later release words otherwise is reported as "not valid TOML".
+const FIXED: [&str; 70] = [
+    "`_` may only go between digits",
+    "cannot recurse further; max recursion depth met",
+    "carriage return must be followed by newline",
+    "extra `=`",
+    "extra assignment between key-value pairs",
+    "extra comma in array",
+    "extra comma in inline table",
+    "integers with a radix cannot be signed",
+    "invalid basic string",
+    "invalid binary number",
+    "invalid boolean",
+    "invalid comment character",
+    "invalid date-time",
+    "invalid exponent",
+    "invalid float",
+    "invalid fraction",
+    "invalid hexadecimal number",
+    "invalid inline table element",
+    "invalid integer number",
+    "invalid key",
+    "invalid key-value pair",
+    "invalid literal string",
+    "invalid mantissa",
+    "invalid multi-line basic string",
+    "invalid multi-line literal string",
+    "invalid octal number",
+    "invalid string",
+    "invalid table",
+    "invalid unquoted key",
+    "invalid value",
+    "key with no value",
+    "keys cannot be multi-line basic strings",
+    "keys cannot be multi-line literal strings",
+    "missing array opening",
+    "missing assignment between key-value pairs",
+    "missing comma between array elements",
+    "missing comma between key-value pairs",
+    "missing comment start",
+    "missing escaped value",
+    "missing inline table opening",
+    "missing key for inline table element",
+    "missing opening quote",
+    "missing table open",
+    "missing value for key",
+    "missing value",
+    "radix must be lowercase",
+    "redundant integer number prefix",
+    "redundant numeric sign",
+    "string values must be quoted",
+    "too few unicode value digits",
+    "unclosed array table",
+    "unclosed array",
+    "unclosed inline table",
+    "unclosed table",
+    "unexpected `=` in array",
+    "unexpected content between comment and newline",
+    "unexpected content",
+    "unexpected key or value",
+    "unexpected leading zero",
+    "unexpected sign",
+    "unquoted keys cannot be empty",
+    "integer number overflowed",
+    "floating-point number overflowed",
+    "wanted string or table",
+    "wanted exactly 1 element, found 0 elements",
+    "wanted exactly 1 element, more than 1 element",
+    "expected empty array",
+    "expected empty table",
+    "invalid socket address syntax",
+    "invalid datetime",
+];
 
 /// One recipe, as the daemon knows it.
 #[cfg_attr(feature = "test-hooks", derive(serde::Serialize))]
