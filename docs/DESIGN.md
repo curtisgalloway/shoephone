@@ -30,6 +30,10 @@ that operator's private infrastructure repository.
 - **Nonce:** a single-use random value tied to one request, so an approval
   cannot be replayed for another.
 - **Kill switch:** the daemon action that closes a window early.
+
+Where this document says the phone, a security key used on the daemon's web
+page does the same, except for attest requests (a service asking the person to
+sign a statement), which the page shows and can only decline.
 - **Failsafe host:** the small machine that runs the daemon and holds the CA,
   outside the failure domains it helps with.
 - **Runner:** a second single-purpose host, with no agent account, that
@@ -39,6 +43,18 @@ that operator's private infrastructure repository.
   An agent chooses a recipe and supplies parameter values; it never
   supplies the command.
 - **Scope:** the exact text an approver's device signs for one request.
+- **Core:** the part of the daemon that holds the rules (the crate
+  `crates/approver`). It touches no file, clock or network itself.
+- **Host layer:** the program around the core that does those things. There
+  are two: the normal daemon, `shoephoned`, and the Worker.
+- **Caller:** a program that signs each request it sends the daemon, such as
+  the CLI, once the daemon's configuration lists its public key.
+- **Worker:** a program that Cloudflare runs on its servers in answer to web
+  requests. The daemon can be built as one.
+- **Durable Object:** the single instance, with its own database, in which a
+  Worker keeps state. Cloudflare keeps it.
+- **Blob:** a large piece of saved data kept apart from the rest of the state:
+  a job's archive or display text.
 
 ## Problem
 
@@ -362,10 +378,15 @@ rebuildable from a repository.
 - **Failure means "no escalations until it is back".** The safe tier does not
   depend on it.
 - **Optional failover pair:** two identical boxes behind a floating address,
-  CA keys copied once and sealed on each. The daemon shares no state, so the
-  simplest HA tool works, and split-brain is harmless because both nodes need
-  the same device signature. The minimal alternative is a cold spare and a
+  CA keys copied once and sealed on each. The two share no state (each keeps
+  its own requests, windows and limits), so the simplest HA tool works, and
+  split-brain opens nothing because both nodes need the same device
+  signature. The minimal alternative is a cold spare and a
   rehearsed rebuild.
+
+The daemon can also run off the premises, on a cloud VM or as a Worker.
+[Hosting the approver](hosting/README.md) says who can take each one over.
+The custody rules below apply there too.
 
 ## The approver
 
@@ -393,6 +414,8 @@ Two rules hold for every approver:
 
 - **Enrollment is human-only,** through a one-time code minted at the
   failsafe host's console. Registering an approver is escalation material.
+  A Worker has no console: there it takes a temporary administration token,
+  used from a machine no agent uses.
 - **Test approval on cellular early.** If it fails half the time, approvals
   rot the way the old prompts did.
 
@@ -400,14 +423,39 @@ Two rules hold for every approver:
 
 The approval path usually still runs through the home router and ISP, so an
 outage there blocks approvals. That fails closed, which is the right
-direction. The in-person fallback is the failsafe host's console, which can
-mint an emergency certificate.
+direction. The fallback is each machine's other way in, which does not use the
+approver: a provider or hypervisor console, a keyboard, or an admin key kept
+where no agent can read it. The daemon has no verb that issues a certificate
+without an approval. Root on the failsafe host can sign one by hand with
+`ssh-keygen -s` and the CA key, which skips the window, the ledger and the push,
+so nothing records it. A Worker does not give its CA key back, so there that
+needs the copy made at setup.
+
+## The channel
+
+No client of the daemon (the CLI, the runner, `shoephoned remote`) follows a
+redirect, so each is given the final address. With a caller key the CLI refuses
+plain http to another machine; without one it warns. The runner takes plain http
+only to `localhost` or a loopback address, and `shoephoned remote` likewise.
+
+The web page shows what a Terraform trust or apply would do (the code or its
+changes, the plan, names, addresses, variables and warnings) in printable ASCII,
+other characters as escapes and a tab only as indentation, so that no character
+there can hide or pass for another. The reason, requester, caller and match code
+are outside this rule: there only characters nobody can see are escaped, so a
+letter can still look like another.
 
 If the VPN proves clumsy, expose the approve API through an outbound-only
 tunnel service. This is safe only because the signature covers scope and
 nonce: the tunnel provider, or anyone with a stolen tunnel credential, can at
 worst block approvals or show a request the phone will not sign, never forge
 one. It does not help when the ISP is down.
+
+That holds for the phone app, which shows what it signs itself. It does not hold
+for a security key on the web page: the page comes through the tunnel, so a
+provider that ends HTTPS can change it and have the key sign another request than
+the one shown. With security keys, use a VPN, or a tunnel that passes HTTPS
+through unopened.
 
 ## Non-Linux platforms
 

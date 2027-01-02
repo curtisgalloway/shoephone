@@ -5,7 +5,10 @@
 
 # One approver, two builds: a normal program and a Cloudflare Worker
 
-Status: approved by the operator for planning, 2026-12-29. Nothing here is built.
+Status: approved by the operator for planning, 2026-12-29. All six parts are
+built, though the Worker has never been deployed; what was built differently is in
+[Changes during the build](#changes-during-the-build), which wins over the text
+above it.
 Decisions marked **(operator)** were made by the operator; **(proposed)**
 marks the author's own calls, each open to change in review.
 
@@ -363,3 +366,76 @@ Names of types and modules; the database tables; how patched code is carried;
 how the test suite selects its target; error code names within the existing
 exit-code bands; the wording of new pushes; whether step 1 lands as one
 change or several.
+
+## Changes during the build
+
+Each line is from the evidence file named. What is not listed was built as
+described.
+
+**Core and host layer** ([P1](../../evidence/P1.md))
+
+- A security key that is newly enrolled is still offered only ES256 and RS256;
+  the newer library would have offered more.
+- Ceremony bodies must use URL-safe base64.
+- A stored certificate the newer library cannot parse is dropped from the
+  device's record, not the device.
+
+**Saved work** ([P2](../../evidence/P2.md))
+
+- An approval in progress is saved as what it is over, not as the library's
+  state, which would hold the keys that may answer.
+- An approved job or attest request is restored only if the approving device is
+  still enrolled.
+- A finish that does not verify leaves the approval open. Before, any finish
+  used it up.
+- A saved nonce ages from when it was first recorded.
+- One daemon serves a state directory; a lock holds it.
+
+**Sign-in** ([P4](../../evidence/P4.md))
+
+- A sign-in in progress is sealed in the visitor's browser without the
+  library's state.
+- Caller nonces and runner nonces are separate caches.
+- A sign-in does not need a working ledger, so that the page can still kill and
+  decline. An approval does.
+- At most 8 web sessions for each device.
+- There is no sign-out, and no rate limit on the sign-in routes.
+
+**The Worker** ([P5](../../evidence/P5.md))
+
+- Its alarm also times out jobs and attest requests as they lapse.
+- A failed step drops the daemon and answers `storage_failed`; earlier steps of
+  the same call may have been kept. An unanswered call is `call_unanswered`.
+- Sending queued pushes is not part of the call: a failure keeps the queue.
+- `[access]` is refused. `NTFY_TOKEN` is optional.
+- Archives are limited to 4 MiB until measured.
+- The administration token must be 32 printable characters or more.
+- **Not done:** nothing has been deployed, so none of the measurements "on real
+  Cloudflare" exist, and the CPU risk below is open. No command restores the
+  stored data to an earlier point, though Cloudflare allows it by code.
+
+**The runner's Terraform check** ([P6](../../evidence/P6.md))
+
+- The daemon passes the approval only to a runner that says it checks.
+- With the check on, only a trust installed under it is built on; an earlier
+  one must be made again.
+- `check-config` and `run` compute each key's fingerprint on the runner, and
+  the comparison is made there, not from `--export-keys`.
+- A hardware key shows no fingerprint, so its table cannot be checked.
+
+**The final review** ([P7](../../evidence/P7.md))
+
+- No client of the daemon follows a redirect. With a caller key the CLI refuses
+  plain http to another machine; without one it warns.
+- "This machine" is one rule for every client: `localhost` or a loopback
+  address. Plain http to it takes no proxy.
+- A trust or an apply, apart from its reason, requester, caller and match code,
+  and an attest card, are shown in printable ASCII.
+- A new security key is asked for no credential protection policy, which one
+  browser refused beside the daemon's user verification setting.
+- An enrollment finishes only under the code its ceremony began with.
+- An id never handed out is never stored or counted.
+- A configuration's parse error gives a line and a kind, and quotes nothing.
+- A failed push is logged without its address.
+- The page shows a waiting attest request and can only decline it.
+- The page writes the last verdict on a line of its own, outside the cards.

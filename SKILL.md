@@ -1,6 +1,6 @@
 ---
 name: shoephone
-description: Request a phone-approved, short-lived SSH certificate for admin work on a host, renew it inside the approved window, end it early, and check why a request cannot succeed before making it. Also file Terraform trust and apply jobs, and ask for one run of a named, pre-approved command (a recipe) whose secrets the agent never sees, each for a person to approve. Use when an agent session needs escalation beyond its promptless read-only account, or when `shoephone` exits non-zero and you need to know what the code means.
+description: Request a person-approved, short-lived SSH certificate for admin work on a host, renew it inside the approved window, end it early, and check why a request cannot succeed before making it. Also file Terraform trust and apply jobs, and ask for one run of a named, pre-approved command (a recipe) whose secrets the agent never sees, each for a person to approve. Use when an agent session needs escalation beyond its promptless read-only account, or when `shoephone` exits non-zero and you need to know what the code means.
 ---
 <!--
   SPDX-FileCopyrightText: 2026 Curtis Galloway
@@ -12,8 +12,10 @@ description: Request a phone-approved, short-lived SSH certificate for admin wor
 `shoephone` gets you admin on one host, for a limited time, with a person's
 approval. You already have a promptless read-only account for everyday work.
 When a task needs more, this tool asks the daemon for an SSH certificate, a
-person approves or declines on their phone, and on approval the certificate
-goes into your ssh-agent.
+person approves or declines, and on approval the certificate goes into your
+ssh-agent. They do that in the phone app, or on the daemon's web page with a
+security key. Either one will do, except for [attest
+requests](#attest-a-service-asks-the-person-to-sign-a-statement).
 
 Use it only when the task needs admin. A decline is a normal answer, not a
 tool failure.
@@ -45,7 +47,12 @@ The daemon address comes from `--daemon`, then `$SHOEPHONE_DAEMON`, then
 `daemon = "https://..."` in `~/.config/shoephone/config.toml`. `doctor`
 reports which one is in effect and whether it answers.
 
-**`--reason` is required** and is read by a person deciding on their phone.
+Give the daemon's final address: a redirect is not followed (exit 3, naming
+where it points). With a caller key the CLI refuses plain `http://` to another
+machine (exit 3); without one it warns on stderr and goes on. Plain http to
+`localhost` or a loopback address is accepted.
+
+**`--reason` is required** and is read by the person who decides.
 In one or two sentences, say what the task is, why it needs admin on that
 host, and roughly what you will run. It is kept in the history.
 
@@ -82,8 +89,8 @@ takes the key.
    host has its own unencrypted key in
    `~/.local/state/shoephone/hosts/<host>/`, created on first use. It is
    useless without a certificate.
-2. Prints a **match code**, two words such as `copper-turtle`. The person compares it with the code on their
-   phone. It is not an input and not a secret; do not act on it.
+2. Prints a **match code**, two words such as `copper-turtle`. The person compares it with the code they are
+   shown. It is not an input and not a secret; do not act on it.
 3. Waits for the verdict, up to the daemon's pending timeout (default
    5 minutes).
 4. On approval, writes the certificate to
@@ -107,8 +114,11 @@ loaded still works until it expires.
 
 ## Terraform: trust and apply
 
-For a project the daemon manages, a person approves on their phone and a
-runner holding the credentials does the work. You never hold a credential.
+For a project the daemon manages, a person approves and a runner holding the
+credentials does the work. You never hold a credential. The web page shows the
+diff, variables, addresses, warnings and project name in printable ASCII, any
+other character as a `\u` escape, and keeps a tab only where it indents a
+diff line.
 
 - `shoephone trust <project> --reason "..."` archives the whole repository at
   `HEAD` and files it for the person to read as a diff. Run it from inside the
@@ -125,8 +135,8 @@ runner holding the credentials does the work. You never hold a credential.
   that does any of those is refused.
 
 Both print a match code and then wait, polling every 2 seconds, until the job
-is done. The person compares the code with their phone. The runner plans
-first, so the wait can be several minutes.
+is done. The person compares the code with the one they are shown. The runner
+plans first, so the wait can be several minutes.
 
 `--json` prints, once the job is done:
 
@@ -167,7 +177,7 @@ machine that holds the credentials): a fixed program, a fixed argument
 template with named parameters, and the secrets the command needs. You pick
 the recipe and give its parameters. You never write the command line, never
 see a secret, and never get the command's output. A person approves each run
-on their phone, where they read **the recipe's name and the exact arguments**
+in the phone app or on the web page, where they read **the recipe's name and the exact arguments**
 your parameters turned into.
 
 **When to use a recipe, and when a window.** Look at `shoephone recipes`
@@ -194,7 +204,7 @@ fits, because admin on a host is the wider grant.
 job is done. The runner checks the parameters first. If one does not fit,
 the job ends `refused` before anyone is asked and without a cooldown, and
 the CLI names the parameter (exit 30). Otherwise the person compares the
-code with their phone and approves or declines. One approval is one run.
+code with the one they are shown and approves or declines. One approval is one run.
 
 **Parameter values are never printed back.** Not in text, not in `--json`,
 not in an error message: the CLI names the parameter, or its position when
@@ -277,8 +287,9 @@ check the signature themselves. Such a service gives you a statement:
 
 `shoephone attest <service> --statement FILE --reason "..."` sends it to the
 daemon (the service must be listed in the daemon's `[attest]` table), prints
-the match code, and waits. The phone shows every field and signs them. On
-approval, `--json` prints:
+the match code, and waits. The phone app shows every field and signs them; the
+web page only shows that a request is waiting and can decline it, so this one
+needs the app. On approval, `--json` prints:
 
 ```
 {"state": "approved", "nonce": "<daemon nonce>", "assertion": {...}, "device": "<name>"}
@@ -307,7 +318,7 @@ the rate cap and the cooldown with SSH requests and jobs.
 | 30 | permanent: unknown host, project or recipe, a malformed key, a manifest, archive or recipe parameter the runner or daemon refused | the request itself must change; stderr names the category |
 | 100 | `plan_failed`: the Terraform plan failed; nothing was applied. For `run`: the runner could not prepare the run; nobody was asked and nothing ran | read the category and the `error:` lines on stderr, fix the code or manifest, then file again (`runner_stopping`: the runner was being restarted; nothing is wrong with the job, file it again in a few minutes); for `run`, tell the person |
 | 101 | `apply_failed`: the apply started and failed; infrastructure may be partly changed. For `trust`, the runner could not install the change and the previous trust stands. With category `approval_unverified`, nothing ran at all | check the real state; do not blindly file the same apply again |
-| 102 | `outcome_unknown`: the runner cannot say whether the apply took effect or the recipe's command ran, or the daemon no longer knows a job it had approved (it restarted) | check the real state before anything else; do not retry |
+| 102 | `outcome_unknown`: the runner cannot say whether the apply took effect or the recipe's command ran, or the daemon no longer knows a job it had approved (it lost its saved state) | check the real state before anything else; do not retry |
 | 103 | `recipe_failed`: a recipe's run was approved and did not end with exit status 0. The command exited nonzero, ran out of time or was ended by a signal, or the runner stopped the run before the command started; `category` says which | for a command that started, check the real state before filing again |
 
 ## Output

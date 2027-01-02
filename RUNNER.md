@@ -7,7 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 The runner is the single-purpose host that holds credentials agents must
 not have: Terraform's, and the secrets of any recipe. It polls the
 shoephone daemon for jobs and does three kinds of work, each only after a
-person approved it on their phone:
+person approved it, in the phone app or on the daemon's web page:
 
 - a **trust**: it reviews the agent's bundle of a Terraform project in a
   credential-free worker;
@@ -287,7 +287,10 @@ recipe request will be refused (see [Approver keys](#approver-keys)).
 
 ## Config
 
-One TOML file, unknown fields refused. Top level: `name`, `daemon`, `key`,
+One TOML file, unknown fields refused. A file that does not parse stops the
+runner with its path, the line and the kind of mistake (such as `unknown
+field`), without the value or the name of the key at fault. `daemon` is the
+daemon's final address: no redirect is followed. Top level: `name`, `daemon`, `key`,
 `state_dir`, `log_dir`, `log_days` (default 30), `terraform`, `plugin_dir`,
 `bwrap`, `git` (default `/usr/bin/git`; an absolute path, started only for a
 recipe that has a `source`), `review_user`, `terraform_user`,
