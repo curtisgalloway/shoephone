@@ -27,6 +27,10 @@ made on a device the agent cannot touch. shoephone handles the admin half.
 
 A decline or a timeout issues nothing.
 
+The approver is the phone app or a hardware security key on the daemon's web
+page. Where this file says the phone shows or approves something, the page does
+too, except for [attest requests](#attest-approvals-for-other-services).
+
 **Terms**
 
 - **Agent:** a program such as Claude Code that runs shell commands for you,
@@ -37,7 +41,7 @@ A decline or a timeout issues nothing.
   own, which is how a certificate is limited to one host.
 - **Window:** the span of time the person approved. Certificates are issued
   inside it and never outlive it.
-- **Match code:** two words, such as `copper-turtle`, shown on both the terminal and the phone, so
+- **Match code:** two words, such as `copper-turtle`, shown on both the terminal and the approver, so
   the person knows which request they are approving.
 - **WebAuthn:** the web standard for signing a server's challenge with a key
   held on a device.
@@ -60,7 +64,11 @@ Deployed.
 - **The approver** is the iOS app
   [shoephone-app](https://github.com/curtisgalloway/shoephone-app), with its
   key in the Secure Enclave behind Face ID, or a hardware security key on the
-  daemon's web page.
+  daemon's web page. The app is not published, so anyone but its author
+  uses the security key.
+
+The daemon can also be built as a Cloudflare Worker. That build has run only
+in Cloudflare's local runtime and has not been deployed.
 
 Read [docs/DESIGN.md](docs/DESIGN.md) before deploying. shoephone protects
 nothing if the agent can already read admin credentials from a vault, apply
@@ -78,20 +86,27 @@ shoephone renew web01           # the next 15-minute certificate, no second appr
 shoephone disavow web01         # end the window early
 ```
 
-`request` prints the match code, waits for the phone, and loads the
+`request` prints the match code, waits for the verdict, and loads the
 certificate into ssh-agent. `shoephone --skill` prints the full contract for
 agents, including every exit code.
+
+Give the daemon's final address, here and in the runner's configuration: no
+client follows a redirect. With a caller key the CLI refuses plain `http://` to
+another machine, and without one it warns. The runner takes plain `http://`
+only to `localhost` or a loopback address.
 
 ## Terraform plan approval
 
 An agent can prepare a Terraform change but usually cannot apply it, because
 the credentials Terraform needs are kept from agents. `shoephone trust
 <project>` uploads the project's code (a `git archive` of HEAD) and the
-operator approves its full diff on the phone once. `shoephone apply
+operator approves its full diff once. `shoephone apply
 <project> --manifest FILE` then supplies data only, never code: the runner
-plans at the trusted revision, and the phone shows the exact variable diff
-and the resources to be created, changed or destroyed. One tap applies that
-saved plan. The runner is the only place Terraform runs and the only holder
+plans at the trusted revision, and the approver shows the exact variable diff
+and the resources to be created, changed or destroyed. One approval applies
+that saved plan. The web page shows the diff, variables, addresses, warnings
+and project name in printable ASCII, other characters as `\u` escapes, and a
+tab only where it indents a diff line. The runner is the only place Terraform runs and the only holder
 of credentials; the daemon holds none. See
 [RUNNER.md](RUNNER.md), the
 [design](docs/superpowers/specs/2026-10-26-plan-approval-design.md) and the
@@ -113,8 +128,8 @@ shoephone run dns-record-delete --param name=old-host --param type=A \
     --reason "the host was retired; remove its record"
 ```
 
-The phone (today: the daemon's web approve page with a hardware key; the
-app does not show recipes yet) shows the recipe's name, the exact
+The approver (the phone app, 0.5.0 or later, or the daemon's web approve
+page with a hardware key) shows the recipe's name, the exact
 arguments and which secrets the command will receive, and signs them. The
 runner then checks that signature itself, against device keys in its own
 configuration, before it resolves a secret or starts anything: the
@@ -127,7 +142,7 @@ branch head when the request is made, the approver signs a digest of that
 exact tree, and the command runs in it.
 
 Several approved recipes may run at once, and beside one Terraform job.
-Asking stays one at a time, so the phone never shows two questions.
+Asking stays one at a time, so the approver never shows two questions.
 
 Recipes do nothing until they are configured on both sides. On the
 daemon, name each recipe and the runner that serves it:
@@ -162,8 +177,9 @@ the person to approve on the same phone. The service builds a short
 statement; `shoephone attest <service> --statement FILE --reason "..."`
 shows it on the phone, and returns the signed assertion. The service checks
 that assertion itself against the approver key listed by `GET /api/status`,
-so the daemon is only a relay. Each service must be listed in the daemon's
-config:
+so the daemon is only a relay. Only the phone app can approve one: the web page
+shows that it is waiting and can decline it. Each service must be listed in the
+daemon's config:
 
 ```toml
 [attest.board]
@@ -171,6 +187,14 @@ description = "Message board admin action"
 ```
 
 ## Deploying the daemon
+
+**To set one up, follow a hosting guide.** [docs/hosting](docs/hosting/README.md)
+helps you choose between a [cloud VM](docs/hosting/vm.md) and a
+[machine at home](docs/hosting/home.md), and takes each from nothing to
+a certificate used on a host. A guide for the Cloudflare Worker follows once that
+build has been measured on a real account. Where the steps below once were, the guides have
+them: build and install, the CA key, the service, TLS, the hosts' sshd and
+turning sign-in on. This section keeps the reference.
 
 Run `shoephoned` on a small machine outside the failure domain of the hosts
 it signs for, with no agent account of any kind. Admin on that machine is for
@@ -182,24 +206,21 @@ Four settings must be right:
   only. The config holds push tokens.
 - The daemon serves plain HTTP on loopback. A reverse proxy in front provides
   TLS, which WebAuthn requires.
-- `rp_origin` is the exact https origin the phone loads, and `rp_id` is its
-  hostname. If either is wrong, every enrollment and approval fails.
+- `rp_origin` is the exact https origin the phone or browser loads, and
+  `rp_id` is its hostname. If either is wrong, every enrollment and approval
+  fails.
 - The daemon and every host it signs for keep their clocks in sync (NTP is
   enough). A host whose clock runs slow accepts a certificate past the end of
   the approved window.
 
-### 1. Build and install
+A configuration that does not parse is reported by line and kind, such as
+`line 2: unknown field`, without the value or the name of the key at fault.
 
-```bash
-cargo build --release      # never add --features test-hooks for a deployed daemon
-install -m 0755 target/release/shoephoned /usr/local/bin/
-install -d -m 0700 /etc/shoephone
-install -m 0600 shoephoned.toml /etc/shoephone/shoephoned.toml
-```
+The default config path is `/etc/shoephone/shoephoned.toml`;
+`--config <file>` overrides it. Never build a deployed daemon with
+`--features test-hooks`.
 
-That config path is the default; `--config <file>` overrides it.
-
-### 2. Configure
+### Configure
 
 ```toml
 listen = "127.0.0.1:7391"          # only the reverse proxy connects
@@ -248,27 +269,21 @@ a stopgap, and the daemon lists each such device at startup.
 | `default_window_minutes` | 60 | how long an approval lasts |
 | `max_window_minutes` | 240 | the longest window a request may ask for |
 | `cert_ttl_minutes` | 15 | lifetime of each certificate inside the window |
-| `pending_ttl_minutes` | 5 | how long a request waits for the phone |
+| `pending_ttl_minutes` | 5 | how long a request waits for a verdict |
 | `base_cooldown_minutes` | 5 | wait after a decline or timeout; doubles on each repeat |
 | `max_cooldown_minutes` | 60 | the cap on that doubling |
 | `max_requests` | 6 | accepted requests in any `rate_window_minutes`, across all requesters (`max_requests_per_hour` until 2026-12-24; still read) |
 | `rate_window_minutes` | 60 | the rolling period `max_requests` is counted over; at least 1 |
 | `plan_timeout_minutes` | 10 | how long a Terraform job may sit queued or planning |
-| `approval_ttl_minutes` | 5 | how long a planned job waits for the phone |
+| `approval_ttl_minutes` | 5 | how long a planned job waits for a verdict |
 | `max_plan_age_minutes` | 15 | the oldest a plan may be when it is approved or claimed |
 | `claim_ttl_minutes` | 180 | how long a claimed job may go without a result before its outcome is recorded as unknown |
 | `max_running_recipes` | 4 | how many approved recipes may be running at once; a request over it is refused `busy` before anyone is asked. Keep it no larger than the runner's own `max_running_recipes` |
 
-### 3. Create the CA and start the service
+### The CA key, the service and restarts
 
-```bash
-shoephoned init-ca > user_ca.pub
-cp contrib/systemd/shoephoned.service /etc/systemd/system/
-systemctl enable --now shoephoned
-journalctl -u shoephoned -f
-```
-
-`init-ca` writes the key at mode 0600 and never overwrites one. The
+`shoephoned init-ca` writes the key at `ca_key`, mode 0600, and never
+overwrites one; the folder it goes in must exist already. The
 [systemd unit](contrib/systemd/shoephoned.service) runs as root but drops all
 capabilities, keeps the filesystem read-only outside the state directory,
 and filters system calls. A restart keeps enrolled devices, open windows,
@@ -282,21 +297,22 @@ Saved jobs hold recipe parameters and Terraform variables, in `state.json`
 and `blobs/` under the state directory; keep both as private as the CA key.
 If you go back to a release that did not save jobs, delete `blobs/` by hand.
 
-### 4. Put TLS in front
+The phone or browser must trust the reverse proxy's certificate. A private CA
+in its trust store is fine, and the CLI uses the machine's trust store, so
+the same CA works there.
 
-Any reverse proxy works. With Caddy:
+### Sign-in
 
-```
-approve.example.internal {
-    reverse_proxy 127.0.0.1:7391
-}
-```
+Without a `[callers]` table, anyone who can reach the daemon can file a
+request, read what is waiting and the history, and decline or kill. Keep such
+a daemon on a private network. With the table, every request must show who
+sent it: the CLI and the runner sign theirs, the phone app sends the secret it
+got at enrollment, and the web page asks for one tap of the security key and
+stays signed in for 12 hours. [Turning sign-in
+on](docs/hosting/README.md#turning-sign-in-on) gives the order for a daemon
+that already runs.
 
-The phone must trust the certificate. A private CA in the phone's trust store
-is fine, and the CLI uses the machine's trust store, so the same CA works
-there.
-
-### 5. Enroll the phone
+### Enroll the phone
 
 At the daemon host's console, never in a session an agent can see:
 
@@ -305,7 +321,7 @@ shoephoned enroll --name phone
 ```
 
 This prints a QR code and a one-time code, good for ten minutes or five wrong
-guesses (with [sign-in](#7-sign-in-for-a-daemon-on-the-internet) on, a longer
+guesses (with [sign-in](#sign-in) on, a longer
 code whose wrong guesses are not counted). In the Shoephone app, scan the QR (or type the code) and pass Face
 ID. For a hardware security key instead, open `rp_origin` in a browser, enter
 the code, and tap the key.
@@ -319,48 +335,18 @@ Each enrollment and removal is written to the history and pushed to the other
 devices.
 
 `shoephoned devices` lists enrolled devices; `shoephoned forget --id
-<handle>` removes one. Windows the device already opened stay open until they
-end or are killed.
+<handle>` (or `--name <device>`) removes one, with the daemon stopped, and
+the removal is announced when it next starts. Windows the device already
+opened stay open until they end or are killed. For a Worker the same verbs
+run over HTTPS as `shoephoned remote`.
 
-### 6. Trust the CA on each host
+### Trust the CA on each host
 
-On every host in `[principals]`, add to `sshd_config`:
-
-```
-Match User agent-admin
-    TrustedUserCAKeys /etc/ssh/shoephone_user_ca.pub
-    AuthorizedPrincipalsFile /etc/ssh/principals/%u
-    AuthorizedKeysFile none
-```
-
-Put that host's principal, and only that one, in
-`/etc/ssh/principals/agent-admin`, for example `agent-admin:web01`. A
-certificate for another host is then refused, no static key can sit beside
-it, and no other account trusts the CA.
-
-### 7. Sign-in, for a daemon on the internet
-
-Without a `[callers]` table, anyone who can reach the daemon can file a
-request, read what is waiting and the history, and decline or kill. Keep such
-a daemon on a private network. With the table, every request must show who
-sent it: the CLI and the runner sign theirs, the phone app sends the secret it
-got at enrollment, and the web page asks for one tap of the security key and
-stays signed in for 12 hours.
-
-Turn it on in this order, so that nothing is locked out on the way:
-
-1. Update the daemon.
-2. Update the phone app to 0.7.0 or later. A phone enrolled before the app
-   kept a secret has to enroll again.
-3. Update the runner.
-4. On every machine that runs the CLI, update it, run `shoephone keygen
-   --name <name>`, and add `caller = "<name>"` to
-   `~/.config/shoephone/config.toml`.
-5. Add each `[callers.<name>]` table that `keygen` printed to the daemon's
-   configuration and restart the daemon.
-
-To turn it off again, remove every `[callers]` table and restart the daemon.
-The other steps need no undoing.
+Each host in `[principals]` trusts the CA for one account only, and accepts
+only its own principal, for example `agent-admin:web01`. A certificate for
+another host is then refused, no static key can sit beside it, and no other
+account trusts the CA. The steps are in
+[the VM guide](docs/hosting/vm.md#9-the-host-trust-the-ca).
 
 ## Building
 
@@ -369,10 +355,11 @@ cargo build --release
 target/release/shoephone --skill
 ```
 
-The repository is two packages. `crates/approver` is the core: the daemon's
+The repository is three packages. `crates/approver` is the core: the daemon's
 rules, routes, approve page, configuration checks and push wording. It touches
 no file, clock, task or socket, and asks the program around it for those. The
-root package is that program (`shoephoned`), the CLI and the runner. A change
+root package is that program (`shoephoned`), the CLI and the runner.
+`crates/worker` is the other host of the core, the Cloudflare Worker. A change
 to the core must still compile for WebAssembly, so that the same rules can run
 on a host that has no operating system:
 

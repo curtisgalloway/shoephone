@@ -110,9 +110,9 @@ pinned by the test named here.
 | P2 | A restart loses no request that is waiting or in progress | P1 | merged (2026-12-30) |
 | P3 | One app update: sign-in, caller name, new `trust` text, key fingerprint | none (against stubs) | merged (2026-12-30); installed, and one approval made against the running daemon, the same day |
 | P4 | Sign-in for callers, the app and the web page; device changes are announced | P2 | merged (2026-12-30) |
-| P5 | The Worker, its administration, and measurements on Cloudflare | P4 | P5.1 to P5.5 built (2026-12-30); P5.6, the measurements, waits for a Cloudflare account |
+| P5 | The Worker, its administration, and measurements on Cloudflare | P4 | merged except P5.6, the measurements on Cloudflare, which wait for an account |
 | P6 | The runner checks Terraform approvals itself | P2; P3 released before it is turned on | merged (2026-12-30) |
-| P7 | The guides and the final security review | P5, P6 | not started |
+| P7 | The guides and the final security review | P5, P6 | P7.1: the VM and home guides are published; the Cloudflare guide is written and held until P5.6; P7.2 merged in [pull request 35](https://github.com/curtisgalloway/shoephone/pull/35) |
 
 P3 is in another repository and P6 touches mostly runner files, so P3 can run
 beside P1 and P2, and P6 beside P5.
